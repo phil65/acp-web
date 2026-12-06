@@ -135,12 +135,24 @@ export interface ByokModelOption {
   description?: string;
 }
 
+export type ByokProvider = "openai" | "anthropic" | "gemini";
+
 export interface ByokAcpAgentOptions {
-  /** API key (sent as `Authorization: Bearer <apiKey>`). Can also be updated via `setApiKey()`. */
+  /** API key. Can also be updated via `setApiKey()`. */
   apiKey: string;
-  /** Default model ID (e.g. `"anthropic/claude-sonnet-4"`, `"google/gemini-2.5-pro"`, `"openai/gpt-4.1"`). */
+  /** Default model ID (e.g. `"anthropic/claude-sonnet-4"`, `"claude-sonnet-4-20250514"`, `"gemini-2.5-pro"`, `"gpt-4.1"`). */
   model: string;
-  /** OpenAI-compatible base URL. Defaults to `"https://openrouter.ai/api/v1"`. */
+  /**
+   * Wire protocol adapter (`"openai"` for OpenRouter/OpenAI/Groq/Ollama, `"anthropic"` for direct Anthropic CORS API,
+   * `"gemini"` for direct Google Gemini CORS API). Auto-detected from `baseUrl` when omitted (defaults to `"openai"`).
+   */
+  provider?: ByokProvider;
+  /**
+   * API base URL. Defaults by provider:
+   * - `"openai"`: `"https://openrouter.ai/api/v1"`
+   * - `"anthropic"`: `"https://api.anthropic.com/v1"`
+   * - `"gemini"`: `"https://generativelanguage.googleapis.com/v1beta"`
+   */
   baseUrl?: string;
   /** Optional extra HTTP headers (e.g. OpenRouter `HTTP-Referer`, `X-Title`). */
   headers?: Record<string, string>;
@@ -198,6 +210,7 @@ interface PersistedSessionSnapshot {
 export class ByokAcpAgent {
   #apiKey: string;
   #defaultModel: string;
+  readonly #provider: ByokProvider;
   readonly #baseUrl: string;
   readonly #headers: Record<string, string>;
   readonly #defaultSystemPrompt?: string;
@@ -221,7 +234,20 @@ export class ByokAcpAgent {
   constructor(options: ByokAcpAgentOptions) {
     this.#apiKey = options.apiKey;
     this.#defaultModel = options.model;
-    this.#baseUrl = (options.baseUrl ?? "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+    this.#provider =
+      options.provider ??
+      (options.baseUrl?.includes("anthropic.com")
+        ? "anthropic"
+        : options.baseUrl?.includes("generativelanguage.googleapis.com")
+          ? "gemini"
+          : "openai");
+    const defaultBaseUrl =
+      this.#provider === "anthropic"
+        ? "https://api.anthropic.com/v1"
+        : this.#provider === "gemini"
+          ? "https://generativelanguage.googleapis.com/v1beta"
+          : "https://openrouter.ai/api/v1";
+    this.#baseUrl = (options.baseUrl ?? defaultBaseUrl).replace(/\/+$/, "");
     this.#headers = { ...options.headers };
     this.#defaultSystemPrompt = options.systemPrompt;
     this.#inlineTools = [...(options.tools ?? [])];
@@ -402,7 +428,7 @@ export class ByokAcpAgent {
           agentInfo: {
             name: "acp-web-byok",
             title: "BYOK Browser Agent",
-            version: "0.1.0",
+            version: "0.2.0",
           },
           agentCapabilities: {
             loadSession: false,
@@ -576,7 +602,12 @@ export class ByokAcpAgent {
           break;
         }
 
-        const stepRes = await this.#streamCompletion(session, openAiTools, controller.signal);
+        const stepRes =
+          this.#provider === "anthropic"
+            ? await this.#streamAnthropicCompletion(session, tools, controller.signal)
+            : this.#provider === "gemini"
+              ? await this.#streamGeminiCompletion(session, tools, controller.signal)
+              : await this.#streamCompletion(session, openAiTools, controller.signal);
 
         if (stepRes.usage) {
           hasUsage = true;
@@ -959,6 +990,398 @@ export class ByokAcpAgent {
       usage,
     };
   }
+
+  // ---------------------------------------------------------------------------
+  // Native Anthropic Messages API (direct browser CORS)
+  // ---------------------------------------------------------------------------
+
+  async #streamAnthropicCompletion(
+    session: ByokSessionState,
+    tools: AcpToolDefinition[],
+    signal: AbortSignal,
+  ): Promise<{
+    text: string;
+    toolCalls: OpenAiToolCall[];
+    finishReason?: string;
+    usage?: UsageInfo;
+  }> {
+    const { system, messages } = toAnthropicMessages(session.messages);
+    const body: Record<string, unknown> = {
+      model: session.model,
+      max_tokens: this.#maxTokens ?? 4096,
+      messages,
+      stream: true,
+      ...(system ? { system } : {}),
+      ...(this.#temperature !== undefined ? { temperature: this.#temperature } : {}),
+      ...(tools.length > 0
+        ? {
+            tools: tools.map((t) => ({
+              name: t.name,
+              description: t.description ?? "",
+              input_schema: t.inputSchema ?? { type: "object", properties: {} },
+            })),
+          }
+        : {}),
+    };
+
+    const response = await this.#fetch(`${this.#baseUrl}/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": this.#apiKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+        ...this.#headers,
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => response.statusText);
+      throw Object.assign(
+        new Error(`Anthropic API error (${response.status}): ${errBody.slice(0, 600)}`),
+        { code: -32000 - response.status },
+      );
+    }
+
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!contentType.includes("text/event-stream") || !response.body) {
+      const data = (await response.json()) as Record<string, unknown>;
+      return this.#handleAnthropicJson(session.sessionId, data);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let text = "";
+    let finishReason: string | undefined;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let hasUsage = false;
+    const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
+
+    const processEvent = (jsonStr: string) => {
+      if (!jsonStr || jsonStr === "[DONE]") return;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = String(parsed.type ?? "");
+      if (type === "message_start") {
+        const msgObj = parsed.message as Record<string, unknown> | undefined;
+        const u = msgObj?.usage as Record<string, unknown> | undefined;
+        if (u && typeof u.input_tokens === "number") {
+          inputTokens = u.input_tokens;
+          hasUsage = true;
+        }
+      } else if (type === "content_block_start") {
+        const idx = typeof parsed.index === "number" ? parsed.index : toolAcc.size;
+        const cb = parsed.content_block as Record<string, unknown> | undefined;
+        if (cb?.type === "tool_use") {
+          toolAcc.set(idx, {
+            id: typeof cb.id === "string" ? cb.id : `toolu_${idx + 1}`,
+            name: typeof cb.name === "string" ? cb.name : "",
+            arguments:
+              cb.input && typeof cb.input === "object" && Object.keys(cb.input as object).length > 0
+                ? JSON.stringify(cb.input)
+                : "",
+          });
+        }
+      } else if (type === "content_block_delta") {
+        const idx = typeof parsed.index === "number" ? parsed.index : 0;
+        const delta = parsed.delta as Record<string, unknown> | undefined;
+        if (!delta) return;
+        if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+          text += delta.text;
+          this.#emitUpdate(session.sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: delta.text },
+          });
+        } else if (
+          delta.type === "thinking_delta" &&
+          typeof delta.thinking === "string" &&
+          delta.thinking
+        ) {
+          this.#emitUpdate(session.sessionId, {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: delta.thinking },
+          });
+        } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+          const cur = toolAcc.get(idx);
+          if (cur) cur.arguments += delta.partial_json;
+        }
+      } else if (type === "message_delta") {
+        const delta = parsed.delta as Record<string, unknown> | undefined;
+        if (typeof delta?.stop_reason === "string") {
+          finishReason = delta.stop_reason === "max_tokens" ? "length" : delta.stop_reason;
+        }
+        const u = parsed.usage as Record<string, unknown> | undefined;
+        if (u && typeof u.output_tokens === "number") {
+          outputTokens = u.output_tokens;
+          hasUsage = true;
+        }
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx: number;
+        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nlIdx).trim();
+          buffer = buffer.slice(nlIdx + 1);
+          if (line.startsWith("data:")) {
+            processEvent(line.slice(5).trim());
+          }
+        }
+      }
+      if (buffer.trim().startsWith("data:")) {
+        processEvent(buffer.trim().slice(5).trim());
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const toolCalls: OpenAiToolCall[] = Array.from(toolAcc.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, tc]) => ({
+        id: tc.id,
+        type: "function",
+        function: { name: tc.name, arguments: tc.arguments || "{}" },
+      }));
+
+    return {
+      text,
+      toolCalls,
+      finishReason,
+      usage: hasUsage
+        ? { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens }
+        : undefined,
+    };
+  }
+
+  #handleAnthropicJson(
+    sessionId: string,
+    data: Record<string, unknown>,
+  ): {
+    text: string;
+    toolCalls: OpenAiToolCall[];
+    finishReason?: string;
+    usage?: UsageInfo;
+  } {
+    let text = "";
+    const toolCalls: OpenAiToolCall[] = [];
+    const content = Array.isArray(data.content) ? (data.content as Record<string, unknown>[]) : [];
+    for (const block of content) {
+      if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
+        this.#emitUpdate(sessionId, {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: block.thinking },
+        });
+      } else if (block.type === "text" && typeof block.text === "string" && block.text) {
+        text += block.text;
+        this.#emitUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: block.text },
+        });
+      } else if (block.type === "tool_use" && typeof block.name === "string") {
+        toolCalls.push({
+          id: typeof block.id === "string" ? block.id : `toolu_${toolCalls.length + 1}`,
+          type: "function",
+          function: {
+            name: block.name,
+            arguments: JSON.stringify(block.input ?? {}),
+          },
+        });
+      }
+    }
+    const rawUsage = data.usage as Record<string, unknown> | undefined;
+    const usage = rawUsage ? parseOpenAiUsage(rawUsage) : undefined;
+    const sr = typeof data.stop_reason === "string" ? data.stop_reason : undefined;
+    return {
+      text,
+      toolCalls,
+      finishReason: sr === "max_tokens" ? "length" : sr,
+      usage,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Native Google Gemini API (direct browser CORS)
+  // ---------------------------------------------------------------------------
+
+  async #streamGeminiCompletion(
+    session: ByokSessionState,
+    tools: AcpToolDefinition[],
+    signal: AbortSignal,
+  ): Promise<{
+    text: string;
+    toolCalls: OpenAiToolCall[];
+    finishReason?: string;
+    usage?: UsageInfo;
+  }> {
+    const { systemInstruction, contents } = toGeminiContents(session.messages);
+    const generationConfig: Record<string, unknown> = {};
+    if (this.#temperature !== undefined) generationConfig.temperature = this.#temperature;
+    if (this.#maxTokens !== undefined) generationConfig.maxOutputTokens = this.#maxTokens;
+
+    const body: Record<string, unknown> = {
+      contents,
+      ...(systemInstruction ? { systemInstruction } : {}),
+      ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+      ...(tools.length > 0
+        ? {
+            tools: [
+              {
+                functionDeclarations: tools.map((t) => ({
+                  name: t.name,
+                  description: t.description ?? "",
+                  parameters: sanitizeGeminiSchema(t.inputSchema ?? { type: "object", properties: {} }),
+                })),
+              },
+            ],
+          }
+        : {}),
+    };
+
+    const modelPath = encodeURIComponent(session.model.replace(/^models\//, ""));
+    const response = await this.#fetch(
+      `${this.#baseUrl}/models/${modelPath}:streamGenerateContent?alt=sse`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": this.#apiKey,
+          ...this.#headers,
+        },
+        body: JSON.stringify(body),
+        signal,
+      },
+    );
+
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => response.statusText);
+      throw Object.assign(
+        new Error(`Gemini API error (${response.status}): ${errBody.slice(0, 600)}`),
+        { code: -32000 - response.status },
+      );
+    }
+
+    const contentType = response.headers.get("content-type") ?? "";
+    let text = "";
+    const toolCalls: OpenAiToolCall[] = [];
+    let finishReason: string | undefined;
+    let usage: UsageInfo | undefined;
+
+    const consumeGeminiChunk = (parsed: Record<string, unknown>) => {
+      const meta = parsed.usageMetadata as Record<string, unknown> | undefined;
+      if (meta && typeof meta === "object") {
+        const inputTokens =
+          typeof meta.promptTokenCount === "number" ? meta.promptTokenCount : undefined;
+        const outputTokens =
+          typeof meta.candidatesTokenCount === "number" ? meta.candidatesTokenCount : undefined;
+        const totalTokens =
+          typeof meta.totalTokenCount === "number"
+            ? meta.totalTokenCount
+            : inputTokens !== undefined && outputTokens !== undefined
+              ? inputTokens + outputTokens
+              : undefined;
+        usage = { inputTokens, outputTokens, totalTokens };
+      }
+
+      const candidates = parsed.candidates as Record<string, unknown>[] | undefined;
+      if (!Array.isArray(candidates) || candidates.length === 0) return;
+      const cand = candidates[0]!;
+      if (typeof cand.finishReason === "string") {
+        const fr = cand.finishReason;
+        finishReason =
+          fr === "MAX_TOKENS" ? "length" : fr === "SAFETY" ? "content_filter" : "stop";
+      }
+      const content = cand.content as { parts?: Record<string, unknown>[] } | undefined;
+      if (!Array.isArray(content?.parts)) return;
+
+      for (const part of content.parts) {
+        if (typeof part.text === "string" && part.text) {
+          if (part.thought === true) {
+            this.#emitUpdate(session.sessionId, {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: part.text },
+            });
+          } else {
+            text += part.text;
+            this.#emitUpdate(session.sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: part.text },
+            });
+          }
+        } else if (part.functionCall && typeof part.functionCall === "object") {
+          const fc = part.functionCall as { name?: string; args?: unknown; id?: string };
+          if (fc.name) {
+            toolCalls.push({
+              id: fc.id ?? `gemini_call_${toolCalls.length + 1}`,
+              type: "function",
+              function: {
+                name: fc.name,
+                arguments: JSON.stringify(fc.args ?? {}),
+              },
+            });
+          }
+        }
+      }
+    };
+
+    if (!contentType.includes("text/event-stream") || !response.body) {
+      const data = (await response.json()) as Record<string, unknown> | Record<string, unknown>[];
+      const items = Array.isArray(data) ? data : [data];
+      for (const item of items) consumeGeminiChunk(item);
+      return { text, toolCalls, finishReason, usage };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx: number;
+        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nlIdx).trim();
+          buffer = buffer.slice(nlIdx + 1);
+          if (line.startsWith("data:")) {
+            const payload = line.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
+            try {
+              consumeGeminiChunk(JSON.parse(payload) as Record<string, unknown>);
+            } catch {
+              // ignore non-JSON keepalive
+            }
+          }
+        }
+      }
+      if (buffer.trim().startsWith("data:")) {
+        const payload = buffer.trim().slice(5).trim();
+        if (payload && payload !== "[DONE]") {
+          try {
+            consumeGeminiChunk(JSON.parse(payload) as Record<string, unknown>);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return { text, toolCalls, finishReason, usage };
+  }
 }
 
 export interface ByokAcpTransport extends AcpTransport {
@@ -1044,4 +1467,189 @@ function isAbortError(err: unknown): boolean {
       ((err as { name?: string }).name === "AbortError" ||
         String((err as { message?: string }).message ?? "").includes("aborted")),
   );
+}
+
+function parseDataUrl(url: string): { mimeType: string; data: string } | null {
+  const m = /^data:([^;]+);base64,(.+)$/.exec(url);
+  return m ? { mimeType: m[1]!, data: m[2]! } : null;
+}
+
+function toAnthropicMessages(history: OpenAiChatMessage[]): {
+  system: string;
+  messages: { role: "user" | "assistant"; content: unknown[] }[];
+} {
+  const systemParts: string[] = [];
+  const messages: { role: "user" | "assistant"; content: unknown[] }[] = [];
+
+  const pushMsg = (role: "user" | "assistant", blocks: unknown[]) => {
+    if (blocks.length === 0) return;
+    const prev = messages[messages.length - 1];
+    // Anthropic requires alternating user/assistant messages; merge consecutive same-role turns cleanly.
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      messages.push({ role, content: [...blocks] });
+    }
+  };
+
+  for (const m of history) {
+    if (m.role === "system") {
+      if (typeof m.content === "string" && m.content) systemParts.push(m.content);
+      continue;
+    }
+    if (m.role === "user") {
+      const blocks: unknown[] = [];
+      if (typeof m.content === "string") {
+        blocks.push({ type: "text", text: m.content });
+      } else if (Array.isArray(m.content)) {
+        for (const p of m.content) {
+          if (p.type === "text") {
+            blocks.push({ type: "text", text: p.text });
+          } else if (p.type === "image_url") {
+            const parsed = parseDataUrl(p.image_url.url);
+            if (parsed) {
+              blocks.push({
+                type: "image",
+                source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
+              });
+            }
+          }
+        }
+      }
+      pushMsg("user", blocks);
+      continue;
+    }
+    if (m.role === "assistant") {
+      const blocks: unknown[] = [];
+      if (typeof m.content === "string" && m.content) {
+        blocks.push({ type: "text", text: m.content });
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          let input: Record<string, unknown> = {};
+          try {
+            input = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+          } catch {
+            input = {};
+          }
+          blocks.push({ type: "tool_use", id: tc.id, name: tc.function.name, input });
+        }
+      }
+      pushMsg("assistant", blocks);
+      continue;
+    }
+    if (m.role === "tool") {
+      pushMsg("user", [
+        {
+          type: "tool_result",
+          tool_use_id: m.tool_call_id ?? "",
+          content: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""),
+        },
+      ]);
+    }
+  }
+
+  return { system: systemParts.join("\n\n"), messages };
+}
+
+function toGeminiContents(history: OpenAiChatMessage[]): {
+  systemInstruction?: { parts: { text: string }[] };
+  contents: { role: "user" | "model"; parts: unknown[] }[];
+} {
+  const systemParts: string[] = [];
+  const contents: { role: "user" | "model"; parts: unknown[] }[] = [];
+  const toolIdToName = new Map<string, string>();
+
+  const pushContent = (role: "user" | "model", parts: unknown[]) => {
+    if (parts.length === 0) return;
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts.push(...parts);
+    } else {
+      contents.push({ role, parts: [...parts] });
+    }
+  };
+
+  for (const m of history) {
+    if (m.role === "system") {
+      if (typeof m.content === "string" && m.content) systemParts.push(m.content);
+      continue;
+    }
+    if (m.role === "user") {
+      const parts: unknown[] = [];
+      if (typeof m.content === "string") {
+        parts.push({ text: m.content });
+      } else if (Array.isArray(m.content)) {
+        for (const p of m.content) {
+          if (p.type === "text") {
+            parts.push({ text: p.text });
+          } else if (p.type === "image_url") {
+            const parsed = parseDataUrl(p.image_url.url);
+            if (parsed) {
+              parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
+            }
+          }
+        }
+      }
+      pushContent("user", parts);
+      continue;
+    }
+    if (m.role === "assistant") {
+      const parts: unknown[] = [];
+      if (typeof m.content === "string" && m.content) {
+        parts.push({ text: m.content });
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) {
+          toolIdToName.set(tc.id, tc.function.name);
+          let args: Record<string, unknown> = {};
+          try {
+            args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+          } catch {
+            args = {};
+          }
+          parts.push({ functionCall: { name: tc.function.name, args } });
+        }
+      }
+      pushContent("model", parts);
+      continue;
+    }
+    if (m.role === "tool") {
+      const fnName = (m.tool_call_id && toolIdToName.get(m.tool_call_id)) || "tool";
+      pushContent("user", [
+        {
+          functionResponse: {
+            name: fnName,
+            response: { result: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "") },
+          },
+        },
+      ]);
+    }
+  }
+
+  return {
+    ...(systemParts.length > 0
+      ? { systemInstruction: { parts: [{ text: systemParts.join("\n\n") }] } }
+      : {}),
+    contents,
+  };
+}
+
+function sanitizeGeminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(schema)) {
+    if (k === "additionalProperties" || k === "$schema" || k === "$id") continue;
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      out[k] = sanitizeGeminiSchema(v as Record<string, unknown>);
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) =>
+        item && typeof item === "object" && !Array.isArray(item)
+          ? sanitizeGeminiSchema(item as Record<string, unknown>)
+          : item,
+      );
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { startAcpBridge } from "./bridge.js";
+import { parseMcpCliSpec, startAcpBridge, type AcpBridgeMcpServer } from "./bridge.js";
 
 function printHelp(): void {
   console.log(`acp-web — Browser ACP client & local stdio-to-WebSocket ACP bridge
@@ -10,6 +10,7 @@ Usage:
 Options:
   --agent <cmd>           Local stdio ACP agent executable (e.g. claude-agent-acp, codex, gemini)
   --arg <value>           Argument to pass to the agent (repeatable; or pass after "--")
+  --mcp <cmd>             Inject a stdio MCP server into session/new (repeatable; e.g. "npx formcad mcp" or "cad=npx formcad mcp")
   --port <number>         WebSocket port (default: 4174)
   --host <address>        Bind host (default: 127.0.0.1)
   --allow-origin <origin> Extra allowed browser Origin (repeatable, or "*" for any)
@@ -17,7 +18,7 @@ Options:
   -h, --help              Show this help message
 
 Examples:
-  npx acp-web bridge --agent claude-agent-acp --allow-origin https://phil65.github.io
+  npx acp-web bridge --agent claude-agent-acp --mcp "npx formcad mcp" --allow-origin https://phil65.github.io
   npx acp-web bridge --agent gemini --arg --experimental-acp --port 4174
 `);
 }
@@ -39,6 +40,7 @@ async function main(argv: string[]): Promise<void> {
   let agentCommand = "";
   const agentArgs: string[] = [];
   const allowOrigins: string[] = [];
+  const mcpServers: AcpBridgeMcpServer[] = [];
   let port = 4174;
   let host = "127.0.0.1";
   let cwd: string | undefined;
@@ -53,6 +55,8 @@ async function main(argv: string[]): Promise<void> {
       agentCommand = argv[++i]!;
     } else if (arg === "--arg" && argv[i + 1]) {
       agentArgs.push(argv[++i]!);
+    } else if (arg === "--mcp" && argv[i + 1]) {
+      mcpServers.push(parseMcpCliSpec(argv[++i]!, mcpServers.length));
     } else if (arg === "--port" && argv[i + 1]) {
       port = Number(argv[++i]!);
     } else if (arg === "--host" && argv[i + 1]) {
@@ -78,6 +82,7 @@ async function main(argv: string[]): Promise<void> {
   const handle = await startAcpBridge({
     agentCommand,
     agentArgs,
+    mcpServers,
     port,
     host,
     cwd,
@@ -91,6 +96,11 @@ async function main(argv: string[]): Promise<void> {
       agentArgs.length > 0 ? " " + agentArgs.join(" ") : ""
     }`,
   );
+  if (mcpServers.length > 0) {
+    console.error(
+      `[acp-web bridge] Injecting MCP server(s): ${mcpServers.map((m) => `${m.name} (${m.command} ${(m.args ?? []).join(" ")})`.trim()).join(", ")}`,
+    );
+  }
   console.error(
     `[acp-web bridge] Allowed origins: localhost, 127.0.0.1${
       allowOrigins.length > 0 ? ", " + allowOrigins.join(", ") : ""

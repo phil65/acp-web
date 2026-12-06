@@ -30,7 +30,10 @@ rl.on("line", (line) => {
     send({
       jsonrpc: "2.0",
       id: req.id,
-      result: { sessionId: `stdio_sess_${nextSession++}` },
+      result: {
+        sessionId: `stdio_sess_${nextSession++}`,
+        receivedMcpServers: req.params?.mcpServers ?? [],
+      },
     });
     return;
   }

@@ -74,7 +74,7 @@ export class AcpClient {
 
   constructor(transport: AcpTransport, options: AcpClientOptions = {}) {
     this.#transport = transport;
-    this.#clientInfo = options.clientInfo ?? { name: "acp-web", version: "0.1.0" };
+    this.#clientInfo = options.clientInfo ?? { name: "acp-web", version: "0.2.0" };
     this.#protocolVersion = options.protocolVersion ?? 1;
     this.#onPermissionRequest = options.onPermissionRequest;
     this.#mcpHandlers = options.mcpHandlers ?? {};

@@ -32,9 +32,10 @@ Build your web app UI once against **one protocol (ACP)** — then let users sea
 
 - **Zero runtime dependencies** — pure TypeScript/ESM; root entrypoint (`acp-web`) and `acp-web/byok` have zero `node:*` imports (~42 KB unminified browser bundle).
 - **Unified `AcpClient`** — standard ACP JSON-RPC 2.0 (`initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/list`, `session/close`, `session/set_config_option`), live `session/update` streaming (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `state_update`, `usage_update`, `session_info_update`, `config_option_update`), `session/request_permission`, and client-side `mcp/message` (MCP-over-ACP).
-- **In-browser `ByokAcpAgent`** — speaks real ACP over an in-memory transport while handling OpenAI-compatible `/chat/completions` SSE streaming, reasoning chunks, multi-step tool loops, vision attachments (automatically forwarding tool-returned PNGs to vision models!), `AbortController` cancellation, and optional `localStorage` session persistence.
+- **In-browser `ByokAcpAgent`** — speaks real ACP over an in-memory transport with native browser CORS adapters for **OpenRouter / OpenAI / Ollama**, **Anthropic** (`provider: "anthropic"`, using `anthropic-dangerous-direct-browser-access`), and **Google Gemini** (`provider: "gemini"`): SSE streaming, reasoning/thinking chunks, multi-step tool loops, vision attachments (automatically forwarding tool-returned PNGs to vision models!), `AbortController` cancellation, and optional `localStorage` session persistence.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
-- **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd>` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, `/health` endpoint, and explicit `Origin` allow-listing.
+- **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency).
+- **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic `session/new` MCP server injection, `/health` endpoint, and explicit `Origin` allow-listing.
 
 ## Installation
 
@@ -46,15 +47,17 @@ bun add acp-web
 
 ## Quick Start
 
-### 1. In-browser BYOK Agent (Static HTML / OpenRouter / OpenAI)
+### 1. In-browser BYOK Agent (OpenRouter, Anthropic, Gemini, OpenAI, Ollama)
 
 ```ts
 import { AcpClient, createByokTransport } from "acp-web";
 
 const transport = createByokTransport({
-  apiKey: userOpenRouterKey,
+  apiKey: userApiKey,
+  // provider: "openai" (default: OpenRouter/OpenAI/Ollama) | "anthropic" | "gemini"
+  provider: "openai",
   model: "anthropic/claude-sonnet-4",
-  baseUrl: "https://openrouter.ai/api/v1", // default; also works with OpenAI, Groq, Ollama, etc.
+  baseUrl: "https://openrouter.ai/api/v1",
   systemPrompt: "You are a helpful coding & CAD assistant.",
   storage: window.localStorage, // optional: persist sessions across page reloads
   tools: [
@@ -68,6 +71,10 @@ const transport = createByokTransport({
     },
   ],
 });
+
+// Direct Anthropic or Gemini browser CORS calls:
+// createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" })
+// createByokTransport({ provider: "gemini",    apiKey, model: "gemini-2.5-pro" })
 
 const client = new AcpClient(transport);
 await client.initialize();
@@ -124,14 +131,33 @@ const { sessionId } = await client.newSession();
 const turn = await client.prompt(sessionId, "Summarize my open project notes.");
 ```
 
-### 4. Connect to a Local Stdio ACP Agent from a Static Web App
+### 4. Connect to a Local Stdio ACP Agent (with optional `--mcp` injection)
 
 Run the zero-dependency loopback bridge locally:
 
 ```bash
-npx acp-web bridge --agent claude-agent-acp --allow-origin https://phil65.github.io
+npx acp-web bridge \
+  --agent claude-agent-acp \
+  --mcp "npx formcad mcp" \
+  --allow-origin https://phil65.github.io
 # or with agent flags:
 npx acp-web bridge --agent gemini --arg --experimental-acp --port 4174
+```
+
+### 5. React Hook (`acp-web/react`) & Headless `AcpSessionStore`
+
+```tsx
+import { createByokTransport } from "acp-web";
+import { useAcpSession } from "acp-web/react";
+
+export function ChatPanel({ apiKey }: { apiKey: string }) {
+  const { messages, status, send, cancel, setModel } = useAcpSession({
+    resetKey: apiKey,
+    createTransport: () =>
+      createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" }),
+  });
+  // Render messages (text, thoughts, toolCalls, images) and call send("...")!
+}
 ```
 
 Then connect with the **exact same `AcpClient`**:
@@ -162,9 +188,10 @@ console.log("Bridge listening on", bridge.url);
 
 | Import | Environment | Contents |
 | --- | --- | --- |
-| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `toolsFromMcpHandler`, ACP types & `AcpError` |
+| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `toolsFromMcpHandler`, ACP types & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
-| `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
+| `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
+| `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 
 ## Development
 

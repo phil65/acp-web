@@ -1,0 +1,71 @@
+import { useEffect, useRef, useSyncExternalStore } from "react";
+import type { ContentBlock } from "./protocol.js";
+import {
+  AcpSessionStore,
+  type AcpSessionSnapshot,
+  type AcpSessionStoreOptions,
+} from "./session-store.js";
+
+export interface UseAcpSessionOptions extends AcpSessionStoreOptions {
+  /** Automatically initialize and open an ACP session on mount (default `false`; connects lazily on first `send()`). */
+  autoConnect?: boolean;
+  /** Changing this key cleanly disposes the previous session/transport and starts a fresh store. */
+  resetKey?: string | number;
+}
+
+export interface UseAcpSessionResult extends AcpSessionSnapshot {
+  connect: () => Promise<string>;
+  send: (content: string | ContentBlock[]) => Promise<void>;
+  cancel: () => Promise<void>;
+  setModel: (modelId: string) => Promise<void>;
+  setConfigOption: (configId: string, value: string) => Promise<void>;
+  reset: () => void;
+  store: AcpSessionStore;
+}
+
+/**
+ * React 18/19 hook wrapping `AcpSessionStore` via `useSyncExternalStore`.
+ *
+ * Works identically with BYOK (`createByokTransport`), local stdio bridges (`createWebSocketTransport`),
+ * and remote ACP Streamable HTTP servers (`createHttpSseTransport`).
+ */
+export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResult {
+  const storeRef = useRef<{ key: string | number | undefined; store: AcpSessionStore } | null>(null);
+  if (!storeRef.current || storeRef.current.key !== options.resetKey) {
+    storeRef.current?.store.dispose();
+    storeRef.current = {
+      key: options.resetKey,
+      store: new AcpSessionStore({
+        createTransport: options.createTransport,
+        clientOptions: options.clientOptions,
+        sessionParams: options.sessionParams,
+        onUpdate: options.onUpdate,
+      }),
+    };
+  }
+
+  const store = storeRef.current.store;
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+
+  useEffect(() => {
+    if (options.autoConnect) {
+      void store.connect().catch(() => {
+        // Error state is captured on snapshot.error
+      });
+    }
+    return () => {
+      store.dispose();
+    };
+  }, [store, options.autoConnect]);
+
+  return {
+    ...snapshot,
+    connect: () => store.connect(),
+    send: (content) => store.send(content),
+    cancel: () => store.cancel(),
+    setModel: (modelId) => store.setModel(modelId),
+    setConfigOption: (configId, value) => store.setConfigOption(configId, value),
+    reset: () => store.reset(),
+    store,
+  };
+}

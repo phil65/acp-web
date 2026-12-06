@@ -48,25 +48,30 @@ try {
   const consumerTs = `
 import {
   AcpClient,
+  AcpSessionStore,
   createByokTransport,
   createHttpSseTransport,
   createWebSocketTransport,
   toolsFromMcpHandler,
+  type ByokProvider,
   type SessionUpdate,
 } from "acp-web";
 import { ByokAcpAgent } from "acp-web/byok";
-import { startAcpBridge } from "acp-web/bridge";
+import { parseMcpCliSpec, startAcpBridge } from "acp-web/bridge";
 
 export const check = {
   AcpClient,
+  AcpSessionStore,
   ByokAcpAgent,
   createByokTransport,
   createHttpSseTransport,
   createWebSocketTransport,
   toolsFromMcpHandler,
+  parseMcpCliSpec,
   startAcpBridge,
 };
 export type U = SessionUpdate;
+export type P = ByokProvider;
 `;
   writeFileSync(join(consumerDir, "check.ts"), consumerTs);
 

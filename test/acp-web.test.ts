@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import {
   AcpClient,
   AcpError,
+  AcpSessionStore,
   ByokAcpAgent,
   createByokTransport,
   createHttpSseTransport,
@@ -14,7 +15,7 @@ import {
   type McpHandlerLike,
   type SessionUpdate,
 } from "../src/index.js";
-import { startAcpBridge } from "../src/bridge.js";
+import { parseMcpCliSpec, startAcpBridge } from "../src/bridge.js";
 
 function makeSseResponse(chunks: (object | "[DONE]")[]): Response {
   const encoder = new TextEncoder();
@@ -509,5 +510,251 @@ describe("startAcpBridge + createWebSocketTransport", () => {
     } finally {
       await bridge.close();
     }
+  });
+
+  test("injects --mcp servers into session/new and reports them in /health", async () => {
+    const parsed1 = parseMcpCliSpec("npx formcad mcp");
+    expect(parsed1).toEqual({ name: "formcad", command: "npx", args: ["formcad", "mcp"] });
+    const parsed2 = parseMcpCliSpec("my-cad=bunx formcad mcp");
+    expect(parsed2).toEqual({ name: "my-cad", command: "bunx", args: ["formcad", "mcp"] });
+
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent.mjs");
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: [fixturePath],
+      mcpServers: [parsed1],
+      port: 0,
+    });
+    try {
+      const health = (await fetch(`http://${bridge.host}:${bridge.port}/health`).then((r) =>
+        r.json(),
+      )) as { ok: boolean; mcpServers: string[] };
+      expect(health.mcpServers).toEqual(["formcad"]);
+
+      using client = new AcpClient(createWebSocketTransport(bridge.url));
+      await client.initialize();
+      const sess = (await client.newSession()) as {
+        sessionId: string;
+        receivedMcpServers?: { name: string; command: string; args: string[] }[];
+      };
+      expect(sess.receivedMcpServers?.[0]?.name).toBe("formcad");
+      expect(sess.receivedMcpServers?.[0]?.command).toBe("npx");
+      expect(sess.receivedMcpServers?.[0]?.args).toEqual(["formcad", "mcp"]);
+    } finally {
+      await bridge.close();
+    }
+  });
+});
+
+describe("Native Anthropic & Gemini CORS providers", () => {
+  test("provider: 'anthropic' sends browser CORS headers, streams thinking + tool_use + tool_result + image", async () => {
+    const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+    const mockFetch: FetchLike = async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({ url: String(url), headers, body });
+
+      if (calls.length === 1) {
+        return makeSseResponse([
+          { type: "message_start", message: { usage: { input_tokens: 40 } } },
+          { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Planning tool..." } },
+          { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "ping_cad", input: {} } },
+          { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"part":"gear"}' } },
+          { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 15 } },
+        ]);
+      }
+      return makeSseResponse([
+        { type: "message_start", message: { usage: { input_tokens: 80 } } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Anthropic native " } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "works!" } },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } },
+      ]);
+    };
+
+    const transport = createByokTransport({
+      provider: "anthropic",
+      apiKey: "sk-ant-test",
+      model: "claude-sonnet-4-20250514",
+      systemPrompt: "Be concise.",
+      tools: [
+        {
+          name: "ping_cad",
+          description: "Ping CAD",
+          inputSchema: { type: "object", properties: { part: { type: "string" } } },
+          async execute(args) {
+            return {
+              content: [
+                { type: "text", text: `built ${String(args.part)}` },
+                { type: "image", data: "AAAA", mimeType: "image/png" },
+              ],
+            };
+          },
+        },
+      ],
+      fetch: mockFetch,
+    });
+
+    using client = new AcpClient(transport);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const turn = await client.prompt(sessionId, "Make a gear");
+
+    expect(turn.text).toBe("Anthropic native works!");
+    expect(turn.thoughts).toBe("Planning tool...");
+    expect(turn.usage).toEqual({ inputTokens: 120, outputTokens: 25, totalTokens: 145 });
+    expect(calls[0]!.url).toBe("https://api.anthropic.com/v1/messages");
+    expect(calls[0]!.headers["anthropic-dangerous-direct-browser-access"]).toBe("true");
+    expect(calls[0]!.headers["x-api-key"]).toBe("sk-ant-test");
+    expect(calls[0]!.body.system).toBe("Be concise.");
+    // Verify step 2 forwarded tool_result AND base64 image block to Anthropic
+    const step2Msgs = calls[1]!.body.messages as { role: string; content: { type: string }[] }[];
+    const lastUser = step2Msgs[step2Msgs.length - 1]!;
+    expect(lastUser.role).toBe("user");
+    expect(lastUser.content.some((b) => b.type === "tool_result")).toBe(true);
+    expect(lastUser.content.some((b) => b.type === "image")).toBe(true);
+  });
+
+  test("provider: 'gemini' streams thought + functionCall + functionResponse + inlineData image", async () => {
+    const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+    const mockFetch: FetchLike = async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({ url: String(url), headers, body });
+
+      if (calls.length === 1) {
+        return makeSseResponse([
+          {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: "Checking dimensions...", thought: true },
+                    { functionCall: { name: "check_part", args: { id: "flange" } } },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 10, totalTokenCount: 35 },
+          },
+        ]);
+      }
+      return makeSseResponse([
+        {
+          candidates: [
+            {
+              content: { parts: [{ text: "Gemini native " }] },
+            },
+          ],
+        },
+        {
+          candidates: [
+            {
+              content: { parts: [{ text: "verified!" }] },
+              finishReason: "STOP",
+            },
+          ],
+          usageMetadata: { promptTokenCount: 55, candidatesTokenCount: 12, totalTokenCount: 67 },
+        },
+      ]);
+    };
+
+    const transport = createByokTransport({
+      provider: "gemini",
+      apiKey: "AIza-test",
+      model: "gemini-2.5-pro",
+      systemPrompt: "CAD mode",
+      tools: [
+        {
+          name: "check_part",
+          description: "Check part",
+          inputSchema: {
+            type: "object",
+            additionalProperties: false,
+            properties: { id: { type: "string" } },
+          },
+          async execute(args) {
+            return {
+              content: [
+                { type: "text", text: `ok:${String(args.id)}` },
+                { type: "image", data: "BBBB", mimeType: "image/png" },
+              ],
+            };
+          },
+        },
+      ],
+      fetch: mockFetch,
+    });
+
+    using client = new AcpClient(transport);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const turn = await client.prompt(sessionId, "Verify flange");
+
+    expect(turn.text).toBe("Gemini native verified!");
+    expect(turn.thoughts).toBe("Checking dimensions...");
+    expect(turn.usage).toEqual({ inputTokens: 80, outputTokens: 22, totalTokens: 102 });
+    expect(calls[0]!.url).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+    );
+    expect(calls[0]!.headers["x-goog-api-key"]).toBe("AIza-test");
+    // Verify schema sanitization removed additionalProperties
+    const decls = (calls[0]!.body.tools as { functionDeclarations: { parameters: Record<string, unknown> }[] }[])[0]!
+      .functionDeclarations;
+    expect("additionalProperties" in decls[0]!.parameters).toBe(false);
+    // Verify step 2 forwarded functionResponse + inlineData image
+    const contents = calls[1]!.body.contents as { role: string; parts: Record<string, unknown>[] }[];
+    const lastUser = contents[contents.length - 1]!;
+    expect(lastUser.parts.some((p) => "functionResponse" in p)).toBe(true);
+    expect(lastUser.parts.some((p) => "inlineData" in p)).toBe(true);
+  });
+});
+
+describe("AcpSessionStore (headless reactive UI controller)", () => {
+  test("notifies subscribers across connect, streaming chunks, model change, and reset", async () => {
+    const mockFetch: FetchLike = async () =>
+      makeSseResponse([
+        { choices: [{ delta: { reasoning: "Step 1" } }] },
+        { choices: [{ delta: { content: "Hi " } }] },
+        { choices: [{ delta: { content: "store!" }, finish_reason: "stop" }] },
+        { choices: [], usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 } },
+        "[DONE]",
+      ]);
+
+    using store = new AcpSessionStore({
+      createTransport: () =>
+        createByokTransport({
+          apiKey: "k",
+          model: "m1",
+          availableModels: [{ id: "m1" }, { id: "m2" }],
+          fetch: mockFetch,
+        }),
+    });
+
+    let notifications = 0;
+    const unsub = store.subscribe(() => {
+      notifications++;
+    });
+
+    expect(store.getSnapshot().status).toBe("idle");
+    await store.send("Hello store");
+
+    const snap = store.getSnapshot();
+    expect(notifications).toBeGreaterThan(3);
+    expect(snap.status).toBe("ready");
+    expect(snap.messages.length).toBe(2);
+    expect(snap.messages[0]!.role).toBe("user");
+    expect(snap.messages[0]!.text).toBe("Hello store");
+    expect(snap.messages[1]!.role).toBe("assistant");
+    expect(snap.messages[1]!.thoughts).toBe("Step 1");
+    expect(snap.messages[1]!.text).toBe("Hi store!");
+    expect(snap.usage).toEqual({ inputTokens: 10, outputTokens: 4, totalTokens: 14 });
+
+    await store.setModel("m2");
+    expect(store.getSnapshot().configOptions[0]?.currentValue).toBe("m2");
+
+    store.reset();
+    expect(store.getSnapshot().status).toBe("idle");
+    expect(store.getSnapshot().messages.length).toBe(0);
+    unsub();
   });
 });

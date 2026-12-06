@@ -5,11 +5,23 @@ import type { Duplex } from "node:stream";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+export interface AcpBridgeMcpServer {
+  name: string;
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
 export interface AcpBridgeOptions {
   /** Local stdio ACP agent executable (e.g. `"claude-agent-acp"`, `"codex"`, `"gemini"`, `"node"`). */
   agentCommand: string;
   /** Arguments passed to the local stdio ACP agent. */
   agentArgs?: string[];
+  /**
+   * Optional stdio MCP servers automatically injected into every `session/new` request's `mcpServers`
+   * list (e.g. `{ name: "formcad", command: "npx", args: ["formcad", "mcp"] }`).
+   */
+  mcpServers?: AcpBridgeMcpServer[];
   /** Working directory for the spawned agent process. */
   cwd?: string;
   /** Additional environment variables merged with `process.env`. */
@@ -37,6 +49,62 @@ export interface AcpBridgeHandle {
 }
 
 /**
+ * Parses a `--mcp` CLI specification such as `"npx formcad mcp"` or `"cad=npx formcad mcp"`
+ * into an `AcpBridgeMcpServer` entry.
+ */
+export function parseMcpCliSpec(spec: string, index = 0): AcpBridgeMcpServer {
+  const trimmed = spec.trim();
+  if (!trimmed) {
+    throw new Error("Empty --mcp specification");
+  }
+  let explicitName: string | undefined;
+  let cmdStr = trimmed;
+  const eqIdx = trimmed.indexOf("=");
+  const spIdx = trimmed.indexOf(" ");
+  if (eqIdx > 0 && (spIdx === -1 || eqIdx < spIdx)) {
+    explicitName = trimmed.slice(0, eqIdx).trim();
+    cmdStr = trimmed.slice(eqIdx + 1).trim();
+  }
+  const tokens = splitCommandTokens(cmdStr);
+  if (tokens.length === 0) {
+    throw new Error(`Invalid --mcp specification: "${spec}"`);
+  }
+  const [command, ...args] = tokens as [string, ...string[]];
+  const runners = new Set(["npx", "bunx", "uvx", "pnpx", "node", "bun", "python", "python3"]);
+  const derived =
+    explicitName ||
+    (runners.has(command) && args[0] && !args[0].startsWith("-")
+      ? args[0].replace(/^@[^/]+\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-")
+      : command.replace(/^.*[\\/]/, "").replace(/[^a-zA-Z0-9_-]+/g, "-")) ||
+    `mcp-${index + 1}`;
+  return { name: derived, command, args };
+}
+
+function splitCommandTokens(input: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/**
  * Starts a zero-dependency RFC 6455 WebSocket server that bridges browser `AcpClient`
  * connections (`createWebSocketTransport("ws://127.0.0.1:4174")`) to a local stdio ACP agent.
  */
@@ -44,6 +112,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 4174;
   const allowOrigins = options.allowOrigins ?? [];
+  const injectedMcpServers = options.mcpServers ?? [];
   const activeSockets = new Set<Duplex>();
   const activeChildren = new Set<ChildProcess>();
 
@@ -86,6 +155,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
           ok: true,
           protocol: "acp-ws-bridge",
           agent: options.agentCommand,
+          mcpServers: injectedMcpServers.map((m) => m.name),
         }),
       );
       return;
@@ -200,8 +270,42 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
         if (closed || !child.stdin || child.stdin.destroyed) return;
         const trimmed = text.trim();
         if (!trimmed) return;
+        let outgoing = trimmed;
+        if (injectedMcpServers.length > 0) {
+          try {
+            const parsed = JSON.parse(trimmed) as {
+              method?: string;
+              params?: Record<string, unknown>;
+            };
+            if (parsed && parsed.method === "session/new") {
+              const params = (parsed.params ?? {}) as Record<string, unknown>;
+              const existing = Array.isArray(params.mcpServers)
+                ? (params.mcpServers as { name?: string }[])
+                : [];
+              const existingNames = new Set(existing.map((s) => s?.name).filter(Boolean));
+              const merged = [...existing];
+              for (const srv of injectedMcpServers) {
+                if (existingNames.has(srv.name)) continue;
+                merged.push({
+                  name: srv.name,
+                  command: srv.command,
+                  args: srv.args ?? [],
+                  ...(srv.env
+                    ? {
+                        env: Object.entries(srv.env).map(([name, value]) => ({ name, value })),
+                      }
+                    : { env: [] }),
+                } as unknown as { name?: string });
+              }
+              parsed.params = { ...params, mcpServers: merged };
+              outgoing = JSON.stringify(parsed);
+            }
+          } catch {
+            // Forward raw text as-is if not JSON
+          }
+        }
         // Write one JSON-RPC line per message to the stdio ACP agent.
-        child.stdin.write(`${trimmed}\n`);
+        child.stdin.write(`${outgoing}\n`);
       },
       onPing(payload) {
         if (!socket.destroyed && !closed) {
