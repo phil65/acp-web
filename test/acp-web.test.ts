@@ -1400,3 +1400,24 @@ describe("system prompt modes", () => {
     expect((seenNew[0]?.systemPrompt as { mode: string }).mode).toBe("append");
   });
 });
+
+describe("bridge working directory", () => {
+  test("/health and the handle report the agent's absolute cwd", async () => {
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: [resolve(import.meta.dir, "fixtures/mock-stdio-agent.mjs")],
+      cwd: "test/../test/fixtures",
+      port: 0,
+    });
+    try {
+      const expected = resolve("test/fixtures");
+      expect(bridge.cwd).toBe(expected);
+      const health = (await fetch(`http://${bridge.host}:${bridge.port}/health`).then((r) => r.json())) as {
+        cwd: string;
+      };
+      expect(health.cwd).toBe(expected);
+    } finally {
+      await bridge.close();
+    }
+  });
+});

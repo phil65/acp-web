@@ -187,6 +187,10 @@ The agent inherits the bridge's environment. `--unset-env NAME` (repeatable) rem
 Claude Code bills `ANTHROPIC_API_KEY` when it is set instead of using your Claude subscription
 login, so the bridge warns when a Claude agent would receive it.
 
+The agent runs in the bridge's working directory (the folder you start it in, or `--cwd <dir>`).
+`GET /health` reports it as `cwd`, so a web page, which can't know paths on your machine, can use it
+as the ACP session `cwd`.
+
 You can also embed the bridge programmatically in Node.js:
 
 ```ts

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { resolve as resolvePath } from "node:path";
 import type { Duplex } from "node:stream";
 import { isV1InitializeResult } from "./v1-compat.js";
 
@@ -27,7 +28,10 @@ export interface AcpBridgeOptions {
    * list (e.g. `{ name: "formcad", command: "npx", args: ["formcad", "mcp"] }`).
    */
   mcpServers?: AcpBridgeMcpServer[];
-  /** Working directory for the spawned agent process. */
+  /**
+   * Working directory for the spawned agent process (default: the bridge's own working directory).
+   * Reported as `cwd` on `/health`, so web clients can use it as their ACP session `cwd`.
+   */
   cwd?: string;
   /** Additional environment variables merged with `process.env`. */
   env?: Record<string, string | undefined>;
@@ -55,6 +59,8 @@ export interface AcpBridgeHandle {
   readonly url: string;
   readonly host: string;
   readonly port: number;
+  /** Absolute working directory of the spawned agents (also reported on `/health`). */
+  readonly cwd: string;
   close(): Promise<void>;
 }
 
@@ -147,6 +153,7 @@ export function claudeApiKeyWarning(
  */
 export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBridgeHandle> {
   const host = options.host ?? "127.0.0.1";
+  const agentCwd = resolvePath(options.cwd ?? process.cwd());
   const requestedPort = options.port ?? 4174;
   const allowOrigins = options.allowOrigins ?? [];
   const injectedMcpServers = options.mcpServers ?? [];
@@ -192,6 +199,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
           ok: true,
           protocol: "acp-ws-bridge",
           agent: options.agentCommand,
+          cwd: agentCwd,
           mcpServers: injectedMcpServers.map((m) => m.name),
         }),
       );
@@ -242,7 +250,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
     );
 
     const child = spawn(options.agentCommand, options.agentArgs ?? [], {
-      cwd: options.cwd ?? process.cwd(),
+      cwd: agentCwd,
       env: buildAgentEnv(options),
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -421,6 +429,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
   return {
     url,
     host,
+    cwd: agentCwd,
     port: actualPort,
     async close() {
       for (const child of activeChildren) {

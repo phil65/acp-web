@@ -115,6 +115,7 @@ async function main(argv: string[]): Promise<void> {
       `[acp-web bridge] Injecting MCP server(s): ${mcpServers.map((m) => `${m.name} (${m.command} ${(m.args ?? []).join(" ")})`.trim()).join(", ")}`,
     );
   }
+  console.error(`[acp-web bridge] Agent working directory: ${handle.cwd}`);
   if (unsetEnv.length > 0) {
     console.error(`[acp-web bridge] Not passing to the agent: ${unsetEnv.join(", ")}`);
   }
