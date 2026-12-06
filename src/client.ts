@@ -24,10 +24,41 @@ import { VERSION } from "./version.js";
 export interface AcpClientOptions {
   clientInfo?: ImplementationInfo;
   protocolVersion?: number;
-  /** Default handler for `session/request_permission` (defaults to approving first allow option). */
+  /**
+   * Answers the agent's `session/request_permission` requests (e.g. before it runs a shell command
+   * or edits a file). Without a handler every request is **rejected**: pass a handler that asks the
+   * user, or `approveAllPermissions` to auto-approve explicitly.
+   */
   onPermissionRequest?: (params: Record<string, unknown>) => Promise<unknown>;
   /** Optional client-side MCP servers exposed to ACP v2 agents via `mcp/message`. */
   mcpHandlers?: Record<string, McpHandlerLike>;
+}
+
+type PermissionOption = { optionId?: string; kind?: string };
+
+function selectPermissionOption(params: Record<string, unknown>, kinds: readonly string[]): unknown {
+  const options = Array.isArray(params.options) ? (params.options as PermissionOption[]) : [];
+  for (const kind of kinds) {
+    const match = options.find((o) => o.kind === kind && o.optionId);
+    if (match) return { outcome: { outcome: "selected", optionId: match.optionId } };
+  }
+  return { outcome: { outcome: "cancelled" } };
+}
+
+/**
+ * `onPermissionRequest` handler that approves every request (`allow_once`, else `allow_always`).
+ * Only use it when the agent may act without asking, e.g. it can only reach sandboxed tools.
+ */
+export async function approveAllPermissions(params: Record<string, unknown>): Promise<unknown> {
+  return selectPermissionOption(params, ["allow_once", "allow_always"]);
+}
+
+/**
+ * `onPermissionRequest` handler that rejects every request (`reject_once`, else `reject_always`,
+ * else cancels). This is `AcpClient`'s default when no handler is given.
+ */
+export async function rejectAllPermissions(params: Record<string, unknown>): Promise<unknown> {
+  return selectPermissionOption(params, ["reject_once", "reject_always"]);
 }
 
 export interface CollectedToolCall {
@@ -156,18 +187,7 @@ export class AcpClient {
   async #handleServerRequest(req: JsonRpcRequest): Promise<unknown> {
     const params = (req.params ?? {}) as Record<string, unknown>;
     if (req.method === "session/request_permission") {
-      if (this.#onPermissionRequest) {
-        return await this.#onPermissionRequest(params);
-      }
-      const options = Array.isArray(params.options)
-        ? (params.options as { optionId?: string; kind?: string }[])
-        : [];
-      const allow = options.find((o) => o.kind === "allow_once" || o.kind === "allow_always") ?? options[0];
-      return {
-        outcome: allow?.optionId
-          ? { outcome: "selected", optionId: allow.optionId }
-          : { outcome: "cancelled" },
-      };
+      return await (this.#onPermissionRequest ?? rejectAllPermissions)(params);
     }
 
     if (req.method === "mcp/message") {

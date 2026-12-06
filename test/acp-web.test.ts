@@ -4,6 +4,8 @@ import { resolve } from "node:path";
 import {
   AcpClient,
   AcpError,
+  approveAllPermissions,
+  rejectAllPermissions,
   AcpSessionStore,
   ByokAcpAgent,
   createByokTransport,
@@ -336,7 +338,8 @@ describe("AcpClient server-to-client requests", () => {
 
     await new Promise((r) => setTimeout(r, 20));
     expect(responses).toEqual([
-      { jsonrpc: "2.0", id: 10, result: { outcome: { outcome: "selected", optionId: "ok" } } },
+      // No onPermissionRequest handler: the default rejects.
+      { jsonrpc: "2.0", id: 10, result: { outcome: { outcome: "selected", optionId: "deny" } } },
       {
         jsonrpc: "2.0",
         id: 11,
@@ -848,5 +851,26 @@ describe("review fixes", () => {
     await transport.send({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: {} });
     transport.close();
     expect(aborted).toBe(true);
+  });
+});
+
+describe("permission handlers", () => {
+  const params = {
+    options: [
+      { optionId: "always", kind: "allow_always" },
+      { optionId: "once", kind: "allow_once" },
+      { optionId: "never", kind: "reject_always" },
+    ],
+  };
+
+  test("approveAllPermissions prefers allow_once", async () => {
+    expect(await approveAllPermissions(params)).toEqual({ outcome: { outcome: "selected", optionId: "once" } });
+  });
+
+  test("rejectAllPermissions falls back to reject_always, then cancels", async () => {
+    expect(await rejectAllPermissions(params)).toEqual({ outcome: { outcome: "selected", optionId: "never" } });
+    expect(await rejectAllPermissions({ options: [{ optionId: "ok", kind: "allow_once" }] })).toEqual({
+      outcome: { outcome: "cancelled" },
+    });
   });
 });

@@ -144,28 +144,25 @@ npx acp-web bridge \
 npx acp-web bridge --agent gemini --arg --experimental-acp --port 4174
 ```
 
-### 5. React Hook (`acp-web/react`) & Headless `AcpSessionStore`
-
-```tsx
-import { createByokTransport } from "acp-web";
-import { useAcpSession } from "acp-web/react";
-
-export function ChatPanel({ apiKey }: { apiKey: string }) {
-  const { messages, status, send, cancel, setModel } = useAcpSession({
-    resetKey: apiKey,
-    createTransport: () =>
-      createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" }),
-  });
-  // Render messages (text, thoughts, toolCalls, images) and call send("...")!
-}
-```
-
 Then connect with the **exact same `AcpClient`**:
 
 ```ts
-import { AcpClient, createWebSocketTransport } from "acp-web";
+import {
+  AcpClient,
+  approveAllPermissions,
+  createWebSocketTransport,
+  rejectAllPermissions,
+} from "acp-web";
 
-const client = new AcpClient(createWebSocketTransport("ws://127.0.0.1:4174"));
+const client = new AcpClient(createWebSocketTransport("ws://127.0.0.1:4174"), {
+  // Ask the user before the agent runs commands or edits files (see "Permissions" below).
+  onPermissionRequest: async (params) => {
+    const title = (params.toolCall as { title?: string } | undefined)?.title ?? "an action";
+    return confirm(`Allow the agent to run: ${title}?`)
+      ? approveAllPermissions(params)
+      : rejectAllPermissions(params);
+  },
+});
 await client.initialize();
 const { sessionId } = await client.newSession();
 const turn = await client.prompt(sessionId, "Inspect the current workspace.");
@@ -182,6 +179,30 @@ const bridge = await startAcpBridge({
   allowOrigins: ["https://my-app.example.com"],
 });
 console.log("Bridge listening on", bridge.url);
+```
+
+#### Permissions
+
+Before a local agent runs a shell command or edits a file it sends `session/request_permission`.
+`AcpClient` answers it with `onPermissionRequest`; **without a handler every request is rejected**,
+so a page connected to the bridge cannot make the agent act without someone agreeing. Ask the
+user (as above), or pass `onPermissionRequest: approveAllPermissions` to auto-approve explicitly,
+only where the agent may act unattended. The in-browser BYOK agent never requests permissions.
+
+### 5. React Hook (`acp-web/react`) & Headless `AcpSessionStore`
+
+```tsx
+import { createByokTransport } from "acp-web";
+import { useAcpSession } from "acp-web/react";
+
+export function ChatPanel({ apiKey }: { apiKey: string }) {
+  const { messages, status, send, cancel, setModel } = useAcpSession({
+    resetKey: apiKey,
+    createTransport: () =>
+      createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" }),
+  });
+  // Render messages (text, thoughts, toolCalls, images) and call send("...")!
+}
 ```
 
 ## Subpath Exports
