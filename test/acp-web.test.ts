@@ -17,7 +17,7 @@ import {
   type McpHandlerLike,
   type SessionUpdate,
 } from "../src/index.js";
-import { parseMcpCliSpec, startAcpBridge } from "../src/bridge.js";
+import { buildAgentEnv, claudeApiKeyWarning, parseMcpCliSpec, startAcpBridge } from "../src/bridge.js";
 import { VERSION } from "../src/version.js";
 
 function makeSseResponse(chunks: (object | "[DONE]")[]): Response {
@@ -872,5 +872,46 @@ describe("permission handlers", () => {
     expect(await rejectAllPermissions({ options: [{ optionId: "ok", kind: "allow_once" }] })).toEqual({
       outcome: { outcome: "cancelled" },
     });
+  });
+});
+
+describe("bridge environment", () => {
+  test("unsetEnv removes variables from the spawned agent's environment", async () => {
+    process.env.ACP_WEB_TEST_SECRET = "s3cret";
+    process.env.ACP_WEB_TEST_KEEP = "kept";
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: [resolve(import.meta.dir, "fixtures/mock-stdio-agent.mjs")],
+      unsetEnv: ["ACP_WEB_TEST_SECRET"],
+      port: 0,
+    });
+    try {
+      using client = new AcpClient(createWebSocketTransport(bridge.url));
+      const get = (name: string) => client.request<{ value: string | null }>("test/env", { name });
+      expect((await get("ACP_WEB_TEST_SECRET")).value).toBeNull();
+      expect((await get("ACP_WEB_TEST_KEEP")).value).toBe("kept");
+    } finally {
+      await bridge.close();
+      delete process.env.ACP_WEB_TEST_SECRET;
+      delete process.env.ACP_WEB_TEST_KEEP;
+    }
+  });
+
+  test("buildAgentEnv merges env and then unsets", () => {
+    const env = buildAgentEnv({ env: { B: "2" }, unsetEnv: ["A"] }, { A: "1", PATH: "/bin" });
+    expect(env).toEqual({ B: "2", PATH: "/bin" });
+  });
+
+  test("warns when a Claude agent would receive ANTHROPIC_API_KEY", () => {
+    const base = { ANTHROPIC_API_KEY: "sk-test" };
+    expect(claudeApiKeyWarning({ agentCommand: "claude-agent-acp" }, base)).toContain("--unset-env ANTHROPIC_API_KEY");
+    expect(
+      claudeApiKeyWarning({ agentCommand: "npx", agentArgs: ["@agentclientprotocol/claude-agent-acp"] }, base),
+    ).toBeDefined();
+    expect(
+      claudeApiKeyWarning({ agentCommand: "/usr/bin/claude-agent-acp", unsetEnv: ["ANTHROPIC_API_KEY"] }, base),
+    ).toBeUndefined();
+    expect(claudeApiKeyWarning({ agentCommand: "codex" }, base)).toBeUndefined();
+    expect(claudeApiKeyWarning({ agentCommand: "claude-agent-acp" }, {})).toBeUndefined();
   });
 });

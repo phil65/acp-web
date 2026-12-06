@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-import { parseMcpCliSpec, startAcpBridge, type AcpBridgeMcpServer } from "./bridge.js";
+import {
+  claudeApiKeyWarning,
+  parseMcpCliSpec,
+  startAcpBridge,
+  type AcpBridgeMcpServer,
+} from "./bridge.js";
 
 function printHelp(): void {
   console.log(`acp-web — Browser ACP client & local stdio-to-WebSocket ACP bridge
@@ -15,10 +20,12 @@ Options:
   --host <address>        Bind host (default: 127.0.0.1)
   --allow-origin <origin> Extra allowed browser Origin (repeatable, or "*" for any)
   --cwd <dir>             Working directory for the spawned agent process
+  --unset-env <NAME>      Remove an environment variable before starting the agent (repeatable;
+                          e.g. ANTHROPIC_API_KEY so Claude uses your subscription login)
   -h, --help              Show this help message
 
 Examples:
-  npx acp-web bridge --agent claude-agent-acp --mcp "npx formcad mcp" --allow-origin https://phil65.github.io
+  npx acp-web bridge --agent claude-agent-acp --unset-env ANTHROPIC_API_KEY --mcp "npx formcad mcp" --allow-origin https://phil65.github.io
   npx acp-web bridge --agent gemini --arg --experimental-acp --port 4174
 `);
 }
@@ -44,6 +51,7 @@ async function main(argv: string[]): Promise<void> {
   let port = 4174;
   let host = "127.0.0.1";
   let cwd: string | undefined;
+  const unsetEnv: string[] = [];
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -65,6 +73,8 @@ async function main(argv: string[]): Promise<void> {
       allowOrigins.push(argv[++i]!);
     } else if (arg === "--cwd" && argv[i + 1]) {
       cwd = argv[++i]!;
+    } else if (arg === "--unset-env" && argv[i + 1]) {
+      unsetEnv.push(argv[++i]!);
     } else {
       console.error(`Unknown option: ${arg}`);
       process.exitCode = 1;
@@ -79,9 +89,13 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
 
+  const warning = claudeApiKeyWarning({ agentCommand, agentArgs, unsetEnv });
+  if (warning) console.error(`[acp-web bridge] Warning: ${warning}`);
+
   const handle = await startAcpBridge({
     agentCommand,
     agentArgs,
+    unsetEnv,
     mcpServers,
     port,
     host,
@@ -100,6 +114,9 @@ async function main(argv: string[]): Promise<void> {
     console.error(
       `[acp-web bridge] Injecting MCP server(s): ${mcpServers.map((m) => `${m.name} (${m.command} ${(m.args ?? []).join(" ")})`.trim()).join(", ")}`,
     );
+  }
+  if (unsetEnv.length > 0) {
+    console.error(`[acp-web bridge] Not passing to the agent: ${unsetEnv.join(", ")}`);
   }
   console.error(
     `[acp-web bridge] Allowed origins: localhost, 127.0.0.1${

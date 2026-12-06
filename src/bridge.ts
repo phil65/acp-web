@@ -30,6 +30,11 @@ export interface AcpBridgeOptions {
   cwd?: string;
   /** Additional environment variables merged with `process.env`. */
   env?: Record<string, string | undefined>;
+  /**
+   * Environment variable names removed before spawning the agent (e.g. `["ANTHROPIC_API_KEY"]`
+   * so `claude-agent-acp` uses the Claude subscription login instead of billing an API key).
+   */
+  unsetEnv?: string[];
   /** Bind host. Defaults to `"127.0.0.1"` (loopback only for safety). */
   host?: string;
   /** TCP port (`0` picks an ephemeral port). Defaults to `4174`. */
@@ -106,6 +111,33 @@ function splitCommandTokens(input: string): string[] {
   }
   if (cur) out.push(cur);
   return out;
+}
+
+/** The spawned agent's environment: `process.env` + `options.env`, minus `options.unsetEnv`. */
+export function buildAgentEnv(
+  options: Pick<AcpBridgeOptions, "env" | "unsetEnv">,
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...base, ...options.env };
+  for (const name of options.unsetEnv ?? []) delete env[name];
+  return env;
+}
+
+/**
+ * Returns a warning when the agent looks like Claude Code and `ANTHROPIC_API_KEY` would reach it:
+ * Claude Code then bills that key instead of using the Claude subscription login.
+ */
+export function claudeApiKeyWarning(
+  options: Pick<AcpBridgeOptions, "agentCommand" | "agentArgs" | "env" | "unsetEnv">,
+  base: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const words = [options.agentCommand, ...(options.agentArgs ?? [])];
+  const looksLikeClaude = words.some((w) => /claude/i.test(w.replace(/^.*[\\/]/, "")));
+  if (!looksLikeClaude || !buildAgentEnv(options, base).ANTHROPIC_API_KEY) return undefined;
+  return (
+    "ANTHROPIC_API_KEY is set, so the Claude agent will bill that API key instead of your " +
+    "Claude subscription login. Add --unset-env ANTHROPIC_API_KEY to use the subscription."
+  );
 }
 
 /**
@@ -210,7 +242,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
 
     const child = spawn(options.agentCommand, options.agentArgs ?? [], {
       cwd: options.cwd ?? process.cwd(),
-      env: { ...process.env, ...options.env },
+      env: buildAgentEnv(options),
       stdio: ["pipe", "pipe", "pipe"],
     });
     activeChildren.add(child);

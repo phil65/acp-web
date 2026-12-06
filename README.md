@@ -138,11 +138,16 @@ Run the zero-dependency loopback bridge locally:
 ```bash
 npx acp-web bridge \
   --agent claude-agent-acp \
+  --unset-env ANTHROPIC_API_KEY \
   --mcp "npx formcad mcp" \
   --allow-origin https://phil65.github.io
 # or with agent flags:
 npx acp-web bridge --agent gemini --arg --experimental-acp --port 4174
 ```
+
+The agent inherits the bridge's environment. `--unset-env NAME` (repeatable) removes a variable first:
+Claude Code bills `ANTHROPIC_API_KEY` when it is set instead of using your Claude subscription
+login, so the bridge warns when a Claude agent would receive it.
 
 Then connect with the **exact same `AcpClient`**:
 
