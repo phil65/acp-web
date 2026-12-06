@@ -16,6 +16,7 @@ import {
   type SessionUpdate,
 } from "../src/index.js";
 import { parseMcpCliSpec, startAcpBridge } from "../src/bridge.js";
+import { VERSION } from "../src/version.js";
 
 function makeSseResponse(chunks: (object | "[DONE]")[]): Response {
   const encoder = new TextEncoder();
@@ -540,6 +541,14 @@ describe("startAcpBridge + createWebSocketTransport", () => {
       expect(sess.receivedMcpServers?.[0]?.name).toBe("formcad");
       expect(sess.receivedMcpServers?.[0]?.command).toBe("npx");
       expect(sess.receivedMcpServers?.[0]?.args).toEqual(["formcad", "mcp"]);
+
+      // Loaded sessions get the injected MCP servers too.
+      const loaded = await client.request<{ receivedMcpServers?: { name: string }[] }>("session/load", {
+        sessionId: sess.sessionId,
+        cwd: "/",
+        mcpServers: [],
+      });
+      expect(loaded.receivedMcpServers?.map((s) => s.name)).toEqual(["formcad"]);
     } finally {
       await bridge.close();
     }
@@ -756,5 +765,88 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
     expect(store.getSnapshot().status).toBe("idle");
     expect(store.getSnapshot().messages.length).toBe(0);
     unsub();
+  });
+});
+
+describe("review fixes", () => {
+  test("VERSION matches package.json", async () => {
+    const pkg = (await Bun.file(resolve(import.meta.dir, "../package.json")).json()) as { version: string };
+    expect(VERSION).toBe(pkg.version);
+  });
+
+  test("cancelling mid tool loop still answers every tool call in the history", async () => {
+    const bodies: { messages: { role: string; tool_call_id?: string; tool_calls?: { id: string }[] }[] }[] = [];
+    const mockFetch: FetchLike = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      if (bodies.length === 1) {
+        return makeSseResponse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: "c1", type: "function", function: { name: "slow", arguments: "{}" } },
+                    { index: 1, id: "c2", type: "function", function: { name: "slow", arguments: "{}" } },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          },
+          "[DONE]",
+        ]);
+      }
+      return makeSseResponse([{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }, "[DONE]"]);
+    };
+    let sessionId = "";
+    let client!: AcpClient;
+    const transport = createByokTransport({
+      apiKey: "k",
+      model: "m",
+      fetch: mockFetch,
+      tools: [
+        {
+          name: "slow",
+          inputSchema: { type: "object", properties: {} },
+          async execute() {
+            await client.cancel(sessionId);
+            await new Promise((r) => setTimeout(r, 10));
+            return "done";
+          },
+        },
+      ],
+    });
+    client = new AcpClient(transport);
+    try {
+      await client.initialize();
+      sessionId = (await client.newSession()).sessionId;
+      expect((await client.prompt(sessionId, "go")).stopReason).toBe("cancelled");
+      await client.prompt(sessionId, "again");
+      const msgs = bodies[1]!.messages;
+      const asked = msgs.flatMap((m) => m.tool_calls?.map((t) => t.id) ?? []);
+      const answered = msgs.filter((m) => m.role === "tool").map((m) => m.tool_call_id);
+      expect(answered.sort()).toEqual(asked.sort());
+    } finally {
+      client.dispose();
+    }
+  });
+
+  test("closing the HTTP/SSE transport aborts an open stream", async () => {
+    let aborted = false;
+    const mockFetch: FetchLike = async (_url, init) => {
+      init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    };
+    const transport = createHttpSseTransport("http://example.invalid/acp", { fetch: mockFetch });
+    await transport.send({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: {} });
+    transport.close();
+    expect(aborted).toBe(true);
   });
 });

@@ -19,6 +19,7 @@ import type {
   UsageInfo,
 } from "./protocol.js";
 import { createMemoryTransportPair } from "./transports.js";
+import { VERSION } from "./version.js";
 
 /**
  * Converts any standard MCP JSON-RPC handler (such as `formcad/mcp`'s `createMcpHandler()`)
@@ -428,7 +429,7 @@ export class ByokAcpAgent {
           agentInfo: {
             name: "acp-web-byok",
             title: "BYOK Browser Agent",
-            version: "0.2.0",
+            version: VERSION,
           },
           agentCapabilities: {
             loadSession: false,
@@ -625,7 +626,21 @@ export class ByokAcpAgent {
         session.messages.push(assistantMsg);
         session.updatedAt = new Date().toISOString();
 
+        // Every tool call in the history needs a tool result, or providers reject the next request.
+        const answered = new Set<string>();
+        const answerSkippedToolCalls = () => {
+          for (const tc of stepRes.toolCalls) {
+            if (answered.has(tc.id)) continue;
+            session.messages.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              content: "Tool call cancelled before it ran.",
+            });
+          }
+        };
+
         if (controller.signal.aborted) {
+          answerSkippedToolCalls();
           stopReason = "cancelled";
           break;
         }
@@ -735,7 +750,9 @@ export class ByokAcpAgent {
             tool_call_id: tc.id,
             content: textParts.join("\n") || (isError ? "Tool error" : "OK"),
           });
+          answered.add(tc.id);
         }
+        answerSkippedToolCalls();
 
         if (visionAttachments.length > 0 && !controller.signal.aborted) {
           session.messages.push({

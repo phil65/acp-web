@@ -332,6 +332,11 @@ export class AcpSessionStore {
     }
   }
 
+  /** `true` once `dispose()` has been called; a disposed store can no longer connect. */
+  get isDisposed(): boolean {
+    return this.#disposed;
+  }
+
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;

@@ -19,6 +19,7 @@ import {
   type StopReason,
   type UsageInfo,
 } from "./protocol.js";
+import { VERSION } from "./version.js";
 
 export interface AcpClientOptions {
   clientInfo?: ImplementationInfo;
@@ -74,18 +75,23 @@ export class AcpClient {
 
   constructor(transport: AcpTransport, options: AcpClientOptions = {}) {
     this.#transport = transport;
-    this.#clientInfo = options.clientInfo ?? { name: "acp-web", version: "0.2.0" };
+    this.#clientInfo = options.clientInfo ?? { name: "acp-web", version: VERSION };
     this.#protocolVersion = options.protocolVersion ?? 1;
     this.#onPermissionRequest = options.onPermissionRequest;
     this.#mcpHandlers = options.mcpHandlers ?? {};
 
     this.#unsubMessage = transport.onMessage((msg) => {
-      void this.#handleIncoming(msg);
+      // A reply that cannot be sent (transport closed meanwhile) must not become an unhandled rejection.
+      this.#handleIncoming(msg).catch(() => {});
     });
     this.#unsubClose = transport.onClose?.((reason) => {
       const err = new AcpError(
         -32000,
-        reason instanceof Error ? reason.message : "ACP transport closed",
+        reason instanceof Error
+          ? reason.message
+          : typeof reason === "string" && reason
+            ? reason
+            : "ACP transport closed",
       );
       for (const { reject } of this.#pending.values()) reject(err);
       this.#pending.clear();

@@ -319,6 +319,8 @@ export function createHttpSseTransport(
 
       const controller = new AbortController();
       activeControllers.add(controller);
+      // An open SSE stream keeps its controller registered until it ends, so close() can abort it.
+      let streaming = false;
 
       try {
         const response = await fetchFn(url, {
@@ -357,18 +359,21 @@ export function createHttpSseTransport(
         if (contentType.includes("text/event-stream") && response.body) {
           // Consume stream without blocking `send()` so notifications like `session/cancel`
           // can be sent concurrently while a `session/prompt` SSE stream is open.
-          void consumeSseStream(response.body).catch((err) => {
-            if (!closed && "id" in message && message.id !== undefined) {
-              emit({
-                jsonrpc: "2.0",
-                id: message.id,
-                error: {
-                  code: -32000,
-                  message: err instanceof Error ? err.message : String(err),
-                },
-              });
-            }
-          });
+          streaming = true;
+          void consumeSseStream(response.body)
+            .catch((err) => {
+              if (!closed && "id" in message && message.id !== undefined) {
+                emit({
+                  jsonrpc: "2.0",
+                  id: message.id,
+                  error: {
+                    code: -32000,
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              }
+            })
+            .finally(() => activeControllers.delete(controller));
           return;
         }
 
@@ -378,7 +383,7 @@ export function createHttpSseTransport(
         const items = Array.isArray(parsed) ? parsed : [parsed];
         for (const item of items) emit(item);
       } finally {
-        activeControllers.delete(controller);
+        if (!streaming) activeControllers.delete(controller);
       }
     },
     onMessage(handler) {

@@ -31,7 +31,11 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
  */
 export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResult {
   const storeRef = useRef<{ key: string | number | undefined; store: AcpSessionStore } | null>(null);
-  if (!storeRef.current || storeRef.current.key !== options.resetKey) {
+  if (
+    !storeRef.current ||
+    storeRef.current.key !== options.resetKey ||
+    storeRef.current.store.isDisposed
+  ) {
     storeRef.current?.store.dispose();
     storeRef.current = {
       key: options.resetKey,
@@ -47,15 +51,25 @@ export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResul
   const store = storeRef.current.store;
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
+  // Dispose on unmount only. The disposal is deferred so React StrictMode's dev-only
+  // mount -> unmount -> mount cycle keeps the same store instead of leaving a disposed one.
+  const mountedRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current++;
+    return () => {
+      mountedRef.current--;
+      setTimeout(() => {
+        if (mountedRef.current === 0 || storeRef.current?.store !== store) store.dispose();
+      }, 0);
+    };
+  }, [store]);
+
   useEffect(() => {
     if (options.autoConnect) {
       void store.connect().catch(() => {
         // Error state is captured on snapshot.error
       });
     }
-    return () => {
-      store.dispose();
-    };
   }, [store, options.autoConnect]);
 
   return {

@@ -10,7 +10,7 @@ Usage:
 Options:
   --agent <cmd>           Local stdio ACP agent executable (e.g. claude-agent-acp, codex, gemini)
   --arg <value>           Argument to pass to the agent (repeatable; or pass after "--")
-  --mcp <cmd>             Inject a stdio MCP server into session/new (repeatable; e.g. "npx formcad mcp" or "cad=npx formcad mcp")
+  --mcp <cmd>             Inject a stdio MCP server into new/loaded sessions (repeatable; e.g. "npx formcad mcp" or "cad=npx formcad mcp")
   --port <number>         WebSocket port (default: 4174)
   --host <address>        Bind host (default: 127.0.0.1)
   --allow-origin <origin> Extra allowed browser Origin (repeatable, or "*" for any)

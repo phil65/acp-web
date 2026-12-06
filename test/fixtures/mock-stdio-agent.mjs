@@ -26,6 +26,11 @@ rl.on("line", (line) => {
     return;
   }
 
+  if (req.method === "session/load") {
+    send({ jsonrpc: "2.0", id: req.id, result: { receivedMcpServers: req.params?.mcpServers ?? [] } });
+    return;
+  }
+
   if (req.method === "session/new") {
     send({
       jsonrpc: "2.0",

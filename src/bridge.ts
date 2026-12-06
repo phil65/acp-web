@@ -5,6 +5,9 @@ import type { Duplex } from "node:stream";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/** ACP methods whose params carry `mcpServers` (the agent starts these MCP servers for the session). */
+const SESSION_SETUP_METHODS = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
+
 export interface AcpBridgeMcpServer {
   name: string;
   command: string;
@@ -18,7 +21,8 @@ export interface AcpBridgeOptions {
   /** Arguments passed to the local stdio ACP agent. */
   agentArgs?: string[];
   /**
-   * Optional stdio MCP servers automatically injected into every `session/new` request's `mcpServers`
+   * Optional stdio MCP servers automatically injected into the `mcpServers` of every
+   * `session/new`, `session/load`, `session/resume` and `session/fork` request
    * list (e.g. `{ name: "formcad", command: "npx", args: ["formcad", "mcp"] }`).
    */
   mcpServers?: AcpBridgeMcpServer[];
@@ -245,6 +249,15 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       }
     });
 
+    child.stdout?.on("end", () => {
+      // Forward a final message that was not newline-terminated.
+      const line = stdoutBuf.trim();
+      stdoutBuf = "";
+      if (line && !socket.destroyed && !closed) {
+        socket.write(encodeWsFrame(0x1, Buffer.from(line, "utf8")));
+      }
+    });
+
     child.stderr?.on("data", (chunk: Buffer) => {
       options.onStderr?.(chunk.toString("utf8"));
     });
@@ -257,7 +270,8 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       cleanup();
     });
 
-    child.on("exit", (code) => {
+    // "close" (not "exit"): fires after stdout has ended, so the last message is forwarded first.
+    child.on("close", (code) => {
       options.onLog?.(`ACP agent exited (code ${code ?? "null"})`);
       if (!socket.destroyed && !closed) {
         sendWsClose(socket, code === 0 ? 1000 : 1011, `Agent exited (${code ?? "signal"})`);
@@ -277,7 +291,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
               method?: string;
               params?: Record<string, unknown>;
             };
-            if (parsed && parsed.method === "session/new") {
+            if (parsed && typeof parsed.method === "string" && SESSION_SETUP_METHODS.has(parsed.method)) {
               const params = (parsed.params ?? {}) as Record<string, unknown>;
               const existing = Array.isArray(params.mcpServers)
                 ? (params.mcpServers as { name?: string }[])
