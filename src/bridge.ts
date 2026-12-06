@@ -1,0 +1,388 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { Duplex } from "node:stream";
+
+const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+export interface AcpBridgeOptions {
+  /** Local stdio ACP agent executable (e.g. `"claude-agent-acp"`, `"codex"`, `"gemini"`, `"node"`). */
+  agentCommand: string;
+  /** Arguments passed to the local stdio ACP agent. */
+  agentArgs?: string[];
+  /** Working directory for the spawned agent process. */
+  cwd?: string;
+  /** Additional environment variables merged with `process.env`. */
+  env?: Record<string, string | undefined>;
+  /** Bind host. Defaults to `"127.0.0.1"` (loopback only for safety). */
+  host?: string;
+  /** TCP port (`0` picks an ephemeral port). Defaults to `4174`. */
+  port?: number;
+  /**
+   * Allowed browser `Origin` values (e.g. `["https://phil65.github.io"]` or `["*"]`).
+   * Loopback origins (`http://localhost:*`, `http://127.0.0.1:*`) and origin-less native clients are always allowed.
+   */
+  allowOrigins?: string[];
+  /** Optional stderr hook for the spawned ACP agent process. */
+  onStderr?: (chunk: string) => void;
+  /** Optional connection lifecycle logger. */
+  onLog?: (message: string) => void;
+}
+
+export interface AcpBridgeHandle {
+  readonly url: string;
+  readonly host: string;
+  readonly port: number;
+  close(): Promise<void>;
+}
+
+/**
+ * Starts a zero-dependency RFC 6455 WebSocket server that bridges browser `AcpClient`
+ * connections (`createWebSocketTransport("ws://127.0.0.1:4174")`) to a local stdio ACP agent.
+ */
+export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBridgeHandle> {
+  const host = options.host ?? "127.0.0.1";
+  const requestedPort = options.port ?? 4174;
+  const allowOrigins = options.allowOrigins ?? [];
+  const activeSockets = new Set<Duplex>();
+  const activeChildren = new Set<ChildProcess>();
+
+  function isOriginAllowed(origin: string | undefined): boolean {
+    if (!origin) return true; // Non-browser clients (Node, Bun, CLI)
+    if (allowOrigins.includes("*")) return true;
+    if (allowOrigins.includes(origin)) return true;
+    try {
+      const parsed = new URL(origin);
+      if (
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]"
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  const server: Server = createServer((req, res) => {
+    const origin = req.headers.origin;
+    if (origin && isOriginAllowed(origin)) {
+      res.setHeader("access-control-allow-origin", origin);
+      res.setHeader("vary", "Origin");
+    }
+    if (req.method === "OPTIONS") {
+      res.setHeader("access-control-allow-methods", "GET, OPTIONS");
+      res.setHeader("access-control-allow-headers", "content-type");
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.url === "/health" || req.url === "/") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          protocol: "acp-ws-bridge",
+          agent: options.agentCommand,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found" }));
+  });
+
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const origin = req.headers.origin;
+    if (!isOriginAllowed(origin)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      options.onLog?.(`Rejected WebSocket upgrade from disallowed origin: ${origin}`);
+      return;
+    }
+
+    const wsKey = req.headers["sec-websocket-key"];
+    if (typeof wsKey !== "string" || !wsKey) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const acceptKey = createHash("sha1")
+      .update(wsKey + WS_MAGIC_GUID)
+      .digest("base64");
+
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${acceptKey}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    activeSockets.add(socket);
+    attachAgentSession(socket, head);
+  });
+
+  function attachAgentSession(socket: Duplex, head: Buffer): void {
+    options.onLog?.(
+      `Client connected; spawning ACP agent: ${options.agentCommand} ${(options.agentArgs ?? []).join(" ")}`.trim(),
+    );
+
+    const child = spawn(options.agentCommand, options.agentArgs ?? [], {
+      cwd: options.cwd ?? process.cwd(),
+      env: { ...process.env, ...options.env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    activeChildren.add(child);
+
+    let closed = false;
+    let stdoutBuf = "";
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      activeSockets.delete(socket);
+      activeChildren.delete(child);
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      if (!child.killed && child.exitCode === null) {
+        child.kill("SIGTERM");
+      }
+      if (!socket.destroyed) {
+        socket.end();
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      let nlIdx: number;
+      while ((nlIdx = stdoutBuf.indexOf("\n")) !== -1) {
+        const line = stdoutBuf.slice(0, nlIdx).trim();
+        stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+        if (!line) continue;
+        if (!socket.destroyed && !closed) {
+          socket.write(encodeWsFrame(0x1, Buffer.from(line, "utf8")));
+        }
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      options.onStderr?.(chunk.toString("utf8"));
+    });
+
+    child.on("error", (err) => {
+      options.onLog?.(`ACP agent process error: ${err.message}`);
+      if (!socket.destroyed && !closed) {
+        sendWsClose(socket, 1011, err.message.slice(0, 120));
+      }
+      cleanup();
+    });
+
+    child.on("exit", (code) => {
+      options.onLog?.(`ACP agent exited (code ${code ?? "null"})`);
+      if (!socket.destroyed && !closed) {
+        sendWsClose(socket, code === 0 ? 1000 : 1011, `Agent exited (${code ?? "signal"})`);
+      }
+      cleanup();
+    });
+
+    const decoder = createWsFrameDecoder({
+      onText(text) {
+        if (closed || !child.stdin || child.stdin.destroyed) return;
+        const trimmed = text.trim();
+        if (!trimmed) return;
+        // Write one JSON-RPC line per message to the stdio ACP agent.
+        child.stdin.write(`${trimmed}\n`);
+      },
+      onPing(payload) {
+        if (!socket.destroyed && !closed) {
+          socket.write(encodeWsFrame(0xa, payload));
+        }
+      },
+      onClose() {
+        if (!socket.destroyed && !closed) {
+          sendWsClose(socket, 1000, "");
+        }
+        cleanup();
+      },
+    });
+
+    if (head.length > 0) {
+      decoder.push(head);
+    }
+
+    socket.on("data", (chunk: Buffer) => {
+      decoder.push(chunk);
+    });
+    socket.on("close", cleanup);
+    socket.on("error", cleanup);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(requestedPort, host, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  const url = `ws://${host}:${actualPort}`;
+
+  return {
+    url,
+    host,
+    port: actualPort,
+    async close() {
+      for (const child of activeChildren) {
+        try {
+          child.stdin?.end();
+          if (!child.killed && child.exitCode === null) child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }
+      activeChildren.clear();
+      for (const s of activeSockets) {
+        try {
+          sendWsClose(s, 1001, "bridge shutting down");
+          s.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      activeSockets.clear();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    },
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Minimal zero-dependency RFC 6455 frame encoder & decoder
+// -----------------------------------------------------------------------------
+
+function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function sendWsClose(socket: Duplex, code: number, reason: string): void {
+  const reasonBuf = Buffer.from(reason, "utf8");
+  const payload = Buffer.alloc(2 + reasonBuf.length);
+  payload.writeUInt16BE(code, 0);
+  reasonBuf.copy(payload, 2);
+  socket.write(encodeWsFrame(0x8, payload));
+}
+
+function createWsFrameDecoder(handlers: {
+  onText: (text: string) => void;
+  onPing: (payload: Buffer) => void;
+  onClose: () => void;
+}): { push(chunk: Buffer): void } {
+  let buffer: Buffer = Buffer.alloc(0);
+  let fragmentedOpcode: number | null = null;
+  let fragmentedChunks: Buffer[] = [];
+
+  return {
+    push(chunk: Buffer) {
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+
+      while (buffer.length >= 2) {
+        const b0 = buffer[0]!;
+        const b1 = buffer[1]!;
+        const fin = (b0 & 0x80) !== 0;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let payloadLen = b1 & 0x7f;
+        let offset = 2;
+
+        if (payloadLen === 126) {
+          if (buffer.length < 4) return;
+          payloadLen = buffer.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (buffer.length < 10) return;
+          payloadLen = Number(buffer.readBigUInt64BE(2));
+          offset = 10;
+        }
+
+        const maskLen = masked ? 4 : 0;
+        const totalLen = offset + maskLen + payloadLen;
+        if (buffer.length < totalLen) return;
+
+        let payload = buffer.subarray(offset + maskLen, totalLen);
+        if (masked) {
+          const mask = buffer.subarray(offset, offset + 4);
+          const unmasked = Buffer.allocUnsafe(payloadLen);
+          for (let i = 0; i < payloadLen; i++) {
+            unmasked[i] = payload[i]! ^ mask[i & 3]!;
+          }
+          payload = unmasked;
+        } else {
+          payload = Buffer.from(payload);
+        }
+
+        buffer = buffer.subarray(totalLen);
+
+        if (opcode === 0x8) {
+          handlers.onClose();
+          return;
+        }
+        if (opcode === 0x9) {
+          handlers.onPing(payload);
+          continue;
+        }
+        if (opcode === 0xa) {
+          continue; // pong
+        }
+
+        if (opcode === 0x1 || opcode === 0x2) {
+          if (fin) {
+            if (opcode === 0x1) handlers.onText(payload.toString("utf8"));
+          } else {
+            fragmentedOpcode = opcode;
+            fragmentedChunks = [payload];
+          }
+        } else if (opcode === 0x0 && fragmentedOpcode !== null) {
+          fragmentedChunks.push(payload);
+          if (fin) {
+            const full = Buffer.concat(fragmentedChunks);
+            if (fragmentedOpcode === 0x1) {
+              handlers.onText(full.toString("utf8"));
+            }
+            fragmentedOpcode = null;
+            fragmentedChunks = [];
+          }
+        }
+      }
+    },
+  };
+}

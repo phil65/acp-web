@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+import { startAcpBridge } from "./bridge.js";
+
+function printHelp(): void {
+  console.log(`acp-web — Browser ACP client & local stdio-to-WebSocket ACP bridge
+
+Usage:
+  acp-web bridge --agent <command> [options] [-- <agent-args...>]
+
+Options:
+  --agent <cmd>           Local stdio ACP agent executable (e.g. claude-agent-acp, codex, gemini)
+  --arg <value>           Argument to pass to the agent (repeatable; or pass after "--")
+  --port <number>         WebSocket port (default: 4174)
+  --host <address>        Bind host (default: 127.0.0.1)
+  --allow-origin <origin> Extra allowed browser Origin (repeatable, or "*" for any)
+  --cwd <dir>             Working directory for the spawned agent process
+  -h, --help              Show this help message
+
+Examples:
+  npx acp-web bridge --agent claude-agent-acp --allow-origin https://phil65.github.io
+  npx acp-web bridge --agent gemini --arg --experimental-acp --port 4174
+`);
+}
+
+async function main(argv: string[]): Promise<void> {
+  if (argv.length === 0 || argv.includes("-h") || argv.includes("--help")) {
+    printHelp();
+    return;
+  }
+
+  const sub = argv[0];
+  if (sub !== "bridge") {
+    console.error(`Unknown command: ${sub}\n`);
+    printHelp();
+    process.exitCode = 1;
+    return;
+  }
+
+  let agentCommand = "";
+  const agentArgs: string[] = [];
+  const allowOrigins: string[] = [];
+  let port = 4174;
+  let host = "127.0.0.1";
+  let cwd: string | undefined;
+
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      agentArgs.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === "--agent" && argv[i + 1]) {
+      agentCommand = argv[++i]!;
+    } else if (arg === "--arg" && argv[i + 1]) {
+      agentArgs.push(argv[++i]!);
+    } else if (arg === "--port" && argv[i + 1]) {
+      port = Number(argv[++i]!);
+    } else if (arg === "--host" && argv[i + 1]) {
+      host = argv[++i]!;
+    } else if (arg === "--allow-origin" && argv[i + 1]) {
+      allowOrigins.push(argv[++i]!);
+    } else if (arg === "--cwd" && argv[i + 1]) {
+      cwd = argv[++i]!;
+    } else {
+      console.error(`Unknown option: ${arg}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  if (!agentCommand) {
+    console.error("Error: --agent <command> is required.\n");
+    printHelp();
+    process.exitCode = 1;
+    return;
+  }
+
+  const handle = await startAcpBridge({
+    agentCommand,
+    agentArgs,
+    port,
+    host,
+    cwd,
+    allowOrigins,
+    onStderr: (chunk) => process.stderr.write(chunk),
+    onLog: (msg) => console.error(`[acp-web bridge] ${msg}`),
+  });
+
+  console.error(
+    `[acp-web bridge] Listening on ${handle.url} -> ${agentCommand}${
+      agentArgs.length > 0 ? " " + agentArgs.join(" ") : ""
+    }`,
+  );
+  console.error(
+    `[acp-web bridge] Allowed origins: localhost, 127.0.0.1${
+      allowOrigins.length > 0 ? ", " + allowOrigins.join(", ") : ""
+    }`,
+  );
+
+  const shutdown = () => {
+    void handle.close().then(() => process.exit(0));
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+main(process.argv.slice(2)).catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});
