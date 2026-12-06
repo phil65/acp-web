@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/phil65/acp-web.git"
+    "url": "git+https://github.com/phil65/acp-web.git"
   },
   "homepage": "https://github.com/phil65/acp-web",
   "bugs": {
@@ -19,7 +19,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "acp-web": "./dist/cli.js"
+    "acp-web": "dist/cli.js"
   },
   "exports": {
     ".": {
