@@ -1,41 +1,44 @@
 # acp-web
 
-**Zero-dependency browser & web [Agent Client Protocol (ACP)](https://agentclientprotocol.com) client, in-browser BYOK-as-ACP agent shim, and local stdio-to-WebSocket ACP bridge.**
+**Zero-dependency browser & web [Agent Client Protocol (ACP v2)](https://agentclientprotocol.com) client, transparent ACP v1 compatibility layer, in-browser BYOK-as-ACP agent shim, and local stdio-to-WebSocket ACP bridge.**
 
-Build your web app UI once against **one protocol (ACP)** — then let users seamlessly choose between:
+Build your web app UI once against **ACP v2** — then let users seamlessly choose between:
 
-1. **BYOK in the browser** (`createByokTransport`) — works on static HTML / GitHub Pages with OpenRouter, OpenAI, or any OpenAI-compatible CORS API, managing multi-session history, SSE streaming, reasoning chunks, cancellation, and multi-step tool calling (including wiring any in-browser MCP handler like [`formcad`](https://github.com/phil65/formcad)'s `createMcpHandler()`).
+1. **BYOK in the browser** (`createByokTransport`) — works on static HTML / GitHub Pages with OpenRouter, OpenAI, Anthropic, Gemini, or any OpenAI-compatible CORS API, speaking ACP v2 natively with multi-session history, SSE streaming, reasoning chunks, cancellation, and multi-step tool calling (including wiring any in-browser MCP handler like [`formcad`](https://github.com/phil65/formcad)'s `createMcpHandler()`).
 2. **Remote ACP HTTP/SSE servers** (`createHttpSseTransport`) — connects directly to Streamable HTTP ACP endpoints (like Contexter `/api/acp`).
-3. **Local stdio ACP agents** (`createWebSocketTransport` + `npx acp-web bridge`) — connects even a static HTTPS site to local agents (`claude-agent-acp`, `codex`, `gemini`, etc.) over loopback WebSocket with Origin validation.
+3. **Local stdio ACP agents** (`createWebSocketTransport` + `npx acp-web bridge`) — connects even a static HTTPS site to local agents (`claude-agent-acp`, `codex`, `gemini`, etc.) over loopback WebSocket with Origin validation, and exposes in-browser tools to them via **MCP over ACP** (`mcp/message`).
 
 ```text
                        ┌─────────────────────────────────────────────┐
                        │         Your Web App / Static Site          │
-                       │               new AcpClient()               │
+                       │      new AcpClient() (ACP v2 + v1 compat)   │
                        └───────┬──────────────┬──────────────┬───────┘
                                │              │              │
          ┌─────────────────────┘              │              └──────────────────────┐
          ▼                                    ▼                                     ▼
   createByokTransport()            createHttpSseTransport()            createWebSocketTransport()
-  (in-browser ByokAcpAgent)        (POST + text/event-stream)          (ws://127.0.0.1:4174)
+  (in-browser ByokAcpAgent, v2)    (POST + text/event-stream)          (ws://127.0.0.1:4174)
          │                                    │                                     │
          ▼                                    ▼                                     ▼
-  OpenRouter / OpenAI /            Remote ACP Server                   npx acp-web bridge
-  local Ollama (CORS)              (e.g. /api/acp)                     (zero-dep RFC 6455 WS)
+  OpenRouter / Anthropic /         Remote ACP Server                   npx acp-web bridge
+  Gemini / OpenAI / Ollama         (v2 or v1 via compat)               (zero-dep RFC 6455 WS)
          │                                                                          │
          ▼                                                                          ▼
   Browser tools & MCP handlers                                         Local stdio ACP agent
-  (toolsFromMcpHandler)                                                (claude-agent-acp, etc.)
+  (toolsFromMcpHandler)                                                (v2 or v1, + MCP over ACP)
 ```
 
 ## Features
 
-- **Zero runtime dependencies** — pure TypeScript/ESM; root entrypoint (`acp-web`) and `acp-web/byok` have zero `node:*` imports (~42 KB unminified browser bundle).
-- **Unified `AcpClient`** — standard ACP JSON-RPC 2.0 (`initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/list`, `session/close`, `session/set_config_option`), live `session/update` streaming (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `state_update`, `usage_update`, `session_info_update`, `config_option_update`), `session/request_permission`, and client-side `mcp/message` (MCP-over-ACP).
-- **In-browser `ByokAcpAgent`** — speaks real ACP over an in-memory transport with native browser CORS adapters for **OpenRouter / OpenAI / Ollama**, **Anthropic** (`provider: "anthropic"`, using `anthropic-dangerous-direct-browser-access`), and **Google Gemini** (`provider: "gemini"`): SSE streaming, reasoning/thinking chunks, multi-step tool loops, vision attachments (automatically forwarding tool-returned PNGs to vision models!), `AbortController` cancellation, and optional `localStorage` session persistence.
+- **Zero runtime dependencies** — pure TypeScript/ESM; root entrypoint (`acp-web`) and `acp-web/byok` have zero `node:*` imports and require no `@types/node`.
+- **ACP v2-first `AcpClient`** — speaks `PROTOCOL_VERSION = 2` (`initialize` with `info`/`capabilities`, `session/new`, `session/resume`, `session/prompt`, `session/cancel`, `session/list`, `session/close`, `session/set_config_option`), tracks `client.agentCapabilities`, streams v2 `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call_update`, `tool_call_content_chunk`, `state_update`, `plan_update`, `usage_update`, `session_info_update`, `config_option_update`), and resolves `prompt()` on the turn's `idle` `state_update` (rejecting with `AcpError` on `stopReason: "error"`).
+- **Transparent ACP v1 compatibility layer** — applied automatically inside `AcpClient` for every transport (`wrapV1CompatTransport`). Real v2 agents pass straight through untouched; v1 agents (`protocolVersion: 1`, or v1-shaped servers echoing `2` with `agentInfo`/`agentCapabilities` and no `info`) are translated in place (config options, models/modes, prompt lifecycle, `tool_call` → `tool_call_update`, v1 diffs, `plan` → `plan_update`, `session/request_permission` `toolCall` → `title` + `subject`, capability flags).
+- **Spec MCP over ACP (`mcpServers` / `mcp/message`)** — pass client-side `McpHandlerLike` servers to `new AcpClient(transport, { mcpServers })`. Each gets a unique `serverId` and is automatically declared as `{ type: "acp", name, serverId }` on `session/new` and `session/resume` whenever the agent advertises `capabilities.session.mcp.acp` (or v1 `mcpCapabilities.acp`). Incoming `mcp/message` requests return `{ result }` or `{ error }` per `MessageMcpResponse`; incoming notifications are forwarded without replying.
+- **Capability-gated `systemPrompt` & `_meta` passthrough** — pass `systemPrompt` (a plain string wrapped as `{ mode: "append", content: [{ type: "text", text }] }`, or a full v2 `SystemPrompt`) to `newSession()` / `resumeSession()`; it is sent only when the agent advertises `capabilities.session.systemPrompt`. Pass `_meta` directly for agent-specific options such as Claude Code's `{ claudeCode: { options: { tools: [], strictMcpConfig: true } } }`.
+- **In-browser `ByokAcpAgent`** — speaks ACP v2 natively over an in-memory transport with native browser CORS adapters for **OpenRouter / OpenAI / Ollama**, **Anthropic** (`provider: "anthropic"`, using `anthropic-dangerous-direct-browser-access`), and **Google Gemini** (`provider: "gemini"`): SSE streaming, reasoning/thinking chunks, multi-step tool loops, vision attachments (automatically forwarding tool-returned PNGs to vision models), `AbortController` cancellation, `session/resume` with `replayFrom`, and optional `localStorage` persistence.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
-- **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency).
-- **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic MCP server injection into `session/new` / `session/load` / `session/resume` / `session/fork`, `/health` endpoint, and explicit `Origin` allow-listing.
+- **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency, React StrictMode-safe).
+- **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic MCP server injection for both v2 (`session/new`, `session/resume`, `session/fork` with `type: "stdio"`) and v1 (`session/new`, `session/load` untagged), `--unset-env`, `/health` endpoint, and explicit `Origin` allow-listing.
 
 ## Installation
 
@@ -85,18 +88,18 @@ const turn = await client.prompt(sessionId, "What time is it?", {
     if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
       streamToUi(update.content.text);
     }
-    if (update.sessionUpdate === "tool_call") {
-      showToolBadge(update.title, update.status);
+    if (update.sessionUpdate === "tool_call_update") {
+      showToolBadge(update.title ?? update.toolCallId, update.status ?? "pending");
     }
   },
 });
 
-console.log(turn.text, turn.usage);
+console.log(turn.messageId, turn.text, turn.usage);
 ```
 
-### 2. Wire any in-browser MCP Handler (e.g. FormCAD) in 1 Line
+### 2. Wire an In-Browser MCP Handler to BYOK or an External Agent (MCP over ACP)
 
-`ByokAcpAgent` accepts any `McpHandlerLike` (`{ handleRequest(jsonRpcReq) }`). Tool-returned `image/png` blocks are both streamed to your UI (`tool_call_update` / `turn.images`) AND attached as vision `image_url` inputs on the next model step so vision models can visually inspect renders!
+**With `ByokAcpAgent`** (runs tools directly in the browser loop, attaching returned PNGs for vision models):
 
 ```ts
 import { createMcpHandler } from "formcad/mcp";
@@ -115,6 +118,41 @@ const turn = await client.prompt(sessionId, "Design a 60mm NEMA-17 mounting plat
 // turn.images contains the rendered PNGs; the model already inspected them visually!
 ```
 
+**With an external ACP agent (e.g. `claude-agent-acp` over the local bridge)** using **MCP over ACP** (`mcpServers` + `systemPrompt` + `_meta` for Claude Code):
+
+```ts
+import { createMcpHandler } from "formcad/mcp";
+import { AcpClient, createWebSocketTransport, approveAllPermissions, rejectAllPermissions } from "acp-web";
+
+const client = new AcpClient(createWebSocketTransport("ws://127.0.0.1:4174"), {
+  // Automatically declared as { type: "acp", name: "formcad", serverId } on session/new & session/resume
+  // when the agent advertises capabilities.session.mcp.acp (or v1 mcpCapabilities.acp).
+  mcpServers: {
+    formcad: createMcpHandler(),
+  },
+  onPermissionRequest: async (params) =>
+    confirm(`Allow the agent to run: ${params.title}?`)
+      ? approveAllPermissions(params)
+      : rejectAllPermissions(params),
+});
+
+await client.initialize();
+const { sessionId } = await client.newSession({
+  cwd: "/",
+  // Sent as { mode: "append", content: [{ type: "text", text }] } only when the agent advertises
+  // capabilities.session.systemPrompt (dropped otherwise).
+  systemPrompt: "You are a CAD assistant. Use only the formcad MCP tools.",
+  // Claude Code-specific options: disable built-in tools & global MCP config so only formcad is exposed.
+  _meta: {
+    claudeCode: {
+      options: { tools: [], strictMcpConfig: true },
+    },
+  },
+});
+
+const turn = await client.prompt(sessionId, "Make the plate 60 mm wide.");
+```
+
 ### 3. Connect to a Remote Streamable HTTP/SSE ACP Server
 
 ```ts
@@ -131,7 +169,7 @@ const { sessionId } = await client.newSession();
 const turn = await client.prompt(sessionId, "Summarize my open project notes.");
 ```
 
-### 4. Connect to a Local Stdio ACP Agent (with optional `--mcp` injection)
+### 4. Connect to a Local Stdio ACP Agent (v2 or v1, with optional `--mcp` injection)
 
 Run the zero-dependency loopback bridge locally:
 
@@ -149,30 +187,6 @@ The agent inherits the bridge's environment. `--unset-env NAME` (repeatable) rem
 Claude Code bills `ANTHROPIC_API_KEY` when it is set instead of using your Claude subscription
 login, so the bridge warns when a Claude agent would receive it.
 
-Then connect with the **exact same `AcpClient`**:
-
-```ts
-import {
-  AcpClient,
-  approveAllPermissions,
-  createWebSocketTransport,
-  rejectAllPermissions,
-} from "acp-web";
-
-const client = new AcpClient(createWebSocketTransport("ws://127.0.0.1:4174"), {
-  // Ask the user before the agent runs commands or edits files (see "Permissions" below).
-  onPermissionRequest: async (params) => {
-    const title = (params.toolCall as { title?: string } | undefined)?.title ?? "an action";
-    return confirm(`Allow the agent to run: ${title}?`)
-      ? approveAllPermissions(params)
-      : rejectAllPermissions(params);
-  },
-});
-await client.initialize();
-const { sessionId } = await client.newSession();
-const turn = await client.prompt(sessionId, "Inspect the current workspace.");
-```
-
 You can also embed the bridge programmatically in Node.js:
 
 ```ts
@@ -188,11 +202,13 @@ console.log("Bridge listening on", bridge.url);
 
 #### Permissions
 
-Before a local agent runs a shell command or edits a file it sends `session/request_permission`.
-`AcpClient` answers it with `onPermissionRequest`; **without a handler every request is rejected**,
-so a page connected to the bridge cannot make the agent act without someone agreeing. Ask the
-user (as above), or pass `onPermissionRequest: approveAllPermissions` to auto-approve explicitly,
-only where the agent may act unattended. The in-browser BYOK agent never requests permissions.
+Before a local agent runs a shell command or edits a file it sends `session/request_permission`
+(v2 shape: `{ sessionId, title, description?, subject?, options }`; v1 requests are normalized
+automatically by the compat layer). `AcpClient` answers it with `onPermissionRequest`; **without a
+handler every request is rejected**, so a page connected to the bridge cannot make the agent act
+without someone agreeing. Ask the user, or pass `onPermissionRequest: approveAllPermissions` to
+auto-approve explicitly only where the agent may act unattended. The in-browser BYOK agent never
+requests permissions.
 
 ### 5. React Hook (`acp-web/react`) & Headless `AcpSessionStore`
 
@@ -214,10 +230,10 @@ export function ChatPanel({ apiKey }: { apiKey: string }) {
 
 | Import | Environment | Contents |
 | --- | --- | --- |
-| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `toolsFromMcpHandler`, ACP types & `AcpError` |
+| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toolsFromMcpHandler`, `PROTOCOL_VERSION`, ACP v2 types & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
-| `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
+| `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 
 ## Development
 

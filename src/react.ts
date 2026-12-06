@@ -18,7 +18,7 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
   send: (content: string | ContentBlock[]) => Promise<void>;
   cancel: () => Promise<void>;
   setModel: (modelId: string) => Promise<void>;
-  setConfigOption: (configId: string, value: string) => Promise<void>;
+  setConfigOption: (configId: string, value: string | boolean) => Promise<void>;
   reset: () => void;
   store: AcpSessionStore;
 }

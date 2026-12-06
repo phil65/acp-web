@@ -1,0 +1,676 @@
+import { describe, expect, test } from "bun:test";
+import {
+  AcpClient,
+  AcpError,
+  approveAllPermissions,
+  createMemoryTransportPair,
+  formatRpcErrorDetail,
+  isV1InitializeResult,
+  PROTOCOL_VERSION,
+  type JsonRpcMessage,
+  type McpHandlerLike,
+  type RequestPermissionRequest,
+  type SessionUpdate,
+} from "../src/index.js";
+
+type RpcMsg = Record<string, unknown>;
+
+interface V1MockOptions {
+  protocolVersion?: number;
+  supportsClose?: boolean;
+  antigravitySystemPrompt?: boolean;
+  nativeSystemPrompt?: boolean;
+  mcpAcp?: boolean;
+  /** Emulate native v1 configOptions (using `id` instead of `configId`). */
+  nativeConfigOptions?: boolean;
+  onPrompt?: (
+    params: RpcMsg,
+    notify: (method: string, params: RpcMsg) => void,
+    requestClient: (method: string, params: RpcMsg) => Promise<RpcMsg>,
+  ) => Promise<RpcMsg | { __error: { code: number; message: string; data?: unknown } }>;
+}
+
+interface V1MockLog {
+  methods: string[];
+  news: RpcMsg[];
+  resumes: RpcMsg[];
+  setConfigOptions: RpcMsg[];
+  setModels: RpcMsg[];
+  setModes: RpcMsg[];
+  closes: RpcMsg[];
+  clientResponses: RpcMsg[];
+}
+
+function createV1Agent(opts: V1MockOptions = {}) {
+  const [clientTransport, agentTransport] = createMemoryTransportPair();
+  const log: V1MockLog = {
+    methods: [],
+    news: [],
+    resumes: [],
+    setConfigOptions: [],
+    setModels: [],
+    setModes: [],
+    closes: [],
+    clientResponses: [],
+  };
+
+  let currentModel = "gemini-4-neon";
+  let currentMode = "default";
+  let currentThought = "high";
+  let agentReqId = 1000;
+  const pendingClientReqs = new Map<number, (msg: RpcMsg) => void>();
+
+  const makeNativeConfigOptions = () => [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: currentThought,
+      options:
+        currentModel === "gemini-4-neon"
+          ? [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+              { value: "xhigh", name: "Extra" },
+            ]
+          : [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+            ],
+    },
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: currentMode,
+      options: [
+        { value: "default", name: "Default" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+  ];
+
+  const emit = (msg: RpcMsg) => {
+    void agentTransport.send(msg as unknown as JsonRpcMessage);
+  };
+  const notify = (method: string, params: RpcMsg) =>
+    emit({ jsonrpc: "2.0", method, params });
+  const requestClient = (method: string, params: RpcMsg) =>
+    new Promise<RpcMsg>((resolve) => {
+      const id = agentReqId++;
+      pendingClientReqs.set(id, resolve);
+      emit({ jsonrpc: "2.0", id, method, params });
+    });
+
+  agentTransport.onMessage((raw) => {
+    void (async () => {
+      const msg = raw as unknown as RpcMsg;
+      if (typeof msg.id === "number" && !msg.method && pendingClientReqs.has(msg.id)) {
+        const resolve = pendingClientReqs.get(msg.id)!;
+        pendingClientReqs.delete(msg.id);
+        log.clientResponses.push(msg);
+        resolve(msg);
+        return;
+      }
+
+      const method = String(msg.method ?? "");
+      const params = (msg.params ?? {}) as RpcMsg;
+      log.methods.push(method);
+
+      if (method === "initialize") {
+        emit({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: opts.protocolVersion ?? 1,
+            agentInfo: { name: "Fake v1 Agent", version: "1.5.24" },
+            agentCapabilities: {
+              loadSession: true,
+              promptCapabilities: { image: true, audio: false, embeddedContext: true },
+              mcpCapabilities: {
+                http: true,
+                ...(opts.mcpAcp ? { acp: true } : {}),
+              },
+              sessionCapabilities: {
+                ...(opts.supportsClose ? { close: {} } : {}),
+                ...(opts.nativeSystemPrompt ? { systemPrompt: {} } : {}),
+              },
+              ...(opts.antigravitySystemPrompt
+                ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
+                : {}),
+            },
+            authMethods: [{ id: "oauth-personal", name: "Google", description: "OAuth" }],
+          },
+        });
+        return;
+      }
+
+      if (method === "session/new") {
+        log.news.push(params);
+        emit({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: opts.nativeConfigOptions
+            ? {
+                sessionId: "v1-sess-1",
+                configOptions: makeNativeConfigOptions(),
+                availableCommands: [
+                  {
+                    name: "review",
+                    description: "Review code",
+                    input: { hint: "file" },
+                  },
+                ],
+              }
+            : {
+                sessionId: "v1-sess-1",
+                models: {
+                  currentModelId: currentModel,
+                  availableModels: [
+                    { modelId: "gemini-4-neon", name: "Gemini 4 Neon" },
+                    { modelId: "claude-opus-5-5", name: "Claude Opus 5.5" },
+                  ],
+                },
+                modes: {
+                  currentModeId: currentMode,
+                  availableModes: [
+                    { id: "default", name: "Default" },
+                    { id: "plan", name: "Plan" },
+                  ],
+                },
+              },
+        });
+        return;
+      }
+
+      if (method === "session/resume") {
+        log.resumes.push(params);
+        emit({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            configOptions: opts.nativeConfigOptions ? makeNativeConfigOptions() : undefined,
+          },
+        });
+        return;
+      }
+
+      if (method === "session/set_config_option") {
+        log.setConfigOptions.push(params);
+        if (params.configId === "model") currentModel = String(params.value);
+        if (params.configId === "mode") currentMode = String(params.value);
+        if (params.configId === "thought_level") currentThought = String(params.value);
+        emit({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { configOptions: makeNativeConfigOptions() },
+        });
+        return;
+      }
+
+      if (method === "session/set_model") {
+        log.setModels.push(params);
+        currentModel = String(params.modelId);
+        emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+        return;
+      }
+
+      if (method === "session/set_mode") {
+        log.setModes.push(params);
+        currentMode = String(params.modeId);
+        emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+        return;
+      }
+
+      if (method === "session/close") {
+        log.closes.push(params);
+        emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+        return;
+      }
+
+      if (method === "session/prompt") {
+        const outcome = opts.onPrompt
+          ? await opts.onPrompt(params, notify, requestClient)
+          : { stopReason: "end_turn" };
+        if ("__error" in outcome && outcome.__error) {
+          emit({ jsonrpc: "2.0", id: msg.id, error: outcome.__error });
+        } else {
+          emit({ jsonrpc: "2.0", id: msg.id, result: outcome });
+        }
+        return;
+      }
+
+      if (msg.id !== undefined) {
+        emit({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        });
+      }
+    })();
+  });
+
+  return { clientTransport, agentTransport, log };
+}
+
+describe("ACP v1 helpers", () => {
+  test("detects standard v1 and v1-shaped responses claiming v2", () => {
+    expect(isV1InitializeResult({ protocolVersion: 1, agentInfo: { name: "agy" } })).toBe(true);
+    expect(
+      isV1InitializeResult({
+        protocolVersion: 2,
+        agentInfo: { name: "antigravity-acp", version: "1.5.2" },
+        agentCapabilities: {},
+      }),
+    ).toBe(true);
+    expect(
+      isV1InitializeResult({
+        protocolVersion: 2,
+        info: { name: "claude-agent-acp", version: "0.24.0" },
+        capabilities: {},
+      }),
+    ).toBe(false);
+    expect(isV1InitializeResult({ protocolVersion: 3, info: { name: "future" } })).toBe(false);
+  });
+
+  test("extracts details from JSON-RPC error data cleanly", () => {
+    expect(formatRpcErrorDetail("Internal error", { details: "OAuth token expired" })).toBe(
+      "Internal error: OAuth token expired",
+    );
+    expect(formatRpcErrorDetail("Internal error", "Rate limit exceeded")).toBe(
+      "Internal error: Rate limit exceeded",
+    );
+    expect(formatRpcErrorDetail("Auth required", { message: "Auth required" })).toBe(
+      "Auth required",
+    );
+    expect(formatRpcErrorDetail("Internal error", undefined)).toBe("Internal error");
+  });
+});
+
+describe("ACP v1 compatibility transport", () => {
+  test("normalizes native v1 configOptions, strips v2 type discriminator, and forwards session/close", async () => {
+    const { clientTransport, log } = createV1Agent({
+      protocolVersion: 1,
+      supportsClose: true,
+      nativeConfigOptions: true,
+    });
+
+    using client = new AcpClient(clientTransport);
+    const init = await client.initialize();
+    expect(init.protocolVersion).toBe(PROTOCOL_VERSION);
+    expect(init.info.name).toBe("Fake v1 Agent");
+    expect(init.info.version).toBe("1.5.24");
+    // v1 boolean promptCapabilities/mcpCapabilities normalized to v2 capability objects
+    expect(init.capabilities?.session?.prompt?.image).toEqual({});
+    expect(init.capabilities?.session?.prompt?.audio).toBeUndefined();
+    expect(init.capabilities?.session?.prompt?.embeddedContext).toEqual({});
+    expect(init.capabilities?.session?.mcp?.http).toEqual({});
+    expect(init.capabilities?.session?.mcp?.acp).toBeUndefined();
+    expect(init.authMethods?.[0]?.methodId).toBe("oauth-personal");
+
+    const session = await client.newSession();
+    expect(session.sessionId).toBe("v1-sess-1");
+    expect(session.configOptions?.map((o) => o.configId)).toEqual([
+      "model",
+      "thought_level",
+      "mode",
+    ]);
+    expect(session.availableCommands).toEqual([
+      {
+        type: "command",
+        name: "review",
+        description: "Review code",
+        input: { type: "text", hint: "file" },
+      },
+    ]);
+
+    // Switch model -> dynamic thought_level options update
+    const updated = await client.setConfigOption(session.sessionId, "model", "claude-opus-5-5");
+    expect(log.setConfigOptions[0]).not.toHaveProperty("type");
+    expect(log.setConfigOptions[0]).toMatchObject({
+      sessionId: "v1-sess-1",
+      configId: "model",
+      value: "claude-opus-5-5",
+    });
+    const opusThought = updated.configOptions.find((o) => o.configId === "thought_level");
+    expect(opusThought?.type).toBe("select");
+    if (opusThought?.type === "select") {
+      expect(opusThought.options.map((o) => ("value" in o ? o.value : ""))).toEqual([
+        "low",
+        "high",
+      ]);
+    }
+
+    await client.closeSession(session.sessionId);
+    expect(log.closes).toHaveLength(1);
+  });
+
+  test("synthesizes model/mode options from v1 models+modes (even when echoing v2) and short-circuits unsupported session/close", async () => {
+    const { clientTransport, log } = createV1Agent({
+      protocolVersion: 2, // v1-shaped server claiming 2
+      supportsClose: false,
+      nativeConfigOptions: false,
+    });
+
+    using client = new AcpClient(clientTransport);
+    const init = await client.initialize();
+    expect(init.info.name).toBe("Fake v1 Agent");
+
+    const session = await client.newSession();
+    const modelOpt = session.configOptions?.find((o) => o.category === "model");
+    const modeOpt = session.configOptions?.find((o) => o.category === "mode");
+    expect(modelOpt?.configId).toBe("__v1_model__");
+    expect(modeOpt?.configId).toBe("__v1_mode__");
+
+    const afterModel = await client.setConfigOption(
+      session.sessionId,
+      "__v1_model__",
+      "claude-opus-5-5",
+    );
+    expect(log.setModels).toEqual([{ sessionId: "v1-sess-1", modelId: "claude-opus-5-5" }]);
+    expect(afterModel.configOptions.find((o) => o.configId === "__v1_model__")?.currentValue).toBe(
+      "claude-opus-5-5",
+    );
+
+    const afterMode = await client.setConfigOption(session.sessionId, "__v1_mode__", "plan");
+    expect(log.setModes).toEqual([{ sessionId: "v1-sess-1", modeId: "plan" }]);
+    expect(afterMode.configOptions.find((o) => o.configId === "__v1_mode__")?.currentValue).toBe(
+      "plan",
+    );
+
+    // session/close short-circuited because agent didn't advertise close
+    await client.closeSession(session.sessionId);
+    expect(log.closes).toHaveLength(0);
+  });
+
+  test("runs a complete v1 turn: chunks, plan, tool_call + diff, permission, current_mode_update, antigravity systemPrompt, and MCP over ACP", async () => {
+    const mcpCalls: unknown[] = [];
+    const clientMcp: McpHandlerLike = {
+      async handleRequest(req) {
+        mcpCalls.push(req);
+        return { jsonrpc: "2.0", id: req.id ?? null, result: { tools: [{ name: "box" }] } };
+      },
+    };
+
+    const { clientTransport, log } = createV1Agent({
+      protocolVersion: 1,
+      nativeConfigOptions: true,
+      antigravitySystemPrompt: true,
+      mcpAcp: true,
+      onPrompt: async (params, notify, requestClient) => {
+        const sessionId = String(params.sessionId);
+        // Call the client's MCP-over-ACP server declared on session/new!
+        const acpServer = (
+          log.news[0]?.mcpServers as { type?: string; name?: string; serverId?: string }[]
+        )?.find((s) => s.type === "acp");
+        expect(acpServer?.name).toBe("cad");
+        const mcpResp = await requestClient("mcp/message", {
+          serverId: acpServer!.serverId,
+          requestId: "req-1",
+          method: "tools/list",
+        });
+        expect(mcpResp.result).toEqual({ result: { tools: [{ name: "box" }] } });
+
+        // v1 chunks without messageId
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "Thinking..." },
+          },
+        });
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "plan",
+            entries: [{ content: "Read file", priority: "high", status: "in_progress" }],
+          },
+        });
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-1",
+            name: "edit_file",
+            title: "Edit notes",
+            status: "in_progress",
+            rawInput: { path: "/notes.md" },
+          },
+        });
+        // v1 permission request uses `toolCall` instead of v2 `title` + `subject`
+        await requestClient("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: "tc-1", title: "Edit notes" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-1",
+            status: "completed",
+            content: [{ type: "diff", path: "/notes.md", oldText: "a", newText: "b" }],
+          },
+        });
+        notify("session/update", {
+          sessionId,
+          update: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+        });
+        notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Hello from v1!" },
+          },
+        });
+        return {
+          stopReason: "end_turn",
+          usage: { inputTokens: 120, outputTokens: 30 },
+        };
+      },
+    });
+
+    const seenPermRequests: RequestPermissionRequest[] = [];
+    using client = new AcpClient(clientTransport, {
+      mcpServers: { cad: clientMcp },
+      onPermissionRequest: async (req) => {
+        seenPermRequests.push(req);
+        return approveAllPermissions(req);
+      },
+    });
+
+    const init = await client.initialize();
+    expect(init.capabilities?.session?.systemPrompt).toEqual({});
+    expect(init.capabilities?.session?.mcp?.acp).toEqual({});
+
+    const session = await client.newSession({
+      systemPrompt: "Be concise.",
+      mcpServers: [{ type: "stdio", name: "helper", command: "/usr/bin/helper", args: ["--run"] }],
+    });
+
+    // Antigravity systemPrompt.append rewritten into _meta and stripped from top-level
+    expect(log.news[0]).not.toHaveProperty("systemPrompt");
+    expect(
+      (log.news[0]?._meta as { antigravity?: { systemPrompt?: { append?: string } } })?.antigravity
+        ?.systemPrompt?.append,
+    ).toBe("Be concise.");
+    // v2 stdio server stripped `type: "stdio"` for v1 agent, while acp server kept `type: "acp"`
+    const sentServers = log.news[0]?.mcpServers as Record<string, unknown>[];
+    expect(sentServers.find((s) => s.name === "helper")).toEqual({
+      name: "helper",
+      command: "/usr/bin/helper",
+      args: ["--run"],
+      env: [],
+    });
+    expect(sentServers.find((s) => s.name === "cad")).toMatchObject({
+      type: "acp",
+      name: "cad",
+    });
+
+    const updates: SessionUpdate[] = [];
+    const turn = await client.prompt(session.sessionId, "Do the thing", {
+      onUpdate: (u) => updates.push(u),
+    });
+
+    expect(turn.messageId).toBe("v1-prompt-1");
+    expect(turn.stopReason).toBe("end_turn");
+    expect(turn.thoughts).toBe("Thinking...");
+    expect(turn.text).toBe("Hello from v1!");
+    expect(turn.usage).toEqual({ inputTokens: 120, outputTokens: 30, totalTokens: 150 });
+    expect(turn.toolCalls).toHaveLength(1);
+    expect(turn.toolCalls[0]?.status).toBe("completed");
+
+    // Verify v1 -> v2 normalized notifications
+    const planUpdate = updates.find((u) => u.sessionUpdate === "plan_update");
+    expect(planUpdate).toEqual({
+      sessionUpdate: "plan_update",
+      plan: {
+        type: "items",
+        planId: "default",
+        entries: [{ content: "Read file", priority: "high", status: "in_progress" }],
+      },
+    });
+    const diffUpdate = updates.find(
+      (u) => u.sessionUpdate === "tool_call_update" && u.status === "completed",
+    );
+    expect(diffUpdate?.sessionUpdate === "tool_call_update" && diffUpdate.content).toEqual([
+      { type: "diff", changes: [{ operation: "modify", path: "/notes.md" }] },
+    ]);
+    const modeUpdate = updates.find((u) => u.sessionUpdate === "config_option_update");
+    expect(
+      modeUpdate?.sessionUpdate === "config_option_update" &&
+        modeUpdate.configOptions.find((o) => o.configId === "mode")?.currentValue,
+    ).toBe("plan");
+
+    // Permission request translated to v2 shape (`title` + `subject`)
+    expect(seenPermRequests).toHaveLength(1);
+    expect(seenPermRequests[0]?.title).toBe("Edit notes");
+    expect(seenPermRequests[0]?.subject).toEqual({
+      type: "tool_call",
+      toolCall: { toolCallId: "tc-1", title: "Edit notes" },
+    });
+    expect(mcpCalls).toHaveLength(1);
+  });
+
+  test("surfaces JSON-RPC error data.details cleanly when a v1 prompt fails", async () => {
+    const { clientTransport } = createV1Agent({
+      protocolVersion: 1,
+      onPrompt: async () => ({
+        __error: {
+          code: -32603,
+          message: "Internal error",
+          data: { details: "Invalid OAuth credentials" },
+        },
+      }),
+    });
+
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+
+    let caught: unknown;
+    try {
+      await client.prompt(sessionId, "Hello");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AcpError);
+    expect((caught as AcpError).code).toBe(-32603);
+    expect((caught as AcpError).message).toBe("Internal error: Invalid OAuth credentials");
+  });
+
+  test("rejects concurrent steering prompts against a v1 agent with -32601", async () => {
+    let releaseFirst!: () => void;
+    const { clientTransport } = createV1Agent({
+      protocolVersion: 1,
+      onPrompt: async () => {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return { stopReason: "end_turn" };
+      },
+    });
+
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+
+    const firstTurn = client.prompt(sessionId, "First");
+    // Wait until the v1 agent received the first prompt
+    await new Promise((r) => setTimeout(r, 10));
+
+    let steeringErr: unknown;
+    try {
+      await client.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "Steer" }],
+      });
+    } catch (err) {
+      steeringErr = err;
+    }
+    expect(steeringErr).toBeInstanceOf(AcpError);
+    expect((steeringErr as AcpError).code).toBe(-32601);
+
+    releaseFirst();
+    expect((await firstTurn).stopReason).toBe("end_turn");
+  });
+
+  test("passes real v2 agents straight through untouched", async () => {
+    const [clientTransport, agentTransport] = createMemoryTransportPair();
+    const seenRequests: JsonRpcMessage[] = [];
+
+    agentTransport.onMessage((msg) => {
+      seenRequests.push(msg);
+      if (!("method" in msg) || !("id" in msg)) return;
+      if (msg.method === "initialize") {
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "real-v2", version: "2.0.0" },
+            capabilities: { session: { systemPrompt: {}, mcp: { acp: {} } } },
+          },
+        });
+      } else if (msg.method === "session/set_config_option") {
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { configOptions: [] },
+        });
+      }
+    });
+
+    using client = new AcpClient(clientTransport);
+    const init = await client.initialize();
+    expect(init.info.name).toBe("real-v2");
+
+    // v2 `type: "id"` is NOT stripped when speaking to a real v2 agent
+    await client.setConfigOption("s1", "model", "m2");
+    const setReq = seenRequests.find(
+      (m) => "method" in m && m.method === "session/set_config_option",
+    );
+    expect(setReq && "params" in setReq && setReq.params).toEqual({
+      sessionId: "s1",
+      configId: "model",
+      type: "id",
+      value: "m2",
+    });
+  });
+});

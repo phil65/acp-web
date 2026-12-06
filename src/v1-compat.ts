@@ -1,0 +1,1097 @@
+import type { AcpTransport, JsonRpcId, JsonRpcMessage } from "./protocol.js";
+
+/**
+ * Bidirectional ACP v1 <-> v2 JSON-RPC message adapter for `AcpTransport`.
+ *
+ * `AcpClient` speaks ACP v2 (`PROTOCOL_VERSION = 2`). Many existing ACP agents
+ * still speak ACP v1. This adapter inspects the agent's `initialize` response:
+ * - Real ACP v2 agents (`protocolVersion === 2` with v2's required `info` field)
+ *   switch the transport to zero-overhead pass-through.
+ * - ACP v1 agents (`protocolVersion === 1`, or v1-shaped servers that echo `2`
+ *   with `agentInfo`/`agentCapabilities` and no `info`) are translated in place
+ *   so `AcpClient` sees a spec-compliant ACP v2 connection.
+ */
+
+type RequestId = JsonRpcId | null;
+type JsonRecord = Record<string, unknown>;
+
+interface WireMessage extends JsonRecord {
+  jsonrpc?: string;
+  id?: RequestId;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: unknown;
+}
+
+type InFlightRequest =
+  | { kind: "initialize" }
+  | { kind: "session_new" }
+  | { kind: "session_resume"; sessionId: string }
+  | { kind: "session_fork" }
+  | {
+      kind: "set_config_option";
+      sessionId: string;
+      configId: string;
+      value: unknown;
+      translatedFrom?: "model" | "mode";
+    }
+  | { kind: "prompt"; sessionId: string; turnSeq: number };
+
+interface SessionState {
+  configOptions: JsonRecord[];
+  activePromptId: RequestId | null;
+  turnSeq: number;
+}
+
+const V1_MODEL_CONFIG_ID = "__v1_model__";
+const V1_MODE_CONFIG_ID = "__v1_mode__";
+
+const isRecord = (value: unknown): value is JsonRecord =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/** Extracts a concise human-readable message from a JSON-RPC error object. */
+export function formatRpcErrorDetail(message: string, data: unknown): string {
+  const base = message.trim() || "Agent error";
+  let detail: string | null = null;
+  if (typeof data === "string" && data.trim()) {
+    detail = data.trim();
+  } else if (isRecord(data)) {
+    for (const key of ["details", "message", "error"]) {
+      const candidate = data[key];
+      if (typeof candidate === "string" && candidate.trim()) {
+        detail = candidate.trim();
+        break;
+      }
+    }
+  }
+  if (!detail || detail === base) return base;
+  return detail.includes(base) ? detail : `${base}: ${detail}`;
+}
+
+/**
+ * True when an `initialize` result came from an ACP v1 agent, including v1
+ * servers that echo `protocolVersion: 2` while sending v1's `agentInfo` /
+ * `agentCapabilities` instead of v2's required `info`.
+ */
+export function isV1InitializeResult(result: unknown): result is JsonRecord {
+  if (!isRecord(result)) return false;
+  if (result.protocolVersion === 1) return true;
+  if (
+    result.protocolVersion === 2 &&
+    !isRecord(result.info) &&
+    (isRecord(result.agentInfo) || isRecord(result.agentCapabilities))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeImplementation(raw: unknown): JsonRecord {
+  const src = isRecord(raw) ? raw : {};
+  const name = typeof src.name === "string" && src.name ? src.name : "agent";
+  const version = typeof src.version === "string" && src.version ? src.version : "0.0.0";
+  return {
+    name,
+    version,
+    ...(typeof src.title === "string" ? { title: src.title } : {}),
+  };
+}
+
+function hasAntigravitySystemPromptAppend(agentCapabilities: unknown): boolean {
+  if (!isRecord(agentCapabilities)) return false;
+  const meta = agentCapabilities._meta;
+  if (!isRecord(meta)) return false;
+  const ag = meta.antigravity;
+  if (!isRecord(ag)) return false;
+  const sp = ag.systemPrompt;
+  return isRecord(sp) && sp.append === true;
+}
+
+function toCapabilityMarker(value: unknown): JsonRecord | undefined {
+  if (value === true) return {};
+  if (isRecord(value)) return value;
+  return undefined;
+}
+
+function normalizePromptCapabilities(raw: unknown): JsonRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  const image = toCapabilityMarker(raw.image);
+  const audio = toCapabilityMarker(raw.audio);
+  const embeddedContext = toCapabilityMarker(raw.embeddedContext);
+  const skill = toCapabilityMarker(raw.skill);
+  const out: JsonRecord = {
+    ...(image ? { image } : {}),
+    ...(audio ? { audio } : {}),
+    ...(embeddedContext ? { embeddedContext } : {}),
+    ...(skill ? { skill } : {}),
+    ...(isRecord(raw._meta) ? { _meta: raw._meta } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeMcpCapabilities(raw: unknown): JsonRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  const stdio = toCapabilityMarker(raw.stdio);
+  const http = toCapabilityMarker(raw.http);
+  const acp = toCapabilityMarker(raw.acp);
+  const out: JsonRecord = {
+    ...(stdio ? { stdio } : {}),
+    ...(http ? { http } : {}),
+    ...(acp ? { acp } : {}),
+    ...(isRecord(raw._meta) ? { _meta: raw._meta } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeInitializeResult(
+  result: JsonRecord,
+  antigravitySystemPrompt: boolean,
+): JsonRecord {
+  const caps = isRecord(result.agentCapabilities)
+    ? result.agentCapabilities
+    : isRecord(result.capabilities)
+      ? result.capabilities
+      : {};
+  const sessionCaps = isRecord(caps.sessionCapabilities)
+    ? caps.sessionCapabilities
+    : isRecord(caps.session_capabilities)
+      ? caps.session_capabilities
+      : {};
+  const promptCaps = normalizePromptCapabilities(
+    caps.promptCapabilities ?? caps.prompt_capabilities,
+  );
+  const mcpCaps = normalizeMcpCapabilities(caps.mcpCapabilities ?? caps.mcp_capabilities);
+
+  const systemPromptCap = isRecord(sessionCaps.systemPrompt)
+    ? sessionCaps.systemPrompt
+    : antigravitySystemPrompt
+      ? {}
+      : undefined;
+
+  const session: JsonRecord = {
+    ...(promptCaps ? { prompt: promptCaps } : {}),
+    ...(mcpCaps ? { mcp: mcpCaps } : {}),
+    ...(isRecord(sessionCaps.fork) ? { fork: sessionCaps.fork } : {}),
+    ...(isRecord(sessionCaps.delete) ? { delete: sessionCaps.delete } : {}),
+    ...(isRecord(sessionCaps.archive) ? { archive: sessionCaps.archive } : {}),
+    ...(isRecord(sessionCaps.status) ? { status: sessionCaps.status } : {}),
+    ...(isRecord(sessionCaps.options) ? { options: sessionCaps.options } : {}),
+    ...(isRecord(sessionCaps.title) ? { title: sessionCaps.title } : {}),
+    ...(isRecord(sessionCaps.additionalDirectories)
+      ? { additionalDirectories: sessionCaps.additionalDirectories }
+      : {}),
+    ...(systemPromptCap ? { systemPrompt: systemPromptCap } : {}),
+  };
+
+  const capabilities: JsonRecord = {
+    session,
+    ...(isRecord(caps._meta) ? { _meta: caps._meta } : {}),
+  };
+
+  const authMethods = Array.isArray(result.authMethods)
+    ? result.authMethods.filter(isRecord).map((method) => {
+        const methodId =
+          typeof method.methodId === "string"
+            ? method.methodId
+            : typeof method.id === "string"
+              ? method.id
+              : "default";
+        const name =
+          typeof method.name === "string" && method.name ? method.name : methodId;
+        const type = method.type === "terminal" ? "terminal" : "agent";
+        return {
+          type,
+          methodId,
+          name,
+          ...(typeof method.description === "string"
+            ? { description: method.description }
+            : {}),
+          ...(isRecord(method._meta) ? { _meta: method._meta } : {}),
+        };
+      })
+    : undefined;
+
+  return {
+    protocolVersion: 2,
+    info: normalizeImplementation(result.info ?? result.agentInfo),
+    capabilities,
+    ...(authMethods ? { authMethods } : {}),
+    ...(isRecord(result._meta) ? { _meta: result._meta } : {}),
+  };
+}
+
+function normalizeSelectOptions(options: unknown): JsonRecord[] | null {
+  if (!Array.isArray(options) || options.length === 0) return null;
+  const normalized: JsonRecord[] = [];
+  for (const entry of options) {
+    if (!isRecord(entry)) continue;
+    if (Array.isArray(entry.options)) {
+      const groupId =
+        typeof entry.groupId === "string"
+          ? entry.groupId
+          : typeof entry.id === "string"
+            ? entry.id
+            : typeof entry.name === "string"
+              ? entry.name
+              : "group";
+      const subOptions = entry.options
+        .filter(isRecord)
+        .filter((o) => typeof o.value === "string" && typeof o.name === "string")
+        .map((o) => ({
+          value: o.value,
+          name: o.name,
+          ...(typeof o.description === "string" ? { description: o.description } : {}),
+        }));
+      normalized.push({
+        groupId,
+        name: typeof entry.name === "string" ? entry.name : groupId,
+        options: subOptions,
+      });
+    } else if (typeof entry.value === "string") {
+      normalized.push({
+        value: entry.value,
+        name: typeof entry.name === "string" ? entry.name : entry.value,
+        ...(typeof entry.description === "string"
+          ? { description: entry.description }
+          : {}),
+      });
+    }
+  }
+  return normalized.length > 0 ? normalized : null;
+}
+
+function normalizeConfigOptions(raw: unknown): JsonRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const result: JsonRecord[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const configId =
+      typeof entry.configId === "string"
+        ? entry.configId
+        : typeof entry.id === "string"
+          ? entry.id
+          : null;
+    if (!configId) continue;
+    const name = typeof entry.name === "string" ? entry.name : configId;
+    const base: JsonRecord = {
+      configId,
+      name,
+      ...(typeof entry.description === "string"
+        ? { description: entry.description }
+        : {}),
+      ...(typeof entry.category === "string" ? { category: entry.category } : {}),
+      ...(isRecord(entry._meta) ? { _meta: entry._meta } : {}),
+    };
+    if (entry.type === "boolean" && typeof entry.currentValue === "boolean") {
+      result.push({ ...base, type: "boolean", currentValue: entry.currentValue });
+    } else if (
+      (entry.type === "select" || entry.type === undefined) &&
+      typeof entry.currentValue === "string"
+    ) {
+      const options = normalizeSelectOptions(entry.options);
+      if (options) {
+        result.push({
+          ...base,
+          type: "select",
+          currentValue: entry.currentValue,
+          options,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Combines native v1 `configOptions` (`id` -> `configId`) with synthetic select
+ * options derived from v1's `models` / `modes` fields when no native option
+ * covers that category.
+ */
+function normalizeSessionConfigOptions(result: JsonRecord): JsonRecord[] {
+  const options = normalizeConfigOptions(result.configOptions);
+
+  const hasModel = options.some((o) => o.category === "model");
+  if (
+    !hasModel &&
+    isRecord(result.models) &&
+    Array.isArray(result.models.availableModels)
+  ) {
+    const choices = result.models.availableModels
+      .filter(isRecord)
+      .filter((m) => typeof m.modelId === "string")
+      .map((m) => ({
+        value: m.modelId as string,
+        name: typeof m.name === "string" && m.name ? m.name : (m.modelId as string),
+        ...(typeof m.description === "string" ? { description: m.description } : {}),
+      }));
+    if (choices.length > 0) {
+      const currentValue =
+        typeof result.models.currentModelId === "string"
+          ? result.models.currentModelId
+          : choices[0]!.value;
+      options.push({
+        configId: V1_MODEL_CONFIG_ID,
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue,
+        options: choices,
+      });
+    }
+  }
+
+  const hasMode = options.some((o) => o.category === "mode");
+  if (!hasMode && isRecord(result.modes) && Array.isArray(result.modes.availableModes)) {
+    const choices = result.modes.availableModes
+      .filter(isRecord)
+      .filter((m) => typeof m.id === "string")
+      .map((m) => ({
+        value: m.id as string,
+        name: typeof m.name === "string" && m.name ? m.name : (m.id as string),
+        ...(typeof m.description === "string" ? { description: m.description } : {}),
+      }));
+    if (choices.length > 0) {
+      const currentValue =
+        typeof result.modes.currentModeId === "string"
+          ? result.modes.currentModeId
+          : choices[0]!.value;
+      options.push({
+        configId: V1_MODE_CONFIG_ID,
+        name: "Mode",
+        category: "mode",
+        type: "select",
+        currentValue,
+        options: choices,
+      });
+    }
+  }
+
+  return options;
+}
+
+function normalizeAvailableCommands(raw: unknown): JsonRecord[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter(isRecord)
+    .filter((cmd) => typeof cmd.name === "string" && typeof cmd.description === "string")
+    .map((cmd) => {
+      const type = typeof cmd.type === "string" ? cmd.type : "command";
+      let input: JsonRecord | undefined;
+      if (isRecord(cmd.input)) {
+        if (typeof cmd.input.type === "string") {
+          input = cmd.input;
+        } else if (typeof cmd.input.hint === "string") {
+          input = { type: "text", hint: cmd.input.hint };
+        }
+      }
+      return {
+        ...cmd,
+        type,
+        ...(input ? { input } : {}),
+      };
+    });
+}
+
+function normalizeToolCallContent(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  return content.map((item) => {
+    if (!isRecord(item)) return item;
+    // ACP v1 diff: { type: "diff", path, oldText?, newText } -> v2: { type: "diff", changes: [{ operation, path }] }
+    if (
+      item.type === "diff" &&
+      !Array.isArray(item.changes) &&
+      typeof item.path === "string"
+    ) {
+      return {
+        type: "diff",
+        changes: [
+          {
+            operation: item.oldText == null ? "add" : "modify",
+            path: item.path,
+          },
+        ],
+      };
+    }
+    return item;
+  });
+}
+
+function normalizeUsage(raw: unknown): JsonRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  const inputTokens =
+    typeof raw.inputTokens === "number" &&
+    Number.isInteger(raw.inputTokens) &&
+    raw.inputTokens >= 0
+      ? raw.inputTokens
+      : null;
+  const outputTokens =
+    typeof raw.outputTokens === "number" &&
+    Number.isInteger(raw.outputTokens) &&
+    raw.outputTokens >= 0
+      ? raw.outputTokens
+      : null;
+  if (inputTokens === null || outputTokens === null) return undefined;
+  const totalTokens =
+    typeof raw.totalTokens === "number" &&
+    Number.isInteger(raw.totalTokens) &&
+    raw.totalTokens >= 0
+      ? raw.totalTokens
+      : inputTokens + outputTokens;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(typeof raw.thoughtTokens === "number" && raw.thoughtTokens >= 0
+      ? { thoughtTokens: raw.thoughtTokens }
+      : {}),
+    ...(typeof raw.cachedReadTokens === "number" && raw.cachedReadTokens >= 0
+      ? { cachedReadTokens: raw.cachedReadTokens }
+      : {}),
+    ...(typeof raw.cachedWriteTokens === "number" && raw.cachedWriteTokens >= 0
+      ? { cachedWriteTokens: raw.cachedWriteTokens }
+      : {}),
+  };
+}
+
+function extractSystemPromptText(systemPrompt: JsonRecord): string {
+  if (!Array.isArray(systemPrompt.content)) return "";
+  return systemPrompt.content
+    .filter(isRecord)
+    .map((block) =>
+      block.type === "text" && typeof block.text === "string" ? block.text : "",
+    )
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function rewriteSessionSetupParamsForV1(
+  params: JsonRecord,
+  nativeSystemPrompt: boolean,
+  antigravitySystemPrompt: boolean,
+): JsonRecord {
+  let out: JsonRecord = { ...params };
+
+  if (Array.isArray(out.mcpServers)) {
+    out.mcpServers = out.mcpServers.map((entry) => {
+      if (!isRecord(entry)) return entry;
+      // ACP v2 stdio servers carry `type: "stdio"`, while ACP v1 stdio servers are untagged.
+      if (entry.type === "stdio") {
+        const { type: _type, ...rest } = entry;
+        return {
+          ...rest,
+          args: Array.isArray(rest.args) ? rest.args : [],
+          env: Array.isArray(rest.env) ? rest.env : [],
+        };
+      }
+      return entry;
+    });
+  }
+
+  if (isRecord(out.systemPrompt) && !nativeSystemPrompt) {
+    const { systemPrompt, ...rest } = out;
+    out = rest;
+    if (antigravitySystemPrompt) {
+      const text = extractSystemPromptText(systemPrompt);
+      if (text) {
+        const existingMeta = isRecord(out._meta) ? out._meta : {};
+        const existingAg = isRecord(existingMeta.antigravity) ? existingMeta.antigravity : {};
+        out = {
+          ...out,
+          _meta: {
+            ...existingMeta,
+            antigravity: {
+              ...existingAg,
+              systemPrompt: { append: text },
+            },
+          },
+        };
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Wraps any `AcpTransport` as an ACP v2 `AcpTransport` with transparent ACP v1
+ * fallback. Real ACP v2 agents pass straight through untouched after `initialize`.
+ */
+export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
+  let mode: "pending" | "v1" | "v2" = "pending";
+  let supportsClose = false;
+  let nativeSystemPrompt = false;
+  let antigravitySystemPrompt = false;
+  let promptSeq = 0;
+  let closed = false;
+
+  const inFlight = new Map<RequestId, InFlightRequest>();
+  const sessions = new Map<string, SessionState>();
+  const listeners = new Set<(message: JsonRpcMessage) => void>();
+  const outQueue: JsonRpcMessage[] = [];
+  let flushing = false;
+
+  const getSession = (sessionId: string): SessionState => {
+    let state = sessions.get(sessionId);
+    if (!state) {
+      state = { configOptions: [], activePromptId: null, turnSeq: 0 };
+      sessions.set(sessionId, state);
+    }
+    return state;
+  };
+
+  const enqueueToClient = (message: WireMessage) => {
+    if (closed) return;
+    outQueue.push(message as unknown as JsonRpcMessage);
+    if (!flushing) {
+      flushing = true;
+      queueMicrotask(() => {
+        flushing = false;
+        while (!closed && outQueue.length > 0) {
+          const next = outQueue.shift()!;
+          for (const cb of listeners) cb(next);
+        }
+      });
+    }
+  };
+
+  function handleIncoming(raw: JsonRpcMessage) {
+    if (mode === "v2") {
+      if (outQueue.length === 0 && !flushing) {
+        for (const cb of listeners) cb(raw);
+      } else {
+        enqueueToClient(raw as unknown as WireMessage);
+      }
+      return;
+    }
+
+    const msg = raw as unknown as WireMessage;
+    const hasId = msg.id !== undefined;
+    const hasMethod = typeof msg.method === "string";
+
+    // JSON-RPC response from agent
+    if (hasId && !hasMethod) {
+      const req = inFlight.get(msg.id!);
+      if (!req) {
+        enqueueToClient(msg);
+        return;
+      }
+      inFlight.delete(msg.id!);
+
+      if (req.kind === "initialize") {
+        if ("error" in msg && msg.error !== undefined) {
+          enqueueToClient(msg);
+          return;
+        }
+        if ("result" in msg && isV1InitializeResult(msg.result)) {
+          mode = "v1";
+          const agentCaps = msg.result.agentCapabilities ?? msg.result.capabilities;
+          antigravitySystemPrompt = hasAntigravitySystemPromptAppend(agentCaps);
+          const sessionCaps = isRecord(agentCaps)
+            ? (agentCaps.sessionCapabilities ?? agentCaps.session_capabilities)
+            : undefined;
+          supportsClose = isRecord(sessionCaps) && Boolean(sessionCaps.close);
+          nativeSystemPrompt = isRecord(sessionCaps) && isRecord(sessionCaps.systemPrompt);
+          enqueueToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: normalizeInitializeResult(msg.result, antigravitySystemPrompt),
+          });
+          return;
+        }
+        mode = "v2";
+        inFlight.clear();
+        enqueueToClient(msg);
+        return;
+      }
+
+      if (req.kind === "prompt") {
+        const session = getSession(req.sessionId);
+        if (session.activePromptId === msg.id) session.activePromptId = null;
+
+        if (isRecord(msg.error)) {
+          const code = typeof msg.error.code === "number" ? msg.error.code : -32603;
+          const rawMessage =
+            typeof msg.error.message === "string" ? msg.error.message : "Agent error";
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: req.sessionId,
+              update: {
+                sessionUpdate: "state_update",
+                state: "idle",
+                stopReason: "error",
+                error: {
+                  code,
+                  message: formatRpcErrorDetail(rawMessage, msg.error.data),
+                  ...(msg.error.data !== undefined ? { data: msg.error.data } : {}),
+                },
+              },
+            },
+          });
+          return;
+        }
+
+        const result = isRecord(msg.result) ? msg.result : {};
+        const stopReason =
+          typeof result.stopReason === "string" ? result.stopReason : "end_turn";
+        const usage = normalizeUsage(result.usage);
+        enqueueToClient({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: req.sessionId,
+            update: {
+              sessionUpdate: "state_update",
+              state: "idle",
+              stopReason,
+              ...(usage ? { usage } : {}),
+            },
+          },
+        });
+        return;
+      }
+
+      if ("error" in msg && msg.error !== undefined) {
+        enqueueToClient(msg);
+        return;
+      }
+
+      const result = isRecord(msg.result) ? msg.result : {};
+
+      if (
+        req.kind === "session_new" ||
+        req.kind === "session_resume" ||
+        req.kind === "session_fork"
+      ) {
+        const sessionId =
+          req.kind === "session_resume"
+            ? req.sessionId
+            : typeof result.sessionId === "string"
+              ? result.sessionId
+              : "";
+        const configOptions = normalizeSessionConfigOptions(result);
+        const availableCommands = normalizeAvailableCommands(result.availableCommands);
+        if (sessionId) {
+          getSession(sessionId).configOptions = configOptions;
+        }
+        enqueueToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            ...(req.kind !== "session_resume" ? { sessionId } : {}),
+            configOptions,
+            ...(availableCommands ? { availableCommands } : {}),
+            ...(isRecord(result._meta) ? { _meta: result._meta } : {}),
+          },
+        });
+        return;
+      }
+
+      if (req.kind === "set_config_option") {
+        const session = getSession(req.sessionId);
+        if (req.translatedFrom === "model" || req.translatedFrom === "mode") {
+          session.configOptions = session.configOptions.map((opt) =>
+            opt.configId === req.configId ? { ...opt, currentValue: req.value } : opt,
+          );
+          enqueueToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { configOptions: session.configOptions },
+          });
+          return;
+        }
+        const normalized = normalizeConfigOptions(result.configOptions);
+        const synthetic = session.configOptions.filter(
+          (opt) =>
+            (opt.configId === V1_MODEL_CONFIG_ID &&
+              !normalized.some((n) => n.category === "model")) ||
+            (opt.configId === V1_MODE_CONFIG_ID &&
+              !normalized.some((n) => n.category === "mode")),
+        );
+        session.configOptions = [...normalized, ...synthetic];
+        enqueueToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            configOptions: session.configOptions,
+            ...(isRecord(result._meta) ? { _meta: result._meta } : {}),
+          },
+        });
+        return;
+      }
+
+      enqueueToClient(msg);
+      return;
+    }
+
+    // JSON-RPC notification from agent
+    if (!hasId && hasMethod) {
+      if (
+        msg.method === "session/update" &&
+        isRecord(msg.params) &&
+        typeof msg.params.sessionId === "string" &&
+        isRecord(msg.params.update)
+      ) {
+        const sessionId = msg.params.sessionId;
+        const session = getSession(sessionId);
+        const update = msg.params.update;
+        const kind = update.sessionUpdate;
+
+        if (
+          kind === "agent_message_chunk" ||
+          kind === "agent_thought_chunk" ||
+          kind === "user_message_chunk"
+        ) {
+          const messageId =
+            typeof update.messageId === "string"
+              ? update.messageId
+              : `v1-${kind}-${session.turnSeq}`;
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { ...msg.params, update: { ...update, messageId } },
+          });
+          return;
+        }
+
+        if (kind === "tool_call" || kind === "tool_call_update") {
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              ...msg.params,
+              update: {
+                ...update,
+                sessionUpdate: "tool_call_update",
+                ...(update.content !== undefined
+                  ? { content: normalizeToolCallContent(update.content) }
+                  : {}),
+              },
+            },
+          });
+          return;
+        }
+
+        if (kind === "plan") {
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              ...msg.params,
+              update: {
+                sessionUpdate: "plan_update",
+                plan: {
+                  type: "items",
+                  planId: "default",
+                  entries: Array.isArray(update.entries) ? update.entries : [],
+                },
+                ...(isRecord(update._meta) ? { _meta: update._meta } : {}),
+              },
+            },
+          });
+          return;
+        }
+
+        if (kind === "available_commands_update") {
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              ...msg.params,
+              update: {
+                ...update,
+                availableCommands:
+                  normalizeAvailableCommands(update.availableCommands) ?? [],
+              },
+            },
+          });
+          return;
+        }
+
+        if (kind === "config_option_update") {
+          const normalized = normalizeConfigOptions(update.configOptions);
+          const synthetic = session.configOptions.filter(
+            (opt) =>
+              (opt.configId === V1_MODEL_CONFIG_ID &&
+                !normalized.some((n) => n.category === "model")) ||
+              (opt.configId === V1_MODE_CONFIG_ID &&
+                !normalized.some((n) => n.category === "mode")),
+          );
+          session.configOptions = [...normalized, ...synthetic];
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              ...msg.params,
+              update: { ...update, configOptions: session.configOptions },
+            },
+          });
+          return;
+        }
+
+        if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
+          const hasMode = session.configOptions.some((opt) => opt.category === "mode");
+          if (!hasMode) return;
+          session.configOptions = session.configOptions.map((opt) =>
+            opt.category === "mode"
+              ? { ...opt, currentValue: update.currentModeId }
+              : opt,
+          );
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              ...msg.params,
+              update: {
+                sessionUpdate: "config_option_update",
+                configOptions: session.configOptions,
+              },
+            },
+          });
+          return;
+        }
+      }
+
+      enqueueToClient(msg);
+      return;
+    }
+
+    // JSON-RPC request from agent -> client
+    if (hasId && hasMethod) {
+      if (msg.method === "session/request_permission" && isRecord(msg.params)) {
+        const params = msg.params;
+        const toolCall = isRecord(params.toolCall) ? params.toolCall : null;
+        const title =
+          typeof params.title === "string" && params.title
+            ? params.title
+            : typeof toolCall?.title === "string" && toolCall.title
+              ? toolCall.title
+              : "Permission required";
+        const subject =
+          params.subject ??
+          (toolCall && typeof toolCall.toolCallId === "string"
+            ? {
+                type: "tool_call",
+                toolCall: {
+                  ...toolCall,
+                  ...(toolCall.content !== undefined
+                    ? { content: normalizeToolCallContent(toolCall.content) }
+                    : {}),
+                },
+              }
+            : undefined);
+        enqueueToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          method: msg.method,
+          params: {
+            sessionId: params.sessionId,
+            title,
+            ...(typeof params.description === "string"
+              ? { description: params.description }
+              : {}),
+            ...(subject ? { subject } : {}),
+            options: params.options,
+            ...(isRecord(params._meta) ? { _meta: params._meta } : {}),
+          },
+        });
+        return;
+      }
+
+      enqueueToClient(msg);
+      return;
+    }
+
+    enqueueToClient(msg);
+  }
+
+  const unsubInnerMessage = inner.onMessage(handleIncoming);
+
+  return {
+    get ready() {
+      return inner.ready;
+    },
+
+    async send(rawMessage: JsonRpcMessage): Promise<void> {
+      if (mode === "v2") {
+        await inner.send(rawMessage);
+        return;
+      }
+
+      const msg = rawMessage as unknown as WireMessage;
+      const hasId = msg.id !== undefined;
+      const method = typeof msg.method === "string" ? msg.method : null;
+
+      if (mode === "pending") {
+        if (hasId && method === "initialize") {
+          inFlight.set(msg.id!, { kind: "initialize" });
+        }
+        await inner.send(rawMessage);
+        return;
+      }
+
+      // mode === "v1"
+      if (hasId && method) {
+        const params = isRecord(msg.params) ? msg.params : {};
+
+        if (method === "session/new") {
+          inFlight.set(msg.id!, { kind: "session_new" });
+          await inner.send({
+            ...msg,
+            params: rewriteSessionSetupParamsForV1(
+              params,
+              nativeSystemPrompt,
+              antigravitySystemPrompt,
+            ),
+          } as unknown as JsonRpcMessage);
+          return;
+        }
+
+        if (method === "session/resume") {
+          const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+          inFlight.set(msg.id!, { kind: "session_resume", sessionId });
+          await inner.send({
+            ...msg,
+            params: rewriteSessionSetupParamsForV1(
+              params,
+              nativeSystemPrompt,
+              antigravitySystemPrompt,
+            ),
+          } as unknown as JsonRpcMessage);
+          return;
+        }
+
+        if (method === "session/fork") {
+          inFlight.set(msg.id!, { kind: "session_fork" });
+          await inner.send({
+            ...msg,
+            params: rewriteSessionSetupParamsForV1(
+              params,
+              nativeSystemPrompt,
+              antigravitySystemPrompt,
+            ),
+          } as unknown as JsonRpcMessage);
+          return;
+        }
+
+        if (method === "session/set_config_option") {
+          const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+          const configId = typeof params.configId === "string" ? params.configId : "";
+          const value = params.value;
+
+          if (configId === V1_MODEL_CONFIG_ID) {
+            inFlight.set(msg.id!, {
+              kind: "set_config_option",
+              sessionId,
+              configId,
+              value,
+              translatedFrom: "model",
+            });
+            await inner.send({
+              jsonrpc: "2.0",
+              id: msg.id!,
+              method: "session/set_model",
+              params: { sessionId, modelId: value },
+            });
+            return;
+          }
+
+          if (configId === V1_MODE_CONFIG_ID) {
+            inFlight.set(msg.id!, {
+              kind: "set_config_option",
+              sessionId,
+              configId,
+              value,
+              translatedFrom: "mode",
+            });
+            await inner.send({
+              jsonrpc: "2.0",
+              id: msg.id!,
+              method: "session/set_mode",
+              params: { sessionId, modeId: value },
+            });
+            return;
+          }
+
+          inFlight.set(msg.id!, {
+            kind: "set_config_option",
+            sessionId,
+            configId,
+            value,
+          });
+          // Strip v2's `type` discriminator ("id" / "boolean") for v1 servers
+          const { type: _v2Type, ...v1Params } = params;
+          await inner.send({ ...msg, params: v1Params } as unknown as JsonRpcMessage);
+          return;
+        }
+
+        if (method === "session/prompt") {
+          const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+          const session = getSession(sessionId);
+          if (session.activePromptId !== null) {
+            enqueueToClient({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: {
+                code: -32601,
+                message: "Steering is not supported by ACP v1 agents",
+              },
+            });
+            return;
+          }
+          const turnSeq = ++promptSeq;
+          session.turnSeq = turnSeq;
+          session.activePromptId = msg.id!;
+          inFlight.set(msg.id!, { kind: "prompt", sessionId, turnSeq });
+          // Enqueue ack + running before forwarding so a fast/synchronous v1
+          // response can never emit `idle` ahead of `running`.
+          enqueueToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { messageId: `v1-prompt-${turnSeq}` },
+          });
+          enqueueToClient({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: { sessionUpdate: "state_update", state: "running" },
+            },
+          });
+          const { idempotencyKey: _idempotencyKey, ...v1Params } = params;
+          await inner.send({ ...msg, params: v1Params } as unknown as JsonRpcMessage);
+          return;
+        }
+
+        if (method === "session/close" && !supportsClose) {
+          enqueueToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+          return;
+        }
+      }
+
+      await inner.send(rawMessage);
+    },
+
+    onMessage(handler) {
+      listeners.add(handler);
+      return () => {
+        listeners.delete(handler);
+      };
+    },
+
+    onClose: inner.onClose
+      ? (handler) => inner.onClose!(handler)
+      : undefined,
+
+    close() {
+      if (closed) return;
+      closed = true;
+      unsubInnerMessage();
+      listeners.clear();
+      outQueue.length = 0;
+      inner.close();
+    },
+  };
+}

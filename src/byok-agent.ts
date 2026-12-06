@@ -1,22 +1,29 @@
-import type {
-  AcpToolDefinition,
-  AcpTransport,
-  ConfigOption,
-  ContentBlock,
-  FetchLike,
-  InitializeResult,
-  JsonRpcMessage,
-  JsonRpcRequest,
-  ListSessionsResult,
-  McpHandlerLike,
-  NewSessionParams,
-  NewSessionResult,
-  PromptParams,
-  PromptResult,
-  SessionUpdate,
-  SetConfigOptionParams,
-  StopReason,
-  UsageInfo,
+import {
+  PROTOCOL_VERSION,
+  type AcpToolDefinition,
+  type AcpTransport,
+  type CloseSessionResponse,
+  type ContentBlock,
+  type FetchLike,
+  type InitializeResponse,
+  type JsonRpcMessage,
+  type JsonRpcRequest,
+  type ListSessionsRequest,
+  type ListSessionsResponse,
+  type McpHandlerLike,
+  type NewSessionRequest,
+  type NewSessionResponse,
+  type PromptRequest,
+  type PromptResponse,
+  type ResumeSessionRequest,
+  type ResumeSessionResponse,
+  type SessionConfigOption,
+  type SessionUpdate,
+  type SetSessionConfigOptionRequest,
+  type SetSessionConfigOptionResponse,
+  type StopReason,
+  type SystemPrompt,
+  type Usage,
 } from "./protocol.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
@@ -190,6 +197,7 @@ interface ByokSessionState {
   messages: OpenAiChatMessage[];
   updatedAt: string;
   activeController?: AbortController;
+  activeTurn?: Promise<void>;
 }
 
 interface PersistedSessionSnapshot {
@@ -231,6 +239,7 @@ export class ByokAcpAgent {
   #transport: AcpTransport | null = null;
   #unsubMessage?: () => void;
   #sessionCounter = 1;
+  #msgCounter = 1;
 
   constructor(options: ByokAcpAgentOptions) {
     this.#apiKey = options.apiKey;
@@ -321,23 +330,24 @@ export class ByokAcpAgent {
     });
   }
 
-  #buildConfigOptions(session: ByokSessionState): ConfigOption[] {
+  #buildConfigOptions(session: ByokSessionState): SessionConfigOption[] {
     const options =
       this.#availableModels.length > 0
         ? this.#availableModels.map((m) => ({
             value: m.id,
             name: m.name ?? m.id,
-            description: m.description,
+            ...(m.description !== undefined ? { description: m.description } : {}),
           }))
         : [{ value: session.model, name: session.model }];
     if (!options.some((o) => o.value === session.model)) {
-      options.unshift({ value: session.model, name: session.model, description: undefined });
+      options.unshift({ value: session.model, name: session.model });
     }
     return [
       {
-        id: "model",
+        configId: "model",
         name: "Model",
         category: "model",
+        type: "select",
         currentValue: session.model,
         options,
       },
@@ -407,13 +417,14 @@ export class ByokAcpAgent {
       } catch (err) {
         const code =
           typeof (err as { code?: unknown })?.code === "number"
-            ? ((err as { code: number }).code)
+            ? (err as { code: number }).code
             : -32603;
+        const data = (err as { data?: unknown })?.data;
         const message = err instanceof Error ? err.message : String(err);
         this.#send({
           jsonrpc: "2.0",
           id: req.id,
-          error: { code, message },
+          error: { code, message, ...(data !== undefined ? { data } : {}) },
         });
       }
     }
@@ -424,18 +435,24 @@ export class ByokAcpAgent {
 
     switch (req.method) {
       case "initialize": {
-        const res: InitializeResult = {
-          protocolVersion: 1,
-          agentInfo: {
+        const res: InitializeResponse = {
+          protocolVersion: PROTOCOL_VERSION,
+          info: {
             name: "acp-web-byok",
             title: "BYOK Browser Agent",
             version: VERSION,
           },
-          agentCapabilities: {
-            loadSession: false,
-            promptCapabilities: {
-              image: true,
-              embeddedContext: true,
+          capabilities: {
+            session: {
+              prompt: {
+                image: {},
+                embeddedContext: {},
+              },
+              systemPrompt: {
+                mode: {
+                  override: {},
+                },
+              },
             },
           },
         };
@@ -443,20 +460,28 @@ export class ByokAcpAgent {
       }
 
       case "session/new": {
-        const p = params as NewSessionParams;
+        const p = params as unknown as NewSessionRequest;
         const sessionId =
           typeof globalThis.crypto?.randomUUID === "function"
             ? `byok_${globalThis.crypto.randomUUID()}`
             : `byok_${Date.now()}_${this.#sessionCounter++}`;
-        const model = p.model ?? this.#defaultModel;
-        const systemPrompt = p.systemPrompt ?? this.#defaultSystemPrompt;
+        const initialModelOpt = Array.isArray(p.configOptions)
+          ? p.configOptions.find(
+              (o) => o.configId === "model" && o.type === "id" && typeof o.value === "string",
+            )
+          : undefined;
+        const model =
+          initialModelOpt && initialModelOpt.type === "id"
+            ? initialModelOpt.value
+            : this.#defaultModel;
+        const systemPrompt = resolveSessionSystemPrompt(this.#defaultSystemPrompt, p.systemPrompt);
         const messages: OpenAiChatMessage[] = [];
         if (systemPrompt) {
           messages.push({ role: "system", content: systemPrompt });
         }
         const session: ByokSessionState = {
           sessionId,
-          cwd: p.cwd ?? "/",
+          cwd: typeof p.cwd === "string" && p.cwd ? p.cwd : "/",
           model,
           systemPrompt,
           messages,
@@ -468,39 +493,96 @@ export class ByokAcpAgent {
         // Warm tool discovery so errors surface early
         await this.#getTools();
 
-        const res: NewSessionResult = {
+        const res: NewSessionResponse = {
           sessionId,
           configOptions: this.#buildConfigOptions(session),
-          models: {
-            currentModelId: session.model,
-            availableModels: this.#availableModels.map((m) => ({
-              modelId: m.id,
-              name: m.name ?? m.id,
-            })),
-          },
+        };
+        return res;
+      }
+
+      case "session/resume": {
+        const p = params as unknown as ResumeSessionRequest;
+        const session = this.#sessions.get(p.sessionId);
+        if (!session) {
+          throw Object.assign(new Error(`Unknown session "${p.sessionId}"`), {
+            code: -32002,
+            data: { sessionId: p.sessionId },
+          });
+        }
+        if (p.systemPrompt !== undefined && p.systemPrompt !== null) {
+          const resolved = resolveSessionSystemPrompt(this.#defaultSystemPrompt, p.systemPrompt);
+          session.systemPrompt = resolved;
+          if (resolved) {
+            if (session.messages[0]?.role === "system") {
+              session.messages[0] = { role: "system", content: resolved };
+            } else {
+              session.messages.unshift({ role: "system", content: resolved });
+            }
+          }
+          this.#persistSessions();
+        }
+        if (p.replayFrom != null) {
+          if (p.replayFrom.type !== "start") {
+            throw Object.assign(new Error(`Unsupported replayFrom type "${String(p.replayFrom.type)}"`), {
+              code: -32602,
+            });
+          }
+          for (const msg of session.messages) {
+            if (msg.role === "user") {
+              const blocks = openAiContentToContentBlocks(msg.content);
+              if (blocks.length > 0) {
+                this.#emitUpdate(session.sessionId, {
+                  sessionUpdate: "user_message",
+                  messageId: `byok_replay_${this.#msgCounter++}`,
+                  content: blocks,
+                });
+              }
+            } else if (msg.role === "assistant" && typeof msg.content === "string" && msg.content) {
+              this.#emitUpdate(session.sessionId, {
+                sessionUpdate: "agent_message",
+                messageId: `byok_replay_${this.#msgCounter++}`,
+                content: [{ type: "text", text: msg.content }],
+              });
+            }
+          }
+          this.#emitUpdate(session.sessionId, { sessionUpdate: "replay_complete" });
+        }
+        this.#emitUpdate(session.sessionId, {
+          sessionUpdate: "state_update",
+          state: session.activeController ? "running" : "idle",
+        });
+        const res: ResumeSessionResponse = {
+          configOptions: this.#buildConfigOptions(session),
         };
         return res;
       }
 
       case "session/list": {
-        const res: ListSessionsResult = {
-          sessions: Array.from(this.#sessions.values()).map((s) => ({
-            sessionId: s.sessionId,
-            title: s.title,
-            cwd: s.cwd,
-            updatedAt: s.updatedAt,
-          })),
+        const p = params as unknown as ListSessionsRequest;
+        const cwdFilter = typeof p.cwd === "string" ? p.cwd : undefined;
+        const res: ListSessionsResponse = {
+          sessions: Array.from(this.#sessions.values())
+            .filter((s) => (cwdFilter ? s.cwd === cwdFilter : true))
+            .map((s) => ({
+              sessionId: s.sessionId,
+              title: s.title ?? null,
+              cwd: s.cwd,
+              updatedAt: s.updatedAt,
+            })),
         };
         return res;
       }
 
       case "session/set_config_option": {
-        const p = params as unknown as SetConfigOptionParams;
+        const p = params as unknown as SetSessionConfigOptionRequest;
         const session = this.#sessions.get(p.sessionId);
         if (!session) {
-          throw Object.assign(new Error(`Unknown session "${p.sessionId}"`), { code: -32602 });
+          throw Object.assign(new Error(`Unknown session "${p.sessionId}"`), {
+            code: -32002,
+            data: { sessionId: p.sessionId },
+          });
         }
-        if (p.configId === "model") {
+        if (p.configId === "model" && p.type === "id" && typeof p.value === "string") {
           session.model = p.value;
           session.updatedAt = new Date().toISOString();
           const configOptions = this.#buildConfigOptions(session);
@@ -509,7 +591,8 @@ export class ByokAcpAgent {
             sessionUpdate: "config_option_update",
             configOptions,
           });
-          return { configOptions };
+          const res: SetSessionConfigOptionResponse = { configOptions };
+          return res;
         }
         throw Object.assign(new Error(`Unsupported configId "${p.configId}"`), { code: -32602 });
       }
@@ -518,15 +601,19 @@ export class ByokAcpAgent {
         const sid = String(params.sessionId ?? "");
         const session = this.#sessions.get(sid);
         if (session) {
-          session.activeController?.abort();
+          if (session.activeController) {
+            session.activeController.abort();
+            await session.activeTurn?.catch(() => {});
+          }
           this.#sessions.delete(sid);
           this.#persistSessions();
         }
-        return {};
+        const res: CloseSessionResponse = {};
+        return res;
       }
 
       case "session/prompt": {
-        return await this.#runPrompt(params as unknown as PromptParams);
+        return this.#startPrompt(params as unknown as PromptRequest);
       }
 
       default:
@@ -534,10 +621,13 @@ export class ByokAcpAgent {
     }
   }
 
-  async #runPrompt(params: PromptParams): Promise<PromptResult> {
+  #startPrompt(params: PromptRequest): PromptResponse {
     const session = this.#sessions.get(params.sessionId);
     if (!session) {
-      throw Object.assign(new Error(`Unknown session "${params.sessionId}"`), { code: -32602 });
+      throw Object.assign(new Error(`Unknown session "${params.sessionId}"`), {
+        code: -32002,
+        data: { sessionId: params.sessionId },
+      });
     }
     if (!this.#apiKey) {
       throw Object.assign(
@@ -545,14 +635,47 @@ export class ByokAcpAgent {
         { code: -32001 },
       );
     }
+    const blocks = Array.isArray(params.prompt) ? params.prompt : [];
+    if (blocks.length === 0) {
+      throw Object.assign(new Error("Prompt content must not be empty"), { code: -32602 });
+    }
 
-    // Abort any overlapping run on the same session
+    const messageId = `byok_msg_${this.#msgCounter++}`;
+
+    // Abort any overlapping run on the same session and chain after it finishes.
+    const prevTurn = session.activeTurn;
     session.activeController?.abort();
     const controller = new AbortController();
     session.activeController = controller;
 
+    const turnPromise = this.#runPromptTurn(session, blocks, messageId, controller, prevTurn);
+    session.activeTurn = turnPromise;
+    turnPromise.catch(() => {});
+
+    return { messageId };
+  }
+
+  async #runPromptTurn(
+    session: ByokSessionState,
+    blocks: ContentBlock[],
+    userMessageId: string,
+    controller: AbortController,
+    prevTurn?: Promise<void>,
+  ): Promise<void> {
+    // Yield a microtask so the `session/prompt` response (`{ messageId }`) goes out first.
+    await Promise.resolve();
+    if (prevTurn) {
+      await prevTurn.catch(() => {});
+    }
+
+    // Echo the user message per ACP v2 prompt lifecycle.
+    this.#emitUpdate(session.sessionId, {
+      sessionUpdate: "user_message",
+      messageId: userMessageId,
+      content: blocks,
+    });
+
     // Append user prompt to conversation history
-    const blocks = Array.isArray(params.prompt) ? params.prompt : [];
     const userContent = contentBlocksToOpenAiContent(blocks);
     session.messages.push({ role: "user", content: userContent });
     session.updatedAt = new Date().toISOString();
@@ -568,27 +691,14 @@ export class ByokAcpAgent {
         this.#emitUpdate(session.sessionId, {
           sessionUpdate: "session_info_update",
           title: session.title,
+          updatedAt: session.updatedAt,
         });
       }
     }
 
     this.#emitUpdate(session.sessionId, { sessionUpdate: "state_update", state: "running" });
 
-    const tools = await this.#getTools();
-    const toolMap = new Map(tools.map((t) => [t.name, t]));
-    const openAiTools =
-      tools.length > 0
-        ? tools.map((t) => ({
-            type: "function" as const,
-            function: {
-              name: t.name,
-              description: t.description ?? "",
-              parameters: t.inputSchema ?? { type: "object", properties: {} },
-            },
-          }))
-        : undefined;
-
-    const totalUsage: Required<UsageInfo> = {
+    const totalUsage: Usage = {
       inputTokens: 0,
       outputTokens: 0,
       totalTokens: 0,
@@ -597,24 +707,41 @@ export class ByokAcpAgent {
     let stopReason: StopReason = "end_turn";
 
     try {
+      const tools = await this.#getTools();
+      const toolMap = new Map(tools.map((t) => [t.name, t]));
+      const openAiTools =
+        tools.length > 0
+          ? tools.map((t) => ({
+              type: "function" as const,
+              function: {
+                name: t.name,
+                description: t.description ?? "",
+                parameters: t.inputSchema ?? { type: "object", properties: {} },
+              },
+            }))
+          : undefined;
+
       for (let step = 0; step < this.#maxSteps; step++) {
         if (controller.signal.aborted) {
           stopReason = "cancelled";
           break;
         }
 
+        const msgId = `byok_msg_${this.#msgCounter++}`;
+        const thoughtId = `byok_thought_${this.#msgCounter++}`;
+
         const stepRes =
           this.#provider === "anthropic"
-            ? await this.#streamAnthropicCompletion(session, tools, controller.signal)
+            ? await this.#streamAnthropicCompletion(session, tools, controller.signal, msgId, thoughtId)
             : this.#provider === "gemini"
-              ? await this.#streamGeminiCompletion(session, tools, controller.signal)
-              : await this.#streamCompletion(session, openAiTools, controller.signal);
+              ? await this.#streamGeminiCompletion(session, tools, controller.signal, msgId, thoughtId)
+              : await this.#streamCompletion(session, openAiTools, controller.signal, msgId, thoughtId);
 
         if (stepRes.usage) {
           hasUsage = true;
-          totalUsage.inputTokens += stepRes.usage.inputTokens ?? 0;
-          totalUsage.outputTokens += stepRes.usage.outputTokens ?? 0;
-          totalUsage.totalTokens += stepRes.usage.totalTokens ?? 0;
+          totalUsage.inputTokens += stepRes.usage.inputTokens;
+          totalUsage.outputTokens += stepRes.usage.outputTokens;
+          totalUsage.totalTokens += stepRes.usage.totalTokens;
         }
 
         // Record assistant message in history
@@ -672,8 +799,9 @@ export class ByokAcpAgent {
           }
 
           this.#emitUpdate(session.sessionId, {
-            sessionUpdate: "tool_call",
+            sessionUpdate: "tool_call_update",
             toolCallId: tc.id,
+            name: tc.function.name,
             title: tc.function.name,
             kind: "execute",
             status: "in_progress",
@@ -720,6 +848,7 @@ export class ByokAcpAgent {
           this.#emitUpdate(session.sessionId, {
             sessionUpdate: "tool_call_update",
             toolCallId: tc.id,
+            name: tc.function.name,
             title: tc.function.name,
             status: isError ? "failed" : "completed",
             rawOutput: blocksOut,
@@ -775,12 +904,18 @@ export class ByokAcpAgent {
       if (controller.signal.aborted || isAbortError(err)) {
         stopReason = "cancelled";
       } else {
+        const code =
+          typeof (err as { code?: unknown })?.code === "number"
+            ? (err as { code: number }).code
+            : -32603;
+        const message = err instanceof Error ? err.message : String(err);
         this.#emitUpdate(session.sessionId, {
           sessionUpdate: "state_update",
           state: "idle",
           stopReason: "error",
+          error: { code, message },
         });
-        throw err;
+        return;
       }
     } finally {
       if (session.activeController === controller) {
@@ -790,23 +925,12 @@ export class ByokAcpAgent {
     }
 
     const usageOut = hasUsage ? totalUsage : undefined;
-    if (usageOut) {
-      this.#emitUpdate(session.sessionId, {
-        sessionUpdate: "usage_update",
-        usage: usageOut,
-      });
-    }
     this.#emitUpdate(session.sessionId, {
       sessionUpdate: "state_update",
       state: "idle",
       stopReason,
       ...(usageOut ? { usage: usageOut } : {}),
     });
-
-    return {
-      stopReason,
-      ...(usageOut ? { usage: usageOut } : {}),
-    };
   }
 
   async #streamCompletion(
@@ -815,11 +939,13 @@ export class ByokAcpAgent {
       | { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }[]
       | undefined,
     signal: AbortSignal,
+    messageId: string,
+    thoughtId: string,
   ): Promise<{
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: UsageInfo;
+    usage?: Usage;
   }> {
     const body: Record<string, unknown> = {
       model: session.model,
@@ -855,7 +981,7 @@ export class ByokAcpAgent {
     // Handle non-streaming JSON fallback cleanly (some gateways ignore stream: true)
     if (!contentType.includes("text/event-stream") || !response.body) {
       const data = (await response.json()) as Record<string, unknown>;
-      return this.#handleJsonCompletion(session.sessionId, data);
+      return this.#handleJsonCompletion(session.sessionId, data, messageId, thoughtId);
     }
 
     const reader = response.body.getReader();
@@ -863,7 +989,7 @@ export class ByokAcpAgent {
     let buffer = "";
     let text = "";
     let finishReason: string | undefined;
-    let usage: UsageInfo | undefined;
+    let usage: Usage | undefined;
     const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
 
     const processChunk = (jsonStr: string) => {
@@ -899,6 +1025,7 @@ export class ByokAcpAgent {
       if (thought) {
         this.#emitUpdate(session.sessionId, {
           sessionUpdate: "agent_thought_chunk",
+          messageId: thoughtId,
           content: { type: "text", text: thought },
         });
       }
@@ -907,6 +1034,7 @@ export class ByokAcpAgent {
         text += delta.content;
         this.#emitUpdate(session.sessionId, {
           sessionUpdate: "agent_message_chunk",
+          messageId,
           content: { type: "text", text: delta.content },
         });
       }
@@ -965,11 +1093,13 @@ export class ByokAcpAgent {
   #handleJsonCompletion(
     sessionId: string,
     data: Record<string, unknown>,
+    messageId: string,
+    thoughtId: string,
   ): {
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: UsageInfo;
+    usage?: Usage;
   } {
     const choices = (data.choices as Record<string, unknown>[] | undefined) ?? [];
     const choice = choices[0] ?? {};
@@ -983,6 +1113,7 @@ export class ByokAcpAgent {
     if (thought) {
       this.#emitUpdate(sessionId, {
         sessionUpdate: "agent_thought_chunk",
+        messageId: thoughtId,
         content: { type: "text", text: thought },
       });
     }
@@ -990,6 +1121,7 @@ export class ByokAcpAgent {
     if (text) {
       this.#emitUpdate(sessionId, {
         sessionUpdate: "agent_message_chunk",
+        messageId,
         content: { type: "text", text },
       });
     }
@@ -1016,11 +1148,13 @@ export class ByokAcpAgent {
     session: ByokSessionState,
     tools: AcpToolDefinition[],
     signal: AbortSignal,
+    messageId: string,
+    thoughtId: string,
   ): Promise<{
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: UsageInfo;
+    usage?: Usage;
   }> {
     const { system, messages } = toAnthropicMessages(session.messages);
     const body: Record<string, unknown> = {
@@ -1065,7 +1199,7 @@ export class ByokAcpAgent {
     const contentType = response.headers.get("content-type") ?? "";
     if (!contentType.includes("text/event-stream") || !response.body) {
       const data = (await response.json()) as Record<string, unknown>;
-      return this.#handleAnthropicJson(session.sessionId, data);
+      return this.#handleAnthropicJson(session.sessionId, data, messageId, thoughtId);
     }
 
     const reader = response.body.getReader();
@@ -1116,6 +1250,7 @@ export class ByokAcpAgent {
           text += delta.text;
           this.#emitUpdate(session.sessionId, {
             sessionUpdate: "agent_message_chunk",
+            messageId,
             content: { type: "text", text: delta.text },
           });
         } else if (
@@ -1125,6 +1260,7 @@ export class ByokAcpAgent {
         ) {
           this.#emitUpdate(session.sessionId, {
             sessionUpdate: "agent_thought_chunk",
+            messageId: thoughtId,
             content: { type: "text", text: delta.thinking },
           });
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
@@ -1186,11 +1322,13 @@ export class ByokAcpAgent {
   #handleAnthropicJson(
     sessionId: string,
     data: Record<string, unknown>,
+    messageId: string,
+    thoughtId: string,
   ): {
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: UsageInfo;
+    usage?: Usage;
   } {
     let text = "";
     const toolCalls: OpenAiToolCall[] = [];
@@ -1199,12 +1337,14 @@ export class ByokAcpAgent {
       if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
         this.#emitUpdate(sessionId, {
           sessionUpdate: "agent_thought_chunk",
+          messageId: thoughtId,
           content: { type: "text", text: block.thinking },
         });
       } else if (block.type === "text" && typeof block.text === "string" && block.text) {
         text += block.text;
         this.#emitUpdate(sessionId, {
           sessionUpdate: "agent_message_chunk",
+          messageId,
           content: { type: "text", text: block.text },
         });
       } else if (block.type === "tool_use" && typeof block.name === "string") {
@@ -1237,11 +1377,13 @@ export class ByokAcpAgent {
     session: ByokSessionState,
     tools: AcpToolDefinition[],
     signal: AbortSignal,
+    messageId: string,
+    thoughtId: string,
   ): Promise<{
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: UsageInfo;
+    usage?: Usage;
   }> {
     const { systemInstruction, contents } = toGeminiContents(session.messages);
     const generationConfig: Record<string, unknown> = {};
@@ -1294,22 +1436,26 @@ export class ByokAcpAgent {
     let text = "";
     const toolCalls: OpenAiToolCall[] = [];
     let finishReason: string | undefined;
-    let usage: UsageInfo | undefined;
+    let usage: Usage | undefined;
 
     const consumeGeminiChunk = (parsed: Record<string, unknown>) => {
       const meta = parsed.usageMetadata as Record<string, unknown> | undefined;
       if (meta && typeof meta === "object") {
         const inputTokens =
-          typeof meta.promptTokenCount === "number" ? meta.promptTokenCount : undefined;
+          typeof meta.promptTokenCount === "number" ? meta.promptTokenCount : 0;
         const outputTokens =
-          typeof meta.candidatesTokenCount === "number" ? meta.candidatesTokenCount : undefined;
+          typeof meta.candidatesTokenCount === "number" ? meta.candidatesTokenCount : 0;
         const totalTokens =
           typeof meta.totalTokenCount === "number"
             ? meta.totalTokenCount
-            : inputTokens !== undefined && outputTokens !== undefined
-              ? inputTokens + outputTokens
-              : undefined;
-        usage = { inputTokens, outputTokens, totalTokens };
+            : inputTokens + outputTokens;
+        if (
+          typeof meta.promptTokenCount === "number" ||
+          typeof meta.candidatesTokenCount === "number" ||
+          typeof meta.totalTokenCount === "number"
+        ) {
+          usage = { inputTokens, outputTokens, totalTokens };
+        }
       }
 
       const candidates = parsed.candidates as Record<string, unknown>[] | undefined;
@@ -1328,12 +1474,14 @@ export class ByokAcpAgent {
           if (part.thought === true) {
             this.#emitUpdate(session.sessionId, {
               sessionUpdate: "agent_thought_chunk",
+              messageId: thoughtId,
               content: { type: "text", text: part.text },
             });
           } else {
             text += part.text;
             this.#emitUpdate(session.sessionId, {
               sessionUpdate: "agent_message_chunk",
+              messageId,
               content: { type: "text", text: part.text },
             });
           }
@@ -1432,42 +1580,105 @@ export function createByokTransport(options: ByokAcpAgentOptions): ByokAcpTransp
 // Helpers
 // -----------------------------------------------------------------------------
 
-function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMessageContentPart[] {
-  const hasImage = blocks.some((b) => b.type === "image");
-  if (!hasImage) {
-    return blocks
-      .filter((b): b is { type: "text"; text: string } => b.type === "text")
-      .map((b) => b.text)
-      .join("\n");
+function resolveSessionSystemPrompt(
+  defaultPrompt: string | undefined,
+  requested: SystemPrompt | null | undefined,
+): string | undefined {
+  if (requested == null) return defaultPrompt;
+  if (typeof requested !== "object" || !Array.isArray(requested.content)) {
+    throw Object.assign(new Error("Invalid systemPrompt: expected { mode, content }"), {
+      code: -32602,
+    });
   }
-  return blocks.map((b): ChatMessageContentPart => {
-    if (b.type === "text") return { type: "text", text: b.text };
-    return {
-      type: "image_url",
-      image_url: { url: `data:${b.mimeType};base64,${b.data}` },
-    };
-  });
+  if (requested.mode !== "append" && requested.mode !== "override") {
+    throw Object.assign(new Error(`Unsupported systemPrompt mode: "${String(requested.mode)}"`), {
+      code: -32602,
+    });
+  }
+  if (requested.content.length === 0) {
+    throw Object.assign(new Error("systemPrompt.content must not be empty"), { code: -32602 });
+  }
+  const textParts: string[] = [];
+  for (const block of requested.content) {
+    if (!block || typeof block !== "object" || block.type !== "text" || typeof block.text !== "string") {
+      throw Object.assign(new Error("systemPrompt.content only supports text content blocks"), {
+        code: -32602,
+      });
+    }
+    textParts.push(block.text);
+  }
+  const combined = textParts.join("\n\n");
+  if (requested.mode === "override") return combined;
+  return defaultPrompt ? `${defaultPrompt}\n\n${combined}` : combined;
 }
 
-function parseOpenAiUsage(raw: Record<string, unknown>): UsageInfo {
-  const inputTokens =
+function openAiContentToContentBlocks(
+  content: string | ChatMessageContentPart[] | null,
+): ContentBlock[] {
+  if (typeof content === "string") {
+    return content ? [{ type: "text", text: content }] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const blocks: ContentBlock[] = [];
+  for (const part of content) {
+    if (part.type === "text") {
+      blocks.push({ type: "text", text: part.text });
+    } else if (part.type === "image_url") {
+      const parsed = parseDataUrl(part.image_url.url);
+      if (parsed) {
+        blocks.push({ type: "image", data: parsed.data, mimeType: parsed.mimeType });
+      }
+    }
+  }
+  return blocks;
+}
+
+function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMessageContentPart[] {
+  const hasImage = blocks.some((b) => b.type === "image");
+  const blockToText = (b: ContentBlock): string => {
+    if (b.type === "text") return b.text;
+    if (b.type === "resource_link") return `[${b.name}](${b.uri})`;
+    if (b.type === "resource" && "text" in b.resource) return b.resource.text;
+    return "";
+  };
+  if (!hasImage) {
+    return blocks.map(blockToText).filter(Boolean).join("\n");
+  }
+  const parts: ChatMessageContentPart[] = [];
+  for (const b of blocks) {
+    if (b.type === "image") {
+      parts.push({
+        type: "image_url",
+        image_url: { url: `data:${b.mimeType};base64,${b.data}` },
+      });
+    } else {
+      const text = blockToText(b);
+      if (text) parts.push({ type: "text", text });
+    }
+  }
+  return parts;
+}
+
+function parseOpenAiUsage(raw: Record<string, unknown>): Usage | undefined {
+  const inputRaw =
     typeof raw.prompt_tokens === "number"
       ? raw.prompt_tokens
       : typeof raw.input_tokens === "number"
         ? raw.input_tokens
         : undefined;
-  const outputTokens =
+  const outputRaw =
     typeof raw.completion_tokens === "number"
       ? raw.completion_tokens
       : typeof raw.output_tokens === "number"
         ? raw.output_tokens
         : undefined;
-  const totalTokens =
-    typeof raw.total_tokens === "number"
-      ? raw.total_tokens
-      : inputTokens !== undefined && outputTokens !== undefined
-        ? inputTokens + outputTokens
-        : undefined;
+  const totalRaw = typeof raw.total_tokens === "number" ? raw.total_tokens : undefined;
+  if (inputRaw === undefined && outputRaw === undefined && totalRaw === undefined) {
+    return undefined;
+  }
+  const inputTokens = inputRaw ?? 0;
+  const outputTokens = outputRaw ?? 0;
+  const totalTokens = totalRaw ?? inputTokens + outputTokens;
   return { inputTokens, outputTokens, totalTokens };
 }
 

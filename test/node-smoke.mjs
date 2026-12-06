@@ -32,11 +32,12 @@ test("Node native: ByokAcpAgent + AcpClient roundtrip", async () => {
   const client = new AcpClient(transport);
   try {
     const init = await client.initialize();
-    assert.equal(init.agentInfo?.name, "acp-web-byok");
+    assert.equal(init.info.name, "acp-web-byok");
     const { sessionId } = await client.newSession();
     const res = await client.prompt(sessionId, "hi");
     assert.equal(res.text, "Node native BYOK works!");
     assert.equal(res.stopReason, "end_turn");
+    assert.ok(res.messageId);
   } finally {
     client.dispose();
   }
@@ -57,7 +58,7 @@ test("Node native: startAcpBridge + WebSocket roundtrip", async () => {
       const client = new AcpClient(createWebSocketTransport(bridge.url));
       try {
         const init = await client.initialize();
-        assert.equal(init.agentInfo?.name, "mock-stdio-acp");
+        assert.equal(init.info.name, "mock-stdio-acp");
         const { sessionId } = await client.newSession();
         const res = await client.prompt(sessionId, "hello bridge");
         assert.equal(res.text, "echo: hello bridge");

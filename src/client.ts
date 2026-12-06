@@ -1,43 +1,109 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 import {
   AcpError,
+  PROTOCOL_VERSION,
   type AcpTransport,
-  type ConfigOption,
+  type AgentCapabilities,
+  type ClientCapabilities,
+  type CloseSessionResponse,
   type ContentBlock,
-  type ImplementationInfo,
-  type InitializeResult,
+  type IdleStateUpdate,
+  type Implementation,
+  type InitialSessionConfigOption,
+  type InitializeResponse,
   type JsonRpcMessage,
+  type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcResponse,
-  type ListSessionsResult,
+  type ListSessionsRequest,
+  type ListSessionsResponse,
   type McpHandlerLike,
-  type NewSessionParams,
-  type NewSessionResult,
-  type PromptResult,
+  type McpServer,
+  type McpServerAcp,
+  type MessageMcpResponse,
+  type Meta,
+  type NewSessionResponse,
+  type PermissionOption,
+  type PromptResponse,
+  type ReplayFrom,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type ResumeSessionResponse,
   type SessionUpdate,
   type SessionUpdateNotification,
+  type SetSessionConfigOptionResponse,
   type StopReason,
-  type UsageInfo,
+  type SystemPrompt,
+  type ToolCallStatus,
+  type ToolKind,
+  type Usage,
 } from "./protocol.js";
+import { wrapV1CompatTransport } from "./v1-compat.js";
 import { VERSION } from "./version.js";
 
 export interface AcpClientOptions {
-  clientInfo?: ImplementationInfo;
+  clientInfo?: Implementation;
+  capabilities?: ClientCapabilities;
   protocolVersion?: number;
   /**
    * Answers the agent's `session/request_permission` requests (e.g. before it runs a shell command
    * or edits a file). Without a handler every request is **rejected**: pass a handler that asks the
    * user, or `approveAllPermissions` to auto-approve explicitly.
    */
-  onPermissionRequest?: (params: Record<string, unknown>) => Promise<unknown>;
-  /** Optional client-side MCP servers exposed to ACP v2 agents via `mcp/message`. */
-  mcpHandlers?: Record<string, McpHandlerLike>;
+  onPermissionRequest?: (
+    params: RequestPermissionRequest,
+  ) => Promise<RequestPermissionResponse> | RequestPermissionResponse;
+  /**
+   * Client-side MCP servers exposed to the agent over ACP (`type: "acp"` / `mcp/message`).
+   * Each entry gets a unique `serverId` per `AcpClient` and is automatically appended to
+   * `session/new` and `session/resume` when the agent advertises `capabilities.session.mcp.acp`.
+   */
+  mcpServers?: Record<string, McpHandlerLike>;
 }
 
-type PermissionOption = { optionId?: string; kind?: string };
+export interface NewSessionOptions {
+  /** Working directory for this session. Must be an absolute path (defaults to `"/"`). */
+  cwd?: string;
+  additionalDirectories?: string[];
+  mcpServers?: McpServer[];
+  /**
+   * Optional system-level instructions. A plain string is wrapped as
+   * `{ mode: "append", content: [{ type: "text", text }] }`.
+   * Only sent when the agent advertises `capabilities.session.systemPrompt`.
+   */
+  systemPrompt?: string | SystemPrompt | null;
+  configOptions?: InitialSessionConfigOption[];
+  _meta?: Meta | null;
+}
 
-function selectPermissionOption(params: Record<string, unknown>, kinds: readonly string[]): unknown {
-  const options = Array.isArray(params.options) ? (params.options as PermissionOption[]) : [];
+export interface ResumeSessionOptions {
+  sessionId: string;
+  /** Working directory for this session. Must be an absolute path (defaults to `"/"`). */
+  cwd?: string;
+  additionalDirectories?: string[];
+  mcpServers?: McpServer[];
+  replayFrom?: ReplayFrom | null;
+  /**
+   * Optional system-level instructions. A plain string is wrapped as
+   * `{ mode: "append", content: [{ type: "text", text }] }`.
+   * Only sent when the agent advertises `capabilities.session.systemPrompt`.
+   */
+  systemPrompt?: string | SystemPrompt | null;
+  configOptions?: InitialSessionConfigOption[];
+  _meta?: Meta | null;
+}
+
+export interface PromptOptions {
+  onUpdate?: (update: SessionUpdate) => void;
+  idempotencyKey?: string;
+  _meta?: Meta | null;
+}
+
+function selectPermissionOption(
+  params: Pick<RequestPermissionRequest, "options">,
+  kinds: readonly string[],
+): RequestPermissionResponse {
+  const options: PermissionOption[] = Array.isArray(params.options) ? params.options : [];
   for (const kind of kinds) {
     const match = options.find((o) => o.kind === kind && o.optionId);
     if (match) return { outcome: { outcome: "selected", optionId: match.optionId } };
@@ -49,7 +115,9 @@ function selectPermissionOption(params: Record<string, unknown>, kinds: readonly
  * `onPermissionRequest` handler that approves every request (`allow_once`, else `allow_always`).
  * Only use it when the agent may act without asking, e.g. it can only reach sandboxed tools.
  */
-export async function approveAllPermissions(params: Record<string, unknown>): Promise<unknown> {
+export async function approveAllPermissions(
+  params: RequestPermissionRequest,
+): Promise<RequestPermissionResponse> {
   return selectPermissionOption(params, ["allow_once", "allow_always"]);
 }
 
@@ -57,65 +125,108 @@ export async function approveAllPermissions(params: Record<string, unknown>): Pr
  * `onPermissionRequest` handler that rejects every request (`reject_once`, else `reject_always`,
  * else cancels). This is `AcpClient`'s default when no handler is given.
  */
-export async function rejectAllPermissions(params: Record<string, unknown>): Promise<unknown> {
+export async function rejectAllPermissions(
+  params: RequestPermissionRequest,
+): Promise<RequestPermissionResponse> {
   return selectPermissionOption(params, ["reject_once", "reject_always"]);
 }
 
 export interface CollectedToolCall {
   toolCallId: string;
+  name?: string | null;
   title: string;
-  status: string;
+  kind?: ToolKind | null;
+  status: ToolCallStatus;
   rawInput?: unknown;
   rawOutput?: unknown;
   content: ContentBlock[];
 }
 
 export interface PromptTurnSummary {
+  messageId: string;
   stopReason: StopReason;
   text: string;
   thoughts: string;
   toolCalls: CollectedToolCall[];
   images: { data: string; mimeType: string }[];
-  usage?: UsageInfo;
+  usage?: Usage;
+}
+
+let clientInstanceCounter = 0;
+
+function isAbsolutePath(p: string): boolean {
+  return /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(p);
+}
+
+function normalizeSystemPrompt(input: string | SystemPrompt | null | undefined): SystemPrompt | undefined {
+  if (input == null) return undefined;
+  if (typeof input === "string") {
+    if (!input) return undefined;
+    return {
+      mode: "append",
+      content: [{ type: "text", text: input }],
+    };
+  }
+  return input.content.length > 0 ? input : undefined;
 }
 
 /**
- * Unified, transport-agnostic ACP Client for browsers, Web Workers, Node.js, and Bun.
+ * Unified, transport-agnostic ACP v2 Client for browsers, Web Workers, Node.js, and Bun.
+ *
+ * Speaks ACP v2 natively and transparently wraps every transport with the v1 compatibility
+ * adapter so ACP v1 agents keep working without callers ever seeing v1 wire shapes.
  *
  * Works identically against:
- * - `createByokTransport(...)` (in-browser BYOK OpenRouter / OpenAI-compatible agent shim)
- * - `createWebSocketTransport("ws://localhost:4174")` (local stdio ACP agents via `acp-web bridge`)
+ * - `createByokTransport(...)` (in-browser BYOK OpenRouter / Anthropic / Gemini / OpenAI agent)
+ * - `createWebSocketTransport("ws://127.0.0.1:4174")` (local stdio ACP agents via `acp-web bridge`)
  * - `createHttpSseTransport("https://.../api/acp")` (remote ACP Streamable HTTP servers)
  */
 export class AcpClient {
   readonly #transport: AcpTransport;
-  readonly #clientInfo: ImplementationInfo;
+  readonly #clientInfo: Implementation;
+  readonly #clientCapabilities: ClientCapabilities;
   readonly #protocolVersion: number;
-  readonly #onPermissionRequest?: (params: Record<string, unknown>) => Promise<unknown>;
-  readonly #mcpHandlers: Record<string, McpHandlerLike>;
+  readonly #onPermissionRequest?: (
+    params: RequestPermissionRequest,
+  ) => Promise<RequestPermissionResponse> | RequestPermissionResponse;
+  readonly #mcpServersById = new Map<string, { name: string; handler: McpHandlerLike }>();
+  readonly #mcpServerDefs: McpServerAcp[] = [];
 
+  #initializeResponse?: InitializeResponse;
   #nextId = 1;
   #disposed = false;
   readonly #pending = new Map<
     string | number,
     { resolve: (result: unknown) => void; reject: (err: Error) => void }
   >();
+  readonly #activeTurnRejecters = new Set<(err: Error) => void>();
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
   readonly #unsubMessage: () => void;
   readonly #unsubClose?: () => void;
 
   constructor(transport: AcpTransport, options: AcpClientOptions = {}) {
-    this.#transport = transport;
+    this.#transport = wrapV1CompatTransport(transport);
     this.#clientInfo = options.clientInfo ?? { name: "acp-web", version: VERSION };
-    this.#protocolVersion = options.protocolVersion ?? 1;
+    this.#clientCapabilities = options.capabilities ?? {};
+    this.#protocolVersion = options.protocolVersion ?? PROTOCOL_VERSION;
     this.#onPermissionRequest = options.onPermissionRequest;
-    this.#mcpHandlers = options.mcpHandlers ?? {};
 
-    this.#unsubMessage = transport.onMessage((msg) => {
+    const clientSeq = ++clientInstanceCounter;
+    let serverIdx = 0;
+    for (const [name, handler] of Object.entries(options.mcpServers ?? {})) {
+      const serverId =
+        typeof globalThis.crypto?.randomUUID === "function"
+          ? globalThis.crypto.randomUUID()
+          : `acp-mcp-${clientSeq}-${++serverIdx}`;
+      this.#mcpServersById.set(serverId, { name, handler });
+      this.#mcpServerDefs.push({ type: "acp", name, serverId });
+    }
+
+    this.#unsubMessage = this.#transport.onMessage((msg) => {
       // A reply that cannot be sent (transport closed meanwhile) must not become an unhandled rejection.
       this.#handleIncoming(msg).catch(() => {});
     });
-    this.#unsubClose = transport.onClose?.((reason) => {
+    this.#unsubClose = this.#transport.onClose?.((reason) => {
       const err = new AcpError(
         -32000,
         reason instanceof Error
@@ -124,9 +235,30 @@ export class AcpClient {
             ? reason
             : "ACP transport closed",
       );
-      for (const { reject } of this.#pending.values()) reject(err);
-      this.#pending.clear();
+      this.#rejectAllPending(err);
     });
+  }
+
+  /** The agent's full `InitializeResponse`, available after `initialize()` resolves. */
+  get initializeResponse(): InitializeResponse | undefined {
+    return this.#initializeResponse;
+  }
+
+  /** The agent's implementation metadata (`InitializeResponse.info`). */
+  get agentInfo(): Implementation | undefined {
+    return this.#initializeResponse?.info;
+  }
+
+  /** The agent's advertised capabilities (`InitializeResponse.capabilities`). */
+  get agentCapabilities(): AgentCapabilities | undefined {
+    return this.#initializeResponse?.capabilities;
+  }
+
+  #rejectAllPending(err: Error): void {
+    for (const { reject } of this.#pending.values()) reject(err);
+    this.#pending.clear();
+    for (const rejectTurn of this.#activeTurnRejecters) rejectTurn(err);
+    this.#activeTurnRejecters.clear();
   }
 
   /** Subscribes to live streaming `session/update` notifications from the agent. */
@@ -153,13 +285,36 @@ export class AcpClient {
       return;
     }
 
-    // 2. Notification from agent (e.g. `session/update`)
+    // 2. Notification from agent (`session/update`, `mcp/message`, etc.)
     if ("method" in msg && !("id" in msg)) {
-      if (msg.method === "session/update" && msg.params && typeof msg.params === "object") {
-        const notif = msg.params as SessionUpdateNotification;
+      const notifMsg = msg as JsonRpcNotification;
+      if (notifMsg.method === "session/update" && notifMsg.params && typeof notifMsg.params === "object") {
+        const notif = notifMsg.params as SessionUpdateNotification;
         for (const listener of this.#updateListeners) {
           listener(notif);
         }
+        return;
+      }
+
+      if (notifMsg.method === "mcp/message" && notifMsg.params && typeof notifMsg.params === "object") {
+        const params = notifMsg.params as Record<string, unknown>;
+        const serverId = typeof params.serverId === "string" ? params.serverId : "";
+        const method = typeof params.method === "string" ? params.method : "";
+        const entry = this.#mcpServersById.get(serverId);
+        if (entry && method) {
+          const innerParams =
+            params.params && typeof params.params === "object" && !Array.isArray(params.params)
+              ? (params.params as Record<string, unknown>)
+              : undefined;
+          await entry.handler
+            .handleRequest({
+              jsonrpc: "2.0",
+              method,
+              ...(innerParams !== undefined ? { params: innerParams } : {}),
+            })
+            .catch(() => {});
+        }
+        return;
       }
       return;
     }
@@ -187,22 +342,46 @@ export class AcpClient {
   async #handleServerRequest(req: JsonRpcRequest): Promise<unknown> {
     const params = (req.params ?? {}) as Record<string, unknown>;
     if (req.method === "session/request_permission") {
-      return await (this.#onPermissionRequest ?? rejectAllPermissions)(params);
+      return await (this.#onPermissionRequest ?? rejectAllPermissions)(
+        params as unknown as RequestPermissionRequest,
+      );
     }
 
     if (req.method === "mcp/message") {
       const serverId = typeof params.serverId === "string" ? params.serverId : "";
-      const handler = this.#mcpHandlers[serverId];
-      if (!handler) {
-        throw new AcpError(-32601, `Unknown client MCP server "${serverId}"`);
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const method = typeof params.method === "string" ? params.method : "";
+      if (!serverId || !requestId || !method) {
+        throw new AcpError(-32602, "Invalid mcp/message request: serverId, requestId, and method are required");
       }
-      const inner = params.message as {
-        jsonrpc: "2.0";
-        id?: string | number | null;
-        method: string;
-        params?: Record<string, unknown>;
+      const entry = this.#mcpServersById.get(serverId);
+      if (!entry) {
+        throw new AcpError(-32002, `Unknown client MCP server "${serverId}"`);
+      }
+      const innerParams =
+        params.params && typeof params.params === "object" && !Array.isArray(params.params)
+          ? (params.params as Record<string, unknown>)
+          : undefined;
+      const resp = await entry.handler.handleRequest({
+        jsonrpc: "2.0",
+        id: requestId,
+        method,
+        ...(innerParams !== undefined ? { params: innerParams } : {}),
+      });
+      if (!resp) {
+        throw new AcpError(
+          -32603,
+          `Client MCP server "${entry.name}" returned no response for request "${method}"`,
+        );
+      }
+      if (resp.error && typeof resp.error === "object") {
+        const out: MessageMcpResponse = { error: resp.error };
+        return out;
+      }
+      const out: MessageMcpResponse = {
+        result: resp.result !== undefined ? resp.result : null,
       };
-      return await handler.handleRequest(inner);
+      return out;
     }
 
     throw new AcpError(-32601, `Client method not supported: ${req.method}`);
@@ -246,68 +425,160 @@ export class AcpClient {
     });
   }
 
-  /** Performs the ACP `initialize` handshake. */
-  initialize(): Promise<InitializeResult> {
-    return this.request<InitializeResult>("initialize", {
+  #buildMcpServers(explicit?: McpServer[]): McpServer[] {
+    const merged: McpServer[] = [...(explicit ?? [])];
+    const supportsMcpAcp = Boolean(this.#initializeResponse?.capabilities?.session?.mcp?.acp);
+    if (supportsMcpAcp && this.#mcpServerDefs.length > 0) {
+      const seenNames = new Set(merged.map((s) => s.name));
+      for (const def of this.#mcpServerDefs) {
+        if (!seenNames.has(def.name)) {
+          merged.push(def);
+          seenNames.add(def.name);
+        }
+      }
+    }
+    return merged;
+  }
+
+  #buildSystemPrompt(input: string | SystemPrompt | null | undefined): SystemPrompt | undefined {
+    const caps = this.#initializeResponse?.capabilities?.session?.systemPrompt;
+    if (!caps) return undefined;
+    const prompt = normalizeSystemPrompt(input);
+    // `append` is always supported; other modes only when advertised (agents must refuse unknown modes).
+    if (prompt && prompt.mode !== "append" && !(caps.mode as Record<string, unknown> | null | undefined)?.[prompt.mode]) {
+      throw new AcpError(-32602, `The agent does not support system prompt mode "${prompt.mode}"`);
+    }
+    return prompt;
+  }
+
+  /** Performs the ACP v2 `initialize` handshake and caches the agent's response/capabilities. */
+  async initialize(): Promise<InitializeResponse> {
+    const res = await this.request<InitializeResponse>("initialize", {
       protocolVersion: this.#protocolVersion,
-      clientInfo: this.#clientInfo,
-      clientCapabilities: {
-        ...(Object.keys(this.#mcpHandlers).length > 0 ? { mcpOverAcp: true } : {}),
-      },
+      info: this.#clientInfo,
+      capabilities: this.#clientCapabilities,
     });
+    this.#initializeResponse = res;
+    return res;
   }
 
   /** Creates a new ACP session. */
-  newSession(params: NewSessionParams = {}): Promise<NewSessionResult> {
-    return this.request<NewSessionResult>("session/new", {
-      cwd: params.cwd ?? "/",
-      mcpServers: params.mcpServers ?? [],
-      ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
-      ...(params.model !== undefined ? { model: params.model } : {}),
+  async newSession(options: NewSessionOptions = {}): Promise<NewSessionResponse> {
+    const cwd = options.cwd ?? "/";
+    if (!isAbsolutePath(cwd)) {
+      return Promise.reject(new AcpError(-32602, `Session cwd must be an absolute path: "${cwd}"`));
+    }
+    const mcpServers = this.#buildMcpServers(options.mcpServers);
+    const systemPrompt = this.#buildSystemPrompt(options.systemPrompt);
+    return this.request<NewSessionResponse>("session/new", {
+      cwd,
+      mcpServers,
+      ...(options.additionalDirectories !== undefined
+        ? { additionalDirectories: options.additionalDirectories }
+        : {}),
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      ...(options.configOptions !== undefined ? { configOptions: options.configOptions } : {}),
+      ...(options._meta !== undefined ? { _meta: options._meta } : {}),
+    });
+  }
+
+  /** Resumes an existing ACP session (`session/resume`). */
+  async resumeSession(options: ResumeSessionOptions): Promise<ResumeSessionResponse> {
+    const cwd = options.cwd ?? "/";
+    if (!isAbsolutePath(cwd)) {
+      return Promise.reject(new AcpError(-32602, `Session cwd must be an absolute path: "${cwd}"`));
+    }
+    const mcpServers = this.#buildMcpServers(options.mcpServers);
+    const systemPrompt = this.#buildSystemPrompt(options.systemPrompt);
+    return this.request<ResumeSessionResponse>("session/resume", {
+      sessionId: options.sessionId,
+      cwd,
+      mcpServers,
+      ...(options.additionalDirectories !== undefined
+        ? { additionalDirectories: options.additionalDirectories }
+        : {}),
+      ...(options.replayFrom !== undefined ? { replayFrom: options.replayFrom } : {}),
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      ...(options.configOptions !== undefined ? { configOptions: options.configOptions } : {}),
+      ...(options._meta !== undefined ? { _meta: options._meta } : {}),
     });
   }
 
   /** Lists sessions known to the agent. */
-  listSessions(cwd?: string): Promise<ListSessionsResult> {
-    return this.request<ListSessionsResult>("session/list", cwd ? { cwd } : {});
+  listSessions(params?: string | ListSessionsRequest): Promise<ListSessionsResponse> {
+    if (typeof params === "string") {
+      return this.request<ListSessionsResponse>("session/list", { cwd: params });
+    }
+    return this.request<ListSessionsResponse>("session/list", params ?? {});
   }
 
-  /** Updates a session config option (e.g. `"model"`). */
+  /** Updates a session config option using ACP v2's `{ type: "id" | "boolean", value }` shape. */
   setConfigOption(
     sessionId: string,
     configId: string,
-    value: string,
-  ): Promise<{ configOptions?: ConfigOption[] }> {
-    return this.request("session/set_config_option", { sessionId, configId, value });
+    value: string | boolean,
+  ): Promise<SetSessionConfigOptionResponse> {
+    return this.request<SetSessionConfigOptionResponse>("session/set_config_option", {
+      sessionId,
+      configId,
+      ...(typeof value === "boolean"
+        ? { type: "boolean" as const, value }
+        : { type: "id" as const, value }),
+    });
   }
 
   /** Closes a session and frees its state on the agent. */
-  closeSession(sessionId: string): Promise<void> {
-    return this.request<void>("session/close", { sessionId });
+  closeSession(sessionId: string): Promise<CloseSessionResponse> {
+    return this.request<CloseSessionResponse>("session/close", { sessionId });
   }
 
-  /** Sends a `session/cancel` notification to abort an active turn. */
+  /** Sends a `session/cancel` notification to abort an active foreground turn. */
   cancel(sessionId: string): Promise<void> {
     return this.notify("session/cancel", { sessionId });
   }
 
   /**
    * Sends a prompt turn to `sessionId`, streams updates to listeners (plus optional per-call `onUpdate`),
-   * and resolves with the aggregated assistant text, thoughts, tool calls, images, and stop reason.
+   * and resolves once the agent reports `state_update: { state: "idle" }` with the aggregated assistant
+   * text, thoughts, tool calls, images, usage, stop reason, and user `messageId`.
+   * Rejects with `AcpError` if the prompt request fails, the turn ends with `stopReason: "error"`,
+   * or the transport closes mid-turn.
    */
   async prompt(
     sessionId: string,
     content: string | ContentBlock[],
-    options: { onUpdate?: (update: SessionUpdate) => void } = {},
+    options: PromptOptions = {},
   ): Promise<PromptTurnSummary> {
     const blocks: ContentBlock[] =
       typeof content === "string" ? [{ type: "text", text: content }] : content;
 
     let text = "";
     let thoughts = "";
-    let usage: UsageInfo | undefined;
+    const chunkedMessages = new Set<string>();
+    const chunkedThoughts = new Set<string>();
+    const messageImages: { data: string; mimeType: string }[] = [];
     const toolMap = new Map<string, CollectedToolCall>();
-    const images: { data: string; mimeType: string }[] = [];
+
+    let resolveIdle!: (update: IdleStateUpdate) => void;
+    let rejectIdle!: (err: Error) => void;
+    let idleSettled = false;
+
+    const idlePromise = new Promise<IdleStateUpdate>((resolve, reject) => {
+      resolveIdle = (update) => {
+        if (idleSettled) return;
+        idleSettled = true;
+        resolve(update);
+      };
+      rejectIdle = (err) => {
+        if (idleSettled) return;
+        idleSettled = true;
+        reject(err);
+      };
+    });
+    // Prevent unhandled rejection if `session/prompt` itself rejects before `idlePromise` is awaited.
+    idlePromise.catch(() => {});
+
+    this.#activeTurnRejecters.add(rejectIdle);
 
     const unsub = this.onUpdate((notif) => {
       if (notif.sessionId !== sessionId) return;
@@ -315,67 +586,126 @@ export class AcpClient {
       options.onUpdate?.(u);
       switch (u.sessionUpdate) {
         case "agent_message_chunk":
+          chunkedMessages.add(u.messageId);
           if (u.content.type === "text") text += u.content.text;
-          else if (u.content.type === "image") images.push({ data: u.content.data, mimeType: u.content.mimeType });
+          else if (u.content.type === "image") {
+            messageImages.push({ data: u.content.data, mimeType: u.content.mimeType });
+          }
+          break;
+        case "agent_message":
+          if (!chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
+            for (const block of u.content) {
+              if (block.type === "text") text += block.text;
+              else if (block.type === "image") {
+                messageImages.push({ data: block.data, mimeType: block.mimeType });
+              }
+            }
+          }
           break;
         case "agent_thought_chunk":
+          chunkedThoughts.add(u.messageId);
           if (u.content.type === "text") thoughts += u.content.text;
           break;
-        case "tool_call":
-          toolMap.set(u.toolCallId, {
-            toolCallId: u.toolCallId,
-            title: u.title,
-            status: u.status,
-            rawInput: u.rawInput,
-            content: [],
-          });
+        case "agent_thought":
+          if (!chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
+            for (const block of u.content) {
+              if (block.type === "text") thoughts += block.text;
+            }
+          }
           break;
         case "tool_call_update": {
           const existing = toolMap.get(u.toolCallId) ?? {
             toolCallId: u.toolCallId,
-            title: u.title ?? u.toolCallId,
-            status: u.status ?? "in_progress",
+            name: u.name,
+            title: u.title ?? u.name ?? u.toolCallId,
+            kind: u.kind,
+            status: u.status ?? "pending",
             content: [],
           };
-          if (u.title) existing.title = u.title;
-          if (u.status) existing.status = u.status;
+          if (u.name !== undefined) existing.name = u.name;
+          if (u.title !== undefined) {
+            existing.title = u.title ?? existing.name ?? u.toolCallId;
+          }
+          if (u.kind !== undefined) existing.kind = u.kind;
+          if (u.status !== undefined) existing.status = u.status ?? "pending";
           if (u.rawInput !== undefined) existing.rawInput = u.rawInput;
           if (u.rawOutput !== undefined) existing.rawOutput = u.rawOutput;
-          if (u.content) {
-            for (const c of u.content) {
-              existing.content.push(c.content);
-              if (c.content.type === "image") {
-                images.push({ data: c.content.data, mimeType: c.content.mimeType });
+          if (u.content !== undefined) {
+            const replaced: ContentBlock[] = [];
+            if (Array.isArray(u.content)) {
+              for (const item of u.content) {
+                if (item.type === "content") replaced.push(item.content);
               }
             }
+            existing.content = replaced;
           }
           toolMap.set(u.toolCallId, existing);
           break;
         }
-        case "usage_update":
-          usage = u.usage;
+        case "tool_call_content_chunk": {
+          const existing = toolMap.get(u.toolCallId) ?? {
+            toolCallId: u.toolCallId,
+            title: u.toolCallId,
+            status: "in_progress",
+            content: [],
+          };
+          if (u.content.type === "content") {
+            existing.content.push(u.content.content);
+          }
+          toolMap.set(u.toolCallId, existing);
           break;
+        }
         case "state_update":
-          if (u.usage) usage = u.usage;
+          if (u.state === "idle") {
+            resolveIdle(u);
+          }
           break;
       }
     });
 
     try {
-      const res = await this.request<PromptResult>("session/prompt", {
+      const promptRes = await this.request<PromptResponse>("session/prompt", {
         sessionId,
         prompt: blocks,
+        ...(options.idempotencyKey !== undefined
+          ? { idempotencyKey: options.idempotencyKey }
+          : {}),
+        ...(options._meta !== undefined ? { _meta: options._meta } : {}),
       });
+
+      const idle = await idlePromise;
+      const stopReason: StopReason = idle.stopReason ?? "end_turn";
+
+      if (stopReason === "error") {
+        throw new AcpError(
+          idle.error?.code ?? -32603,
+          idle.error?.message ?? "Prompt turn failed",
+          idle.error?.data,
+        );
+      }
+
+      const toolCalls = Array.from(toolMap.values());
+      const images: { data: string; mimeType: string }[] = [...messageImages];
+      for (const tc of toolCalls) {
+        for (const block of tc.content) {
+          if (block.type === "image") {
+            images.push({ data: block.data, mimeType: block.mimeType });
+          }
+        }
+      }
+
       return {
-        stopReason: res?.stopReason ?? "end_turn",
+        messageId: promptRes?.messageId ?? "",
+        stopReason,
         text,
         thoughts,
-        toolCalls: Array.from(toolMap.values()),
+        toolCalls,
         images,
-        usage: res?.usage ?? usage,
+        ...(idle.usage ? { usage: idle.usage } : {}),
       };
     } finally {
       unsub();
+      this.#activeTurnRejecters.delete(rejectIdle);
     }
   }
 
@@ -385,9 +715,7 @@ export class AcpClient {
     this.#unsubMessage();
     this.#unsubClose?.();
     this.#updateListeners.clear();
-    const err = new AcpError(-32000, "AcpClient disposed");
-    for (const { reject } of this.#pending.values()) reject(err);
-    this.#pending.clear();
+    this.#rejectAllPending(new AcpError(-32000, "AcpClient disposed"));
     this.#transport.close();
   }
 

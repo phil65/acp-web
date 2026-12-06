@@ -1,7 +1,12 @@
 /**
- * Spec-aligned Agent Client Protocol (ACP v1 / v2) JSON-RPC 2.0 wire types
+ * Spec-aligned Agent Client Protocol (ACP v2) JSON-RPC 2.0 wire types
  * and transport/tool abstractions.
+ *
+ * Hand-written against the ACP v2 schema (`PROTOCOL_VERSION = 2`) with zero
+ * runtime dependencies and no Node-specific types.
  */
+
+export const PROTOCOL_VERSION = 2;
 
 export type JsonRpcId = string | number;
 
@@ -33,86 +38,503 @@ export interface JsonRpcResponse {
 
 export type JsonRpcMessage = JsonRpcRequest | JsonRpcNotification | JsonRpcResponse;
 
+export type Meta = Record<string, unknown>;
+
+/** Empty capability marker object (`{}` means supported; omitted or `null` means unsupported). */
+export interface CapabilityMarker {
+  _meta?: Meta | null;
+}
+
 // -----------------------------------------------------------------------------
 // Content blocks
 // -----------------------------------------------------------------------------
 
+export interface ContentAnnotations {
+  audience?: ("assistant" | "user" | string)[] | null;
+  lastModified?: string | null;
+  priority?: number | null;
+  _meta?: Meta | null;
+}
+
+export interface TextContent {
+  type: "text";
+  text: string;
+  annotations?: ContentAnnotations | null;
+  _meta?: Meta | null;
+}
+
+export interface ImageContent {
+  type: "image";
+  data: string;
+  mimeType: string;
+  uri?: string | null;
+  annotations?: ContentAnnotations | null;
+  _meta?: Meta | null;
+}
+
+export interface AudioContent {
+  type: "audio";
+  data: string;
+  mimeType: string;
+  annotations?: ContentAnnotations | null;
+  _meta?: Meta | null;
+}
+
+export interface ResourceLinkContent {
+  type: "resource_link";
+  uri: string;
+  name: string;
+  title?: string | null;
+  description?: string | null;
+  mimeType?: string | null;
+  size?: number | null;
+  annotations?: ContentAnnotations | null;
+  _meta?: Meta | null;
+}
+
+export type EmbeddedResourceContents =
+  | { uri: string; text: string; mimeType?: string | null; _meta?: Meta | null }
+  | { uri: string; blob: string; mimeType?: string | null; _meta?: Meta | null };
+
+export interface EmbeddedResourceContent {
+  type: "resource";
+  resource: EmbeddedResourceContents;
+  annotations?: ContentAnnotations | null;
+  _meta?: Meta | null;
+}
+
+export interface SkillReferenceContent {
+  type: "skill";
+  name: string;
+  _meta?: Meta | null;
+}
+
 export type ContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | TextContent
+  | ImageContent
+  | AudioContent
+  | ResourceLinkContent
+  | EmbeddedResourceContent
+  | SkillReferenceContent;
 
 // -----------------------------------------------------------------------------
-// ACP Core Requests & Responses
+// Initialization & Capabilities (ACP v2)
 // -----------------------------------------------------------------------------
 
-export interface ImplementationInfo {
+export interface Implementation {
   name: string;
-  title?: string;
+  title?: string | null;
   version: string;
+  _meta?: Meta | null;
 }
 
-export interface InitializeParams {
-  protocolVersion: number;
-  clientInfo?: ImplementationInfo;
-  clientCapabilities?: Record<string, unknown>;
+export interface PromptCapabilities {
+  image?: CapabilityMarker | null;
+  audio?: CapabilityMarker | null;
+  embeddedContext?: CapabilityMarker | null;
+  skill?: { inline?: CapabilityMarker | null; _meta?: Meta | null } | null;
+  _meta?: Meta | null;
 }
 
-export interface InitializeResult {
-  protocolVersion: number;
-  agentInfo?: ImplementationInfo;
-  agentCapabilities?: Record<string, unknown>;
-  authMethods?: unknown[];
+export interface McpCapabilities {
+  stdio?: CapabilityMarker | null;
+  http?: CapabilityMarker | null;
+  acp?: CapabilityMarker | null;
+  _meta?: Meta | null;
 }
 
-export interface McpServerConfig {
+export interface SessionSystemPromptCapabilities {
+  mode?: {
+    override?: CapabilityMarker | null;
+    _meta?: Meta | null;
+  } | null;
+  _meta?: Meta | null;
+}
+
+export interface SessionCapabilities {
+  prompt?: PromptCapabilities | null;
+  mcp?: McpCapabilities | null;
+  delete?: CapabilityMarker | null;
+  additionalDirectories?: CapabilityMarker | null;
+  systemPrompt?: SessionSystemPromptCapabilities | null;
+  fork?: CapabilityMarker | null;
+  archive?: CapabilityMarker | null;
+  status?: CapabilityMarker | null;
+  options?: CapabilityMarker | null;
+  title?: CapabilityMarker | null;
+  _meta?: Meta | null;
+}
+
+export interface AgentCapabilities {
+  session?: SessionCapabilities | null;
+  auth?: { status?: CapabilityMarker | null; _meta?: Meta | null } | null;
+  providers?: CapabilityMarker | null;
+  _meta?: Meta | null;
+}
+
+export interface ClientCapabilities {
+  auth?: { terminal?: CapabilityMarker | null; _meta?: Meta | null } | null;
+  elicitation?: {
+    form?: CapabilityMarker | null;
+    url?: CapabilityMarker | null;
+    _meta?: Meta | null;
+  } | null;
+  session?: {
+    promptSuggestions?: Record<string, unknown> | null;
+    commands?: { skill?: CapabilityMarker | null; _meta?: Meta | null } | null;
+    _meta?: Meta | null;
+  } | null;
+  _meta?: Meta | null;
+}
+
+export interface AuthMethod {
+  type: "agent" | "terminal" | string;
+  methodId: string;
   name: string;
-  type?: "http" | "sse" | "stdio" | "acp";
-  url?: string;
-  headers?: Record<string, string>;
-  command?: string;
+  description?: string | null;
+  _meta?: Meta | null;
+}
+
+export interface InitializeRequest {
+  protocolVersion: number;
+  info: Implementation;
+  capabilities?: ClientCapabilities;
+  _meta?: Meta | null;
+}
+
+export interface InitializeResponse {
+  protocolVersion: number;
+  info: Implementation;
+  capabilities?: AgentCapabilities;
+  authMethods?: AuthMethod[];
+  _meta?: Meta | null;
+}
+
+// -----------------------------------------------------------------------------
+// MCP Servers (ACP v2)
+// -----------------------------------------------------------------------------
+
+export interface HttpHeader {
+  name: string;
+  value: string;
+  _meta?: Meta | null;
+}
+
+export interface EnvVariable {
+  name: string;
+  value: string;
+  _meta?: Meta | null;
+}
+
+export interface McpServerHttp {
+  type: "http";
+  name: string;
+  url: string;
+  headers?: HttpHeader[];
+  _meta?: Meta | null;
+}
+
+export interface McpServerAcp {
+  type: "acp";
+  name: string;
+  serverId: string;
+  _meta?: Meta | null;
+}
+
+export interface McpServerStdio {
+  type: "stdio";
+  name: string;
+  command: string;
   args?: string[];
-  env?: Record<string, string>;
+  env?: EnvVariable[];
+  _meta?: Meta | null;
 }
 
-export interface ConfigOption {
-  id: string;
-  name?: string;
-  description?: string;
-  category?: string;
+export type McpServer = McpServerHttp | McpServerAcp | McpServerStdio;
+
+// -----------------------------------------------------------------------------
+// MCP over ACP (`mcp/message`, unstable — same shape in v1 and v2 schema)
+// -----------------------------------------------------------------------------
+
+export interface McpError {
+  code: number;
+  message: string;
+  data?: unknown;
+  [key: string]: unknown;
+}
+
+export interface MessageMcpRequest {
+  serverId: string;
+  requestId: string;
+  method: string;
+  params?: Record<string, unknown> | null;
+  sessionId?: string | null;
+  toolCallId?: string | null;
+  _meta?: Meta | null;
+}
+
+export type MessageMcpResponse =
+  | { result: unknown; _meta?: Meta | null }
+  | { error: McpError; _meta?: Meta | null };
+
+export interface MessageMcpNotification {
+  serverId: string;
+  requestId?: string;
+  method: string;
+  params?: Record<string, unknown> | null;
+  _meta?: Meta | null;
+}
+
+// -----------------------------------------------------------------------------
+// Session Configuration Options & Commands (ACP v2)
+// -----------------------------------------------------------------------------
+
+export type SessionConfigOptionCategory =
+  | "mode"
+  | "model"
+  | "model_config"
+  | "speed"
+  | "thought_level"
+  | string;
+
+export interface SessionConfigSelectOption {
+  value: string;
+  name: string;
+  description?: string | null;
+  _meta?: Meta | null;
+}
+
+export interface SessionConfigSelectGroup {
+  groupId: string;
+  name: string;
+  options: SessionConfigSelectOption[];
+  _meta?: Meta | null;
+}
+
+export type SessionConfigSelectOptions =
+  | SessionConfigSelectOption[]
+  | SessionConfigSelectGroup[];
+
+interface SessionConfigOptionBase {
+  configId: string;
+  name: string;
+  description?: string | null;
+  category?: SessionConfigOptionCategory | null;
+  _meta?: Meta | null;
+}
+
+export interface SessionConfigSelectOptionItem extends SessionConfigOptionBase {
+  type: "select";
   currentValue: string;
-  options?: { value: string; name?: string; description?: string }[];
+  options: SessionConfigSelectOptions;
 }
 
-export interface NewSessionParams {
-  cwd?: string;
-  mcpServers?: McpServerConfig[];
-  /** Optional system instructions (supported by ByokAcpAgent and agents advertising systemPrompt). */
-  systemPrompt?: string;
-  /** Optional initial model ID. */
-  model?: string;
+export interface SessionConfigBooleanOptionItem extends SessionConfigOptionBase {
+  type: "boolean";
+  currentValue: boolean;
 }
 
-export interface NewSessionResult {
+export type SessionConfigOption =
+  | SessionConfigSelectOptionItem
+  | SessionConfigBooleanOptionItem;
+
+export type InitialSessionConfigOption = (
+  | { type: "id"; value: string }
+  | { type: "boolean"; value: boolean }
+) & {
+  configId: string;
+  _meta?: Meta | null;
+};
+
+export type SetSessionConfigOptionRequest = (
+  | { type: "id"; value: string }
+  | { type: "boolean"; value: boolean }
+) & {
   sessionId: string;
-  configOptions?: ConfigOption[];
-  models?: { currentModelId: string; availableModels?: { modelId: string; name?: string }[] };
+  configId: string;
+  _meta?: Meta | null;
+};
+
+export interface SetSessionConfigOptionResponse {
+  configOptions: SessionConfigOption[];
+  _meta?: Meta | null;
+}
+
+export type AvailableCommandInput = {
+  type: "text";
+  hint: string;
+  _meta?: Meta | null;
+};
+
+export type AvailableCommand =
+  | {
+      type: "command";
+      name: string;
+      description: string;
+      input?: AvailableCommandInput | null;
+      _meta?: Meta | null;
+    }
+  | {
+      type: "skill";
+      name: string;
+      description: string;
+      path?: string | null;
+      _meta?: Meta | null;
+    };
+
+// -----------------------------------------------------------------------------
+// System Prompt & Session Lifecycle (ACP v2)
+// -----------------------------------------------------------------------------
+
+export type SystemPromptMode = "append" | "override" | string;
+
+export interface SystemPrompt {
+  mode: SystemPromptMode;
+  content: ContentBlock[];
+  _meta?: Meta | null;
+}
+
+export interface NewSessionRequest {
+  cwd: string;
+  additionalDirectories?: string[];
+  mcpServers?: McpServer[];
+  systemPrompt?: SystemPrompt | null;
+  configOptions?: InitialSessionConfigOption[];
+  _meta?: Meta | null;
+}
+
+export interface NewSessionResponse {
+  sessionId: string;
+  configOptions?: SessionConfigOption[];
+  availableCommands?: AvailableCommand[];
+  _meta?: Meta | null;
+}
+
+export type ReplayFrom = {
+  type: "start";
+  _meta?: Meta | null;
+};
+
+export interface ResumeSessionRequest {
+  sessionId: string;
+  cwd: string;
+  additionalDirectories?: string[];
+  mcpServers?: McpServer[];
+  replayFrom?: ReplayFrom | null;
+  systemPrompt?: SystemPrompt | null;
+  configOptions?: InitialSessionConfigOption[];
+  _meta?: Meta | null;
+}
+
+export interface ResumeSessionResponse {
+  configOptions?: SessionConfigOption[];
+  availableCommands?: AvailableCommand[];
+  _meta?: Meta | null;
+}
+
+export interface CloseSessionRequest {
+  sessionId: string;
+  _meta?: Meta | null;
+}
+
+export interface CloseSessionResponse {
+  _meta?: Meta | null;
+}
+
+export interface ListSessionsRequest {
+  cwd?: string | null;
+  cursor?: string | null;
+  archived?: "exclude" | "include" | "only" | string | null;
+  _meta?: Meta | null;
 }
 
 export interface SessionInfo {
   sessionId: string;
-  title?: string;
-  cwd?: string;
-  updatedAt?: string;
+  cwd: string;
+  additionalDirectories?: string[];
+  title?: string | null;
+  updatedAt?: string | null;
+  archived?: boolean | null;
+  _meta?: Meta | null;
 }
 
-export interface ListSessionsResult {
+export interface ListSessionsResponse {
   sessions: SessionInfo[];
+  nextCursor?: string | null;
+  _meta?: Meta | null;
 }
 
-export interface PromptParams {
+export interface PromptRequest {
   sessionId: string;
   prompt: ContentBlock[];
+  idempotencyKey?: string | null;
+  _meta?: Meta | null;
 }
+
+export interface PromptResponse {
+  messageId: string;
+  _meta?: Meta | null;
+}
+
+export interface CancelSessionNotification {
+  sessionId: string;
+  _meta?: Meta | null;
+}
+
+// -----------------------------------------------------------------------------
+// Permissions (ACP v2)
+// -----------------------------------------------------------------------------
+
+export type PermissionOptionKind =
+  | "allow_once"
+  | "allow_always"
+  | "reject_once"
+  | "reject_always"
+  | string;
+
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind: PermissionOptionKind;
+  _meta?: Meta | null;
+}
+
+export type RequestPermissionSubject =
+  | {
+      type: "tool_call";
+      toolCall: ToolCallUpdate;
+      _meta?: Meta | null;
+    }
+  | {
+      type: "command";
+      command: string;
+      cwd: string;
+      toolCallId?: string | null;
+      terminalId?: string | null;
+      _meta?: Meta | null;
+    };
+
+export interface RequestPermissionRequest {
+  sessionId: string;
+  title: string;
+  description?: string | null;
+  subject?: RequestPermissionSubject | null;
+  options: PermissionOption[];
+  _meta?: Meta | null;
+}
+
+export type RequestPermissionOutcome =
+  | { outcome: "cancelled"; _meta?: Meta | null }
+  | { outcome: "selected"; optionId: string; _meta?: Meta | null };
+
+export interface RequestPermissionResponse {
+  outcome: RequestPermissionOutcome;
+  _meta?: Meta | null;
+}
+
+// -----------------------------------------------------------------------------
+// Session Updates (streaming notifications from agent -> client, ACP v2)
+// -----------------------------------------------------------------------------
 
 export type StopReason =
   | "end_turn"
@@ -120,81 +542,224 @@ export type StopReason =
   | "max_turn_requests"
   | "refusal"
   | "cancelled"
-  | "error";
+  | "error"
+  | string;
 
-export interface UsageInfo {
-  inputTokens?: number;
-  outputTokens?: number;
-  totalTokens?: number;
+export interface Usage {
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens?: number | null;
+  cachedReadTokens?: number | null;
+  cachedWriteTokens?: number | null;
+  _meta?: Meta | null;
 }
 
-export interface PromptResult {
-  stopReason: StopReason;
-  usage?: UsageInfo;
+export interface Cost {
+  amount: number;
+  currency: string;
+  _meta?: Meta | null;
 }
 
-export interface SetConfigOptionParams {
-  sessionId: string;
-  configId: string;
-  value: string;
+export type ToolKind =
+  | "read"
+  | "edit"
+  | "delete"
+  | "move"
+  | "search"
+  | "execute"
+  | "think"
+  | "fetch"
+  | "switch_mode"
+  | "other"
+  | string;
+
+export type ToolCallStatus =
+  | "pending"
+  | "in_progress"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | string;
+
+export interface ToolCallLocation {
+  path: string;
+  line?: number | null;
+  _meta?: Meta | null;
 }
 
-// -----------------------------------------------------------------------------
-// Session Updates (streaming notifications from agent -> client)
-// -----------------------------------------------------------------------------
+export interface DiffChange {
+  operation: "add" | "modify" | "delete" | "rename" | "copy" | string;
+  path?: string;
+  fromPath?: string;
+  toPath?: string;
+  fileType?: "text" | "binary" | "directory" | "symlink" | string | null;
+  _meta?: Meta | null;
+}
 
-export type ToolCallStatus = "pending" | "in_progress" | "completed" | "failed";
+export interface DiffPatch {
+  format: "git_patch" | string;
+  content: string;
+  _meta?: Meta | null;
+}
+
+export type ToolCallContent =
+  | { type: "content"; content: ContentBlock; _meta?: Meta | null }
+  | { type: "diff"; changes: DiffChange[]; patch?: DiffPatch | null; _meta?: Meta | null }
+  | { type: "terminal"; terminalId: string; _meta?: Meta | null }
+  | { type: "session"; sessionId: string; _meta?: Meta | null };
+
+export interface ToolCallUpdate {
+  toolCallId: string;
+  name?: string | null;
+  title?: string | null;
+  kind?: ToolKind | null;
+  status?: ToolCallStatus | null;
+  content?: ToolCallContent[] | null;
+  locations?: ToolCallLocation[] | null;
+  rawInput?: unknown;
+  rawOutput?: unknown;
+  capabilities?: { cancel?: CapabilityMarker | null; _meta?: Meta | null } | null;
+  _meta?: Meta | null;
+}
+
+export type BackgroundWork =
+  | { type: "terminal"; terminalId: string; _meta?: Meta | null }
+  | { type: "tool_call"; toolCallId: string; _meta?: Meta | null }
+  | { type: "subagent"; sessionId: string; _meta?: Meta | null };
+
+export interface RunningStateUpdate {
+  state: "running";
+  background?: BackgroundWork[] | null;
+  _meta?: Meta | null;
+}
+
+export interface RequiresActionStateUpdate {
+  state: "requires_action";
+  background?: BackgroundWork[] | null;
+  _meta?: Meta | null;
+}
+
+export interface UnknownStateUpdate {
+  state: "unknown";
+  background?: BackgroundWork[] | null;
+  _meta?: Meta | null;
+}
+
+export interface IdleStateUpdate {
+  state: "idle";
+  stopReason?: StopReason | null;
+  error?: JsonRpcErrorObject | null;
+  usage?: Usage | null;
+  background?: BackgroundWork[] | null;
+  _meta?: Meta | null;
+}
+
+export type StateUpdate =
+  | RunningStateUpdate
+  | IdleStateUpdate
+  | RequiresActionStateUpdate
+  | UnknownStateUpdate;
+
+export interface PlanEntry {
+  content: string;
+  priority: "high" | "medium" | "low" | string;
+  status: "pending" | "in_progress" | "completed" | "cancelled" | string;
+  _meta?: Meta | null;
+}
+
+export type PlanUpdateContent =
+  | { type: "items"; planId: string; entries: PlanEntry[]; _meta?: Meta | null }
+  | { type: "markdown"; planId: string; content: string; path?: string | null; _meta?: Meta | null };
 
 export type SessionUpdate =
   | {
-      sessionUpdate: "agent_message_chunk";
+      sessionUpdate: "user_message_chunk";
+      messageId: string;
       content: ContentBlock;
-      messageId?: string;
+      _meta?: Meta | null;
+    }
+  | {
+      sessionUpdate: "user_message";
+      messageId: string;
+      content?: ContentBlock[] | null;
+      _meta?: Meta | null;
+    }
+  | {
+      sessionUpdate: "agent_message_chunk";
+      messageId: string;
+      content: ContentBlock;
+      _meta?: Meta | null;
+    }
+  | {
+      sessionUpdate: "agent_message";
+      messageId: string;
+      content?: ContentBlock[] | null;
+      _meta?: Meta | null;
     }
   | {
       sessionUpdate: "agent_thought_chunk";
+      messageId: string;
       content: ContentBlock;
-      messageId?: string;
+      _meta?: Meta | null;
     }
   | {
-      sessionUpdate: "tool_call";
+      sessionUpdate: "agent_thought";
+      messageId: string;
+      content?: ContentBlock[] | null;
+      _meta?: Meta | null;
+    }
+  | (StateUpdate & { sessionUpdate: "state_update" })
+  | (ToolCallUpdate & { sessionUpdate: "tool_call_update" })
+  | {
+      sessionUpdate: "tool_call_content_chunk";
       toolCallId: string;
-      title: string;
-      kind?: string;
-      status: ToolCallStatus;
-      rawInput?: unknown;
+      content: ToolCallContent;
+      _meta?: Meta | null;
     }
   | {
-      sessionUpdate: "tool_call_update";
-      toolCallId: string;
-      title?: string;
-      status?: ToolCallStatus;
-      rawInput?: unknown;
-      rawOutput?: unknown;
-      content?: { type: "content"; content: ContentBlock }[];
+      sessionUpdate: "plan_update";
+      plan: PlanUpdateContent;
+      _meta?: Meta | null;
     }
   | {
-      sessionUpdate: "state_update";
-      state: "running" | "idle" | "requires_action";
-      stopReason?: StopReason;
-      usage?: UsageInfo;
+      sessionUpdate: "plan_removed";
+      planId: string;
+      _meta?: Meta | null;
     }
   | {
-      sessionUpdate: "usage_update";
-      usage: UsageInfo;
-    }
-  | {
-      sessionUpdate: "session_info_update";
-      title?: string;
+      sessionUpdate: "available_commands_update";
+      availableCommands: AvailableCommand[];
+      _meta?: Meta | null;
     }
   | {
       sessionUpdate: "config_option_update";
-      configOptions: ConfigOption[];
+      configOptions: SessionConfigOption[];
+      _meta?: Meta | null;
+    }
+  | {
+      sessionUpdate: "session_info_update";
+      title?: string | null;
+      updatedAt?: string | null;
+      _meta?: Meta | null;
+    }
+  | {
+      sessionUpdate: "usage_update";
+      used: number;
+      size: number;
+      cost?: Cost | null;
+      _meta?: Meta | null;
+    }
+  | {
+      sessionUpdate: "replay_complete";
+      _meta?: Meta | null;
     };
 
 export interface SessionUpdateNotification {
   sessionId: string;
   update: SessionUpdate;
+  _meta?: Meta | null;
 }
 
 // -----------------------------------------------------------------------------

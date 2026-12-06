@@ -4,17 +4,19 @@ import { resolve } from "node:path";
 import {
   AcpClient,
   AcpError,
-  approveAllPermissions,
-  rejectAllPermissions,
   AcpSessionStore,
-  ByokAcpAgent,
+  approveAllPermissions,
   createByokTransport,
   createHttpSseTransport,
   createMemoryTransportPair,
   createWebSocketTransport,
+  PROTOCOL_VERSION,
+  rejectAllPermissions,
   toolsFromMcpHandler,
   type FetchLike,
+  type JsonRpcMessage,
   type McpHandlerLike,
+  type RequestPermissionRequest,
   type SessionUpdate,
 } from "../src/index.js";
 import { buildAgentEnv, claudeApiKeyWarning, parseMcpCliSpec, startAcpBridge } from "../src/bridge.js";
@@ -37,8 +39,8 @@ function makeSseResponse(chunks: (object | "[DONE]")[]): Response {
   });
 }
 
-describe("ByokAcpAgent + AcpClient", () => {
-  test("streams reasoning, assistant text, usage, and retains multi-turn history", async () => {
+describe("ByokAcpAgent + AcpClient (ACP v2 native)", () => {
+  test("streams reasoning, assistant text, usage, systemPrompt, and retains multi-turn history", async () => {
     const seenBodies: Record<string, unknown>[] = [];
     const mockFetch: FetchLike = async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -73,24 +75,32 @@ describe("ByokAcpAgent + AcpClient", () => {
 
     using client = new AcpClient(transport);
     const init = await client.initialize();
-    expect(init.agentInfo?.name).toBe("acp-web-byok");
+    expect(init.protocolVersion).toBe(PROTOCOL_VERSION);
+    expect(init.info.name).toBe("acp-web-byok");
+    expect(client.agentCapabilities?.session?.systemPrompt).toBeDefined();
+    expect(client.agentCapabilities?.session?.prompt?.image).toEqual({});
 
-    const session = await client.newSession();
+    const session = await client.newSession({ systemPrompt: "Always reply in metric units." });
     expect(session.sessionId.startsWith("byok_")).toBe(true);
-    expect(session.models?.currentModelId).toBe("anthropic/claude-sonnet-4");
+    expect(session.configOptions?.[0]?.configId).toBe("model");
+    expect(session.configOptions?.[0]?.currentValue).toBe("anthropic/claude-sonnet-4");
 
     const updates: SessionUpdate[] = [];
     const r1 = await client.prompt(session.sessionId, "Design a bracket", {
       onUpdate: (u) => updates.push(u),
     });
 
+    expect(r1.messageId).toBeTruthy();
     expect(r1.stopReason).toBe("end_turn");
     expect(r1.thoughts).toBe("Thinking about CAD...");
     expect(r1.text).toBe("Hello from BYOK!");
     expect(r1.usage).toEqual({ inputTokens: 12, outputTokens: 5, totalTokens: 17 });
+    expect(updates.some((u) => u.sessionUpdate === "user_message")).toBe(true);
     expect(updates.some((u) => u.sessionUpdate === "session_info_update")).toBe(true);
+    expect(updates.some((u) => u.sessionUpdate === "state_update" && u.state === "running")).toBe(true);
+    expect(updates.some((u) => u.sessionUpdate === "state_update" && u.state === "idle")).toBe(true);
 
-    // Switch model via ACP config option and run second turn
+    // Switch model via ACP v2 config option and run second turn
     await client.setConfigOption(session.sessionId, "model", "google/gemini-2.5-pro");
     const r2 = await client.prompt(session.sessionId, "Add 4 mounting holes");
     expect(r2.text).toBe("Second turn remembers turn 1.");
@@ -99,6 +109,7 @@ describe("ByokAcpAgent + AcpClient", () => {
     expect(seenBodies[1]!.model).toBe("google/gemini-2.5-pro");
     const msgs = seenBodies[1]!.messages as { role: string; content: string }[];
     expect(msgs.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
+    expect(msgs[0]!.content).toBe("You are a CAD assistant.\n\nAlways reply in metric units.");
     expect(msgs[2]!.content).toBe("Hello from BYOK!");
 
     const list = await client.listSessions();
@@ -110,8 +121,34 @@ describe("ByokAcpAgent + AcpClient", () => {
     expect(listAfter.sessions.length).toBe(0);
   });
 
+  test("rejects prompt() with AcpError when an in-flight BYOK turn fails", async () => {
+    const mockFetch: FetchLike = async () =>
+      new Response("Upstream overloaded", { status: 503, statusText: "Service Unavailable" });
+
+    const transport = createByokTransport({
+      apiKey: "test-key",
+      model: "openai/gpt-4.1",
+      fetch: mockFetch,
+    });
+
+    using client = new AcpClient(transport);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+
+    let caught: unknown;
+    try {
+      await client.prompt(sessionId, "Fail please");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AcpError);
+    expect((caught as AcpError).code).toBe(-32503);
+    expect((caught as AcpError).message).toContain("503");
+  });
+
   test("executes multi-step MCP tools (toolsFromMcpHandler) and feeds returned PNGs back to vision model", async () => {
-    const fakePngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const fakePngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const mcpCalls: unknown[] = [];
 
     const mockFormcadMcp: McpHandlerLike = {
@@ -158,14 +195,18 @@ describe("ByokAcpAgent + AcpClient", () => {
       requests.push(body);
 
       if (requests.length === 1) {
-        // Step 1: stream a tool call in fragments
         return makeSseResponse([
           {
             choices: [
               {
                 delta: {
                   tool_calls: [
-                    { index: 0, id: "call_cad_1", type: "function", function: { name: "render_", arguments: '{"pa' } },
+                    {
+                      index: 0,
+                      id: "call_cad_1",
+                      type: "function",
+                      function: { name: "render_", arguments: '{"pa' },
+                    },
                   ],
                 },
               },
@@ -187,14 +228,12 @@ describe("ByokAcpAgent + AcpClient", () => {
         ]);
       }
 
-      // Step 2: model sees the tool result + attached PNG image and finishes
       return makeSseResponse([
         { choices: [{ delta: { content: "The flange looks clean with 6 faces." }, finish_reason: "stop" }] },
         "[DONE]",
       ]);
     };
 
-    // Also verify standalone toolsFromMcpHandler helper
     const standalone = await toolsFromMcpHandler(mockFormcadMcp);
     expect(standalone.length).toBe(1);
     expect(standalone[0]!.name).toBe("render_preview");
@@ -220,16 +259,15 @@ describe("ByokAcpAgent + AcpClient", () => {
     expect(turn.images[0]!.mimeType).toBe("image/png");
     expect(mcpCalls).toEqual([{ name: "render_preview", arguments: { part: "flange" } }]);
 
-    // Verify step 2 included the PNG image_url attachment for vision inspection
     expect(requests.length).toBe(2);
     const step2Msgs = requests[1]!.messages as { role: string; content: unknown }[];
     const visionMsg = step2Msgs[step2Msgs.length - 1]!;
     expect(visionMsg.role).toBe("user");
     expect(Array.isArray(visionMsg.content)).toBe(true);
     const parts = visionMsg.content as { type: string; image_url?: { url: string } }[];
-    expect(parts.some((p) => p.type === "image_url" && p.image_url?.url.startsWith("data:image/png;base64,"))).toBe(
-      true,
-    );
+    expect(
+      parts.some((p) => p.type === "image_url" && p.image_url?.url.startsWith("data:image/png;base64,")),
+    ).toBe(true);
   });
 
   test("supports session/cancel aborting an in-flight turn", async () => {
@@ -259,7 +297,7 @@ describe("ByokAcpAgent + AcpClient", () => {
     expect(res.stopReason).toBe("cancelled");
   });
 
-  test("persists and restores sessions via storage adapter", async () => {
+  test("persists, lists, and resumes sessions via storage adapter with replayFrom", async () => {
     const store = new Map<string, string>();
     const storage = {
       getItem: (k: string) => store.get(k) ?? null,
@@ -275,82 +313,345 @@ describe("ByokAcpAgent + AcpClient", () => {
 
     const t1 = createByokTransport({ apiKey: "k", model: "m1", storage, fetch: mockFetch });
     const c1 = new AcpClient(t1);
+    await c1.initialize();
     const { sessionId } = await c1.newSession();
     await c1.prompt(sessionId, "Remember me");
     c1.dispose();
 
-    // New agent instance with same storage restores the session
     const t2 = createByokTransport({ apiKey: "k", model: "m1", storage, fetch: mockFetch });
     const c2 = new AcpClient(t2);
+    await c2.initialize();
     const listed = await c2.listSessions();
     expect(listed.sessions.map((s) => s.sessionId)).toContain(sessionId);
     expect(t2.agent.getSessionHistory(sessionId).length).toBe(2);
+
+    const replayed: SessionUpdate[] = [];
+    const unsub = c2.onUpdate((n) => replayed.push(n.update));
+    const resumed = await c2.resumeSession({ sessionId, replayFrom: { type: "start" } });
+    unsub();
+    expect(resumed.configOptions?.[0]?.configId).toBe("model");
+    expect(replayed.some((u) => u.sessionUpdate === "user_message")).toBe(true);
+    expect(replayed.some((u) => u.sessionUpdate === "agent_message")).toBe(true);
+    expect(replayed.some((u) => u.sessionUpdate === "replay_complete")).toBe(true);
     c2.dispose();
   });
 });
 
-describe("AcpClient server-to-client requests", () => {
-  test("handles session/request_permission and client-side mcp/message (MCP-over-ACP)", async () => {
+describe("ACP v2 MCP over ACP & capability gating", () => {
+  test("v2 mock agent calls mcp/message (spec shape) and gets { result }, { error }, outer error, and notification", async () => {
     const [clientTransport, agentTransport] = createMemoryTransportPair();
+    const receivedNotifications: unknown[] = [];
 
-    const clientMcp: McpHandlerLike = {
+    const cadMcp: McpHandlerLike = {
       async handleRequest(req) {
-        return {
-          jsonrpc: "2.0",
-          id: req.id ?? null,
-          result: { echoedMethod: req.method },
-        };
+        if (req.id === undefined) {
+          receivedNotifications.push(req);
+          return null;
+        }
+        if (req.method === "server/discover") {
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { protocolVersion: "2026-07-28", serverInfo: { name: "formcad" } },
+          };
+        }
+        if (req.method === "tools/call" && req.params?.name === "fail_tool") {
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32000, message: "Geometry kernel failed", data: { face: 3 } },
+          };
+        }
+        if (req.method === "ping/null") {
+          return { jsonrpc: "2.0", id: req.id, result: null };
+        }
+        return { jsonrpc: "2.0", id: req.id, result: { ok: true } };
       },
     };
 
-    const responses: unknown[] = [];
+    const agentSeenNewSessions: Record<string, unknown>[] = [];
+    const agentSeenResumes: Record<string, unknown>[] = [];
+    const mcpResponses = new Map<number, JsonRpcMessage>();
+    let pendingResolvers = new Map<number, (msg: JsonRpcMessage) => void>();
+
+    const callClient = (id: number, method: string, params: Record<string, unknown>) =>
+      new Promise<JsonRpcMessage>((resolve) => {
+        pendingResolvers.set(id, resolve);
+        void agentTransport.send({ jsonrpc: "2.0", id, method, params });
+      });
+
     agentTransport.onMessage((msg) => {
-      if ("id" in msg && !("method" in msg)) {
-        responses.push(msg);
+      if ("id" in msg && !("method" in msg) && typeof msg.id === "number") {
+        mcpResponses.set(msg.id, msg);
+        pendingResolvers.get(msg.id)?.(msg);
+        pendingResolvers.delete(msg.id);
+        return;
+      }
+      if (!("method" in msg) || !("id" in msg)) return;
+
+      if (msg.method === "initialize") {
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "mock-v2-agent", version: "1.0.0" },
+            capabilities: {
+              session: {
+                mcp: { acp: {} },
+                systemPrompt: {},
+              },
+            },
+          },
+        });
+        return;
+      }
+
+      if (msg.method === "session/new") {
+        agentSeenNewSessions.push(msg.params as Record<string, unknown>);
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { sessionId: "v2_sess_1" },
+        });
+        return;
+      }
+
+      if (msg.method === "session/resume") {
+        agentSeenResumes.push(msg.params as Record<string, unknown>);
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { configOptions: [] },
+        });
       }
     });
 
-    using _client = new AcpClient(clientTransport, {
-      mcpHandlers: { localCad: clientMcp },
+    using client = new AcpClient(clientTransport, {
+      mcpServers: { formcad: cadMcp },
     });
 
-    await agentTransport.send({
+    await client.initialize();
+    await client.newSession({
+      cwd: "/workspace",
+      systemPrompt: "Use formcad tools only.",
+      _meta: { claudeCode: { options: { tools: [], strictMcpConfig: true } } },
+    });
+
+    expect(agentSeenNewSessions).toHaveLength(1);
+    const sentNew = agentSeenNewSessions[0]!;
+    expect(sentNew.cwd).toBe("/workspace");
+    expect(sentNew.systemPrompt).toEqual({
+      mode: "append",
+      content: [{ type: "text", text: "Use formcad tools only." }],
+    });
+    expect(sentNew._meta).toEqual({
+      claudeCode: { options: { tools: [], strictMcpConfig: true } },
+    });
+    const declaredServers = sentNew.mcpServers as { type: string; name: string; serverId: string }[];
+    expect(declaredServers).toHaveLength(1);
+    expect(declaredServers[0]!.type).toBe("acp");
+    expect(declaredServers[0]!.name).toBe("formcad");
+    const serverId = declaredServers[0]!.serverId;
+    expect(typeof serverId).toBe("string");
+    expect(serverId.length).toBeGreaterThan(0);
+
+    // resumeSession also auto-appends the acp MCP server
+    await client.resumeSession({ sessionId: "v2_sess_1", cwd: "/workspace" });
+    expect(agentSeenResumes[0]?.mcpServers).toEqual([
+      { type: "acp", name: "formcad", serverId },
+    ]);
+
+    // 1. Successful mcp/message request -> { result }
+    const rOk = await callClient(101, "mcp/message", {
+      serverId,
+      requestId: "mcp-1",
+      method: "server/discover",
+      params: {},
+    });
+    expect(rOk).toEqual({
       jsonrpc: "2.0",
-      id: 10,
-      method: "session/request_permission",
-      params: {
-        options: [
-          { optionId: "deny", kind: "reject_once" },
-          { optionId: "ok", kind: "allow_once" },
-        ],
+      id: 101,
+      result: {
+        result: { protocolVersion: "2026-07-28", serverInfo: { name: "formcad" } },
       },
     });
 
+    // 2. Successful null result -> { result: null } (carrier key preserved)
+    const rNull = await callClient(102, "mcp/message", {
+      serverId,
+      requestId: "mcp-2",
+      method: "ping/null",
+    });
+    expect(rNull).toEqual({
+      jsonrpc: "2.0",
+      id: 102,
+      result: { result: null },
+    });
+
+    // 3. Inner MCP error -> outer success carrying { error }
+    const rInnerErr = await callClient(103, "mcp/message", {
+      serverId,
+      requestId: "mcp-3",
+      method: "tools/call",
+      params: { name: "fail_tool" },
+    });
+    expect(rInnerErr).toEqual({
+      jsonrpc: "2.0",
+      id: 103,
+      result: {
+        error: { code: -32000, message: "Geometry kernel failed", data: { face: 3 } },
+      },
+    });
+
+    // 4. Unknown serverId -> outer JSON-RPC error
+    const rUnknown = await callClient(104, "mcp/message", {
+      serverId: "does-not-exist",
+      requestId: "mcp-4",
+      method: "tools/list",
+    });
+    expect("error" in rUnknown && rUnknown.error?.code).toBe(-32002);
+
+    // 5. Incoming mcp/message notification -> forwarded without id, no reply sent
+    const countBefore = mcpResponses.size;
     await agentTransport.send({
       jsonrpc: "2.0",
-      id: 11,
       method: "mcp/message",
       params: {
-        serverId: "localCad",
-        message: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        serverId,
+        requestId: "mcp-1",
+        method: "notifications/initialized",
+        params: { ready: true },
       },
     });
-
-    await new Promise((r) => setTimeout(r, 20));
-    expect(responses).toEqual([
-      // No onPermissionRequest handler: the default rejects.
-      { jsonrpc: "2.0", id: 10, result: { outcome: { outcome: "selected", optionId: "deny" } } },
+    await new Promise((r) => setTimeout(r, 15));
+    expect(receivedNotifications).toEqual([
       {
         jsonrpc: "2.0",
-        id: 11,
-        result: { jsonrpc: "2.0", id: 1, result: { echoedMethod: "tools/list" } },
+        method: "notifications/initialized",
+        params: { ready: true },
       },
     ]);
+    expect(mcpResponses.size).toBe(countBefore);
+
+    // 6. Default permission handler rejects v2 permission request
+    const rPerm = await callClient(105, "session/request_permission", {
+      sessionId: "v2_sess_1",
+      title: "Run shell command",
+      subject: {
+        type: "command",
+        command: "rm -rf /",
+        cwd: "/workspace",
+      },
+      options: [
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+        { optionId: "ok", name: "Allow", kind: "allow_once" },
+      ],
+    });
+    expect(rPerm).toEqual({
+      jsonrpc: "2.0",
+      id: 105,
+      result: { outcome: { outcome: "selected", optionId: "deny" } },
+    });
+  });
+
+  test("omits ACP mcpServers and systemPrompt when agent does not advertise those capabilities", async () => {
+    const [clientTransport, agentTransport] = createMemoryTransportPair();
+    const seenNew: Record<string, unknown>[] = [];
+    const seenResume: Record<string, unknown>[] = [];
+
+    agentTransport.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      if (msg.method === "initialize") {
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "minimal-v2-agent", version: "1.0.0" },
+            capabilities: {
+              // No session.mcp.acp and no session.systemPrompt
+              session: {},
+            },
+          },
+        });
+      } else if (msg.method === "session/new") {
+        seenNew.push(msg.params as Record<string, unknown>);
+        void agentTransport.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
+      } else if (msg.method === "session/resume") {
+        seenResume.push(msg.params as Record<string, unknown>);
+        void agentTransport.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const dummyMcp: McpHandlerLike = {
+      async handleRequest(req) {
+        return { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+      },
+    };
+
+    using client = new AcpClient(clientTransport, { mcpServers: { local: dummyMcp } });
+    await client.initialize();
+    await client.newSession({ systemPrompt: "Should be dropped" });
+    await client.resumeSession({ sessionId: "s1", systemPrompt: "Also dropped" });
+
+    expect(seenNew[0]?.mcpServers).toEqual([]);
+    expect(seenNew[0]).not.toHaveProperty("systemPrompt");
+    expect(seenResume[0]?.mcpServers).toEqual([]);
+    expect(seenResume[0]).not.toHaveProperty("systemPrompt");
+
+    // Relative cwd is rejected before hitting the wire
+    await expect(client.newSession({ cwd: "relative/dir" })).rejects.toBeInstanceOf(AcpError);
+  });
+
+  test("rejects an in-flight prompt() if the transport closes before idle, and supports systemPrompt override mode", async () => {
+    const seenBodies: Record<string, unknown>[] = [];
+    const mockFetch: FetchLike = async (_url, init) => {
+      seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return makeSseResponse([
+        { choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] },
+        "[DONE]",
+      ]);
+    };
+
+    const transport = createByokTransport({
+      apiKey: "k",
+      model: "m",
+      systemPrompt: "Default prompt",
+      fetch: mockFetch,
+    });
+    using client = new AcpClient(transport);
+    await client.initialize();
+    const { sessionId } = await client.newSession({
+      systemPrompt: { mode: "override", content: [{ type: "text", text: "Overridden prompt" }] },
+    });
+    await client.prompt(sessionId, "hi");
+    const msgs = seenBodies[0]!.messages as { role: string; content: string }[];
+    expect(msgs[0]).toEqual({ role: "system", content: "Overridden prompt" });
+
+    // Transport closing after session/prompt ack but before idle rejects prompt()
+    const [c2t, a2t] = createMemoryTransportPair();
+    a2t.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      if (msg.method === "initialize") {
+        void a2t.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 2, info: { name: "hang", version: "1.0.0" }, capabilities: { session: {} } },
+        });
+      } else if (msg.method === "session/prompt") {
+        void a2t.send({ jsonrpc: "2.0", id: msg.id, result: { messageId: "m-1" } });
+        setTimeout(() => a2t.close(), 10);
+      }
+    });
+    using c2 = new AcpClient(c2t);
+    await c2.initialize();
+    await expect(c2.prompt("s1", "hello")).rejects.toBeInstanceOf(AcpError);
   });
 });
 
 describe("createHttpSseTransport", () => {
-  test("communicates with a Streamable HTTP/SSE ACP server", async () => {
+  test("communicates with a Streamable HTTP/SSE ACP v2 server", async () => {
     let seenAuth = "";
     let seenSessionHeader = "";
 
@@ -377,7 +678,11 @@ describe("createHttpSseTransport", () => {
           JSON.stringify({
             jsonrpc: "2.0",
             id: body.id,
-            result: { protocolVersion: 1, agentInfo: { name: "remote-http-acp", version: "1.0.0" } },
+            result: {
+              protocolVersion: 2,
+              info: { name: "remote-http-acp", version: "2.0.0" },
+              capabilities: { session: {} },
+            },
           }),
         );
         return;
@@ -389,28 +694,60 @@ describe("createHttpSseTransport", () => {
         res.write(
           `data: ${JSON.stringify({
             jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: sid,
-              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Remote " } },
-            },
-          })}\n\n`,
-        );
-        res.write(
-          `data: ${JSON.stringify({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: sid,
-              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SSE OK!" } },
-            },
-          })}\n\n`,
-        );
-        res.write(
-          `data: ${JSON.stringify({
-            jsonrpc: "2.0",
             id: body.id,
-            result: { stopReason: "end_turn" },
+            result: { messageId: "http_msg_1" },
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: "state_update", state: "running" },
+            },
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "m1",
+                content: { type: "text", text: "Remote " },
+              },
+            },
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "m1",
+                content: { type: "text", text: "SSE OK!" },
+              },
+            },
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "state_update",
+                state: "idle",
+                stopReason: "end_turn",
+              },
+            },
           })}\n\n`,
         );
         res.end();
@@ -431,15 +768,15 @@ describe("createHttpSseTransport", () => {
       using client = new AcpClient(transport);
 
       const init = await client.initialize();
-      expect(init.agentInfo?.name).toBe("remote-http-acp");
+      expect(init.info.name).toBe("remote-http-acp");
       expect(seenAuth).toBe("ctx_secret");
 
       const turn = await client.prompt("s1", "Ping remote server");
+      expect(turn.messageId).toBe("http_msg_1");
       expect(turn.text).toBe("Remote SSE OK!");
       expect(turn.stopReason).toBe("end_turn");
       expect(seenSessionHeader).toBe("srv_sess_42");
 
-      // Verify HTTP error maps cleanly to AcpError
       await expect(client.request("unknown/method")).rejects.toBeInstanceOf(AcpError);
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
@@ -448,7 +785,7 @@ describe("createHttpSseTransport", () => {
 });
 
 describe("startAcpBridge + createWebSocketTransport", () => {
-  test("bridges a local stdio ACP subprocess over RFC 6455 WebSocket including >126-byte frames", async () => {
+  test("bridges a v1 local stdio ACP subprocess through the compat layer including >126-byte frames", async () => {
     const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent.mjs");
     const bridge = await startAcpBridge({
       agentCommand: process.execPath,
@@ -458,7 +795,6 @@ describe("startAcpBridge + createWebSocketTransport", () => {
     });
 
     try {
-      // Check health endpoint with allowed origin
       const healthRes = await fetch(`http://${bridge.host}:${bridge.port}/health`, {
         headers: { Origin: "https://phil65.github.io" },
       });
@@ -467,17 +803,17 @@ describe("startAcpBridge + createWebSocketTransport", () => {
       const healthJson = (await healthRes.json()) as { ok: boolean };
       expect(healthJson.ok).toBe(true);
 
-      // Connect via standard WebSocket transport
       const transport = createWebSocketTransport(bridge.url);
       using client = new AcpClient(transport);
 
       const init = await client.initialize();
-      expect(init.agentInfo?.name).toBe("mock-stdio-acp");
+      expect(init.protocolVersion).toBe(PROTOCOL_VERSION);
+      expect(init.info.name).toBe("mock-stdio-acp");
 
       const { sessionId } = await client.newSession();
       expect(sessionId).toBe("stdio_sess_1");
 
-      // Send >250 byte prompt to exercise RFC 6455 16-bit extended payload length framing!
+      // Exercise RFC 6455 16-bit extended payload length framing
       const longText = "parametric-flange-".repeat(20);
       const turn = await client.prompt(sessionId, longText);
       expect(turn.stopReason).toBe("end_turn");
@@ -516,13 +852,13 @@ describe("startAcpBridge + createWebSocketTransport", () => {
     }
   });
 
-  test("injects --mcp servers into session/new and reports them in /health", async () => {
+  test("bridges a v2 local stdio ACP subprocess with --mcp injection on session/new and session/resume", async () => {
     const parsed1 = parseMcpCliSpec("npx formcad mcp");
     expect(parsed1).toEqual({ name: "formcad", command: "npx", args: ["formcad", "mcp"] });
     const parsed2 = parseMcpCliSpec("my-cad=bunx formcad mcp");
     expect(parsed2).toEqual({ name: "my-cad", command: "bunx", args: ["formcad", "mcp"] });
 
-    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent.mjs");
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent-v2.mjs");
     const bridge = await startAcpBridge({
       agentCommand: process.execPath,
       agentArgs: [fixturePath],
@@ -536,21 +872,81 @@ describe("startAcpBridge + createWebSocketTransport", () => {
       expect(health.mcpServers).toEqual(["formcad"]);
 
       using client = new AcpClient(createWebSocketTransport(bridge.url));
-      await client.initialize();
-      const sess = (await client.newSession()) as {
-        sessionId: string;
-        receivedMcpServers?: { name: string; command: string; args: string[] }[];
-      };
-      expect(sess.receivedMcpServers?.[0]?.name).toBe("formcad");
-      expect(sess.receivedMcpServers?.[0]?.command).toBe("npx");
-      expect(sess.receivedMcpServers?.[0]?.args).toEqual(["formcad", "mcp"]);
+      const init = await client.initialize();
+      expect(init.protocolVersion).toBe(2);
+      expect(init.info.name).toBe("mock-stdio-acp-v2");
 
-      // Loaded sessions get the injected MCP servers too.
-      const loaded = await client.request<{ receivedMcpServers?: { name: string }[] }>("session/load", {
-        sessionId: sess.sessionId,
-        cwd: "/",
-        mcpServers: [],
+      const sess = await client.newSession({
+        systemPrompt: "Design cleanly.",
+        _meta: { claudeCode: { options: { tools: [], strictMcpConfig: true } } },
       });
+      expect(sess.sessionId).toBe("stdio_v2_sess_1");
+      const received = sess._meta?.receivedMcpServers as {
+        type?: string;
+        name: string;
+        command: string;
+        args: string[];
+      }[];
+      expect(received[0]).toMatchObject({
+        type: "stdio",
+        name: "formcad",
+        command: "npx",
+        args: ["formcad", "mcp"],
+      });
+      expect(sess._meta?.receivedSystemPrompt).toEqual({
+        mode: "append",
+        content: [{ type: "text", text: "Design cleanly." }],
+      });
+
+      // Resumed v2 sessions get injected MCP servers with type: "stdio" too
+      const resumed = await client.resumeSession({ sessionId: sess.sessionId });
+      const resumedMcp = resumed._meta?.receivedMcpServers as { type?: string; name: string }[];
+      expect(resumedMcp.map((s) => ({ type: s.type, name: s.name }))).toEqual([
+        { type: "stdio", name: "formcad" },
+      ]);
+
+      const turn = await client.prompt(sess.sessionId, "hello v2 bridge");
+      expect(turn.messageId).toBe("v2_user_1");
+      expect(turn.stopReason).toBe("end_turn");
+      expect(turn.thoughts).toBe("Checking v2 request...");
+      expect(turn.text).toBe("v2 echo: hello v2 bridge");
+      expect(turn.usage).toEqual({ inputTokens: 10, outputTokens: 5, totalTokens: 15 });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("injects --mcp servers in v1 untagged stdio shape for v1 stdio agent (session/new and session/load)", async () => {
+    const parsed1 = parseMcpCliSpec("npx formcad mcp");
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent.mjs");
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: [fixturePath],
+      mcpServers: [parsed1],
+      port: 0,
+    });
+    try {
+      using client = new AcpClient(createWebSocketTransport(bridge.url));
+      await client.initialize();
+      const sess = await client.newSession();
+      const received = sess._meta?.receivedMcpServers as Record<string, unknown>[];
+      expect(received[0]).toEqual({
+        name: "formcad",
+        command: "npx",
+        args: ["formcad", "mcp"],
+        env: [],
+      });
+      expect("type" in received[0]!).toBe(false);
+
+      // v1 session/load gets injected MCP servers too
+      const loaded = await client.request<{ receivedMcpServers?: { name: string }[] }>(
+        "session/load",
+        {
+          sessionId: sess.sessionId,
+          cwd: "/",
+          mcpServers: [],
+        },
+      );
       expect(loaded.receivedMcpServers?.map((s) => s.name)).toEqual(["formcad"]);
     } finally {
       await bridge.close();
@@ -560,7 +956,8 @@ describe("startAcpBridge + createWebSocketTransport", () => {
 
 describe("Native Anthropic & Gemini CORS providers", () => {
   test("provider: 'anthropic' sends browser CORS headers, streams thinking + tool_use + tool_result + image", async () => {
-    const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+    const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] =
+      [];
     const mockFetch: FetchLike = async (url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -569,15 +966,31 @@ describe("Native Anthropic & Gemini CORS providers", () => {
       if (calls.length === 1) {
         return makeSseResponse([
           { type: "message_start", message: { usage: { input_tokens: 40 } } },
-          { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Planning tool..." } },
-          { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "ping_cad", input: {} } },
-          { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"part":"gear"}' } },
+          {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "thinking_delta", thinking: "Planning tool..." },
+          },
+          {
+            type: "content_block_start",
+            index: 1,
+            content_block: { type: "tool_use", id: "toolu_1", name: "ping_cad", input: {} },
+          },
+          {
+            type: "content_block_delta",
+            index: 1,
+            delta: { type: "input_json_delta", partial_json: '{"part":"gear"}' },
+          },
           { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 15 } },
         ]);
       }
       return makeSseResponse([
         { type: "message_start", message: { usage: { input_tokens: 80 } } },
-        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Anthropic native " } },
+        {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "Anthropic native " },
+        },
         { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "works!" } },
         { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } },
       ]);
@@ -618,7 +1031,6 @@ describe("Native Anthropic & Gemini CORS providers", () => {
     expect(calls[0]!.headers["anthropic-dangerous-direct-browser-access"]).toBe("true");
     expect(calls[0]!.headers["x-api-key"]).toBe("sk-ant-test");
     expect(calls[0]!.body.system).toBe("Be concise.");
-    // Verify step 2 forwarded tool_result AND base64 image block to Anthropic
     const step2Msgs = calls[1]!.body.messages as { role: string; content: { type: string }[] }[];
     const lastUser = step2Msgs[step2Msgs.length - 1]!;
     expect(lastUser.role).toBe("user");
@@ -627,7 +1039,8 @@ describe("Native Anthropic & Gemini CORS providers", () => {
   });
 
   test("provider: 'gemini' streams thought + functionCall + functionResponse + inlineData image", async () => {
-    const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+    const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] =
+      [];
     const mockFetch: FetchLike = async (url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -709,11 +1122,10 @@ describe("Native Anthropic & Gemini CORS providers", () => {
       "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
     );
     expect(calls[0]!.headers["x-goog-api-key"]).toBe("AIza-test");
-    // Verify schema sanitization removed additionalProperties
-    const decls = (calls[0]!.body.tools as { functionDeclarations: { parameters: Record<string, unknown> }[] }[])[0]!
-      .functionDeclarations;
+    const decls = (
+      calls[0]!.body.tools as { functionDeclarations: { parameters: Record<string, unknown> }[] }[]
+    )[0]!.functionDeclarations;
     expect("additionalProperties" in decls[0]!.parameters).toBe(false);
-    // Verify step 2 forwarded functionResponse + inlineData image
     const contents = calls[1]!.body.contents as { role: string; parts: Record<string, unknown>[] }[];
     const lastUser = contents[contents.length - 1]!;
     expect(lastUser.parts.some((p) => "functionResponse" in p)).toBe(true);
@@ -753,6 +1165,8 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
     const snap = store.getSnapshot();
     expect(notifications).toBeGreaterThan(3);
     expect(snap.status).toBe("ready");
+    expect(snap.agentInfo?.name).toBe("acp-web-byok");
+    expect(snap.agentCapabilities?.session?.systemPrompt).toBeDefined();
     expect(snap.messages.length).toBe(2);
     expect(snap.messages[0]!.role).toBe("user");
     expect(snap.messages[0]!.text).toBe("Hello store");
@@ -762,6 +1176,7 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
     expect(snap.usage).toEqual({ inputTokens: 10, outputTokens: 4, totalTokens: 14 });
 
     await store.setModel("m2");
+    expect(store.getSnapshot().configOptions[0]?.configId).toBe("model");
     expect(store.getSnapshot().configOptions[0]?.currentValue).toBe("m2");
 
     store.reset();
@@ -773,12 +1188,16 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
 
 describe("review fixes", () => {
   test("VERSION matches package.json", async () => {
-    const pkg = (await Bun.file(resolve(import.meta.dir, "../package.json")).json()) as { version: string };
+    const pkg = (await Bun.file(resolve(import.meta.dir, "../package.json")).json()) as {
+      version: string;
+    };
     expect(VERSION).toBe(pkg.version);
   });
 
   test("cancelling mid tool loop still answers every tool call in the history", async () => {
-    const bodies: { messages: { role: string; tool_call_id?: string; tool_calls?: { id: string }[] }[] }[] = [];
+    const bodies: {
+      messages: { role: string; tool_call_id?: string; tool_calls?: { id: string }[] }[];
+    }[] = [];
     const mockFetch: FetchLike = async (_url, init) => {
       bodies.push(JSON.parse(String(init?.body ?? "{}")));
       if (bodies.length === 1) {
@@ -788,8 +1207,18 @@ describe("review fixes", () => {
               {
                 delta: {
                   tool_calls: [
-                    { index: 0, id: "c1", type: "function", function: { name: "slow", arguments: "{}" } },
-                    { index: 1, id: "c2", type: "function", function: { name: "slow", arguments: "{}" } },
+                    {
+                      index: 0,
+                      id: "c1",
+                      type: "function",
+                      function: { name: "slow", arguments: "{}" },
+                    },
+                    {
+                      index: 1,
+                      id: "c2",
+                      type: "function",
+                      function: { name: "slow", arguments: "{}" },
+                    },
                   ],
                 },
                 finish_reason: "tool_calls",
@@ -799,7 +1228,10 @@ describe("review fixes", () => {
           "[DONE]",
         ]);
       }
-      return makeSseResponse([{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }, "[DONE]"]);
+      return makeSseResponse([
+        { choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] },
+        "[DONE]",
+      ]);
     };
     let sessionId = "";
     let client!: AcpClient;
@@ -855,21 +1287,34 @@ describe("review fixes", () => {
 });
 
 describe("permission handlers", () => {
-  const params = {
+  const params: RequestPermissionRequest = {
+    sessionId: "s1",
+    title: "Run command",
+    subject: { type: "command", command: "ls", cwd: "/" },
     options: [
-      { optionId: "always", kind: "allow_always" },
-      { optionId: "once", kind: "allow_once" },
-      { optionId: "never", kind: "reject_always" },
+      { optionId: "always", name: "Always allow", kind: "allow_always" },
+      { optionId: "once", name: "Allow once", kind: "allow_once" },
+      { optionId: "never", name: "Reject always", kind: "reject_always" },
     ],
   };
 
   test("approveAllPermissions prefers allow_once", async () => {
-    expect(await approveAllPermissions(params)).toEqual({ outcome: { outcome: "selected", optionId: "once" } });
+    expect(await approveAllPermissions(params)).toEqual({
+      outcome: { outcome: "selected", optionId: "once" },
+    });
   });
 
   test("rejectAllPermissions falls back to reject_always, then cancels", async () => {
-    expect(await rejectAllPermissions(params)).toEqual({ outcome: { outcome: "selected", optionId: "never" } });
-    expect(await rejectAllPermissions({ options: [{ optionId: "ok", kind: "allow_once" }] })).toEqual({
+    expect(await rejectAllPermissions(params)).toEqual({
+      outcome: { outcome: "selected", optionId: "never" },
+    });
+    expect(
+      await rejectAllPermissions({
+        sessionId: "s1",
+        title: "Run command",
+        options: [{ optionId: "ok", name: "Allow", kind: "allow_once" }],
+      }),
+    ).toEqual({
       outcome: { outcome: "cancelled" },
     });
   });
@@ -904,14 +1349,54 @@ describe("bridge environment", () => {
 
   test("warns when a Claude agent would receive ANTHROPIC_API_KEY", () => {
     const base = { ANTHROPIC_API_KEY: "sk-test" };
-    expect(claudeApiKeyWarning({ agentCommand: "claude-agent-acp" }, base)).toContain("--unset-env ANTHROPIC_API_KEY");
+    expect(claudeApiKeyWarning({ agentCommand: "claude-agent-acp" }, base)).toContain(
+      "--unset-env ANTHROPIC_API_KEY",
+    );
     expect(
-      claudeApiKeyWarning({ agentCommand: "npx", agentArgs: ["@agentclientprotocol/claude-agent-acp"] }, base),
+      claudeApiKeyWarning(
+        { agentCommand: "npx", agentArgs: ["@agentclientprotocol/claude-agent-acp"] },
+        base,
+      ),
     ).toBeDefined();
     expect(
-      claudeApiKeyWarning({ agentCommand: "/usr/bin/claude-agent-acp", unsetEnv: ["ANTHROPIC_API_KEY"] }, base),
+      claudeApiKeyWarning(
+        { agentCommand: "/usr/bin/claude-agent-acp", unsetEnv: ["ANTHROPIC_API_KEY"] },
+        base,
+      ),
     ).toBeUndefined();
     expect(claudeApiKeyWarning({ agentCommand: "codex" }, base)).toBeUndefined();
     expect(claudeApiKeyWarning({ agentCommand: "claude-agent-acp" }, {})).toBeUndefined();
+  });
+});
+
+describe("system prompt modes", () => {
+  test("override is refused locally when the agent only supports append", async () => {
+    const [clientTransport, agentTransport] = createMemoryTransportPair();
+    const seenNew: Record<string, unknown>[] = [];
+    agentTransport.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      if (msg.method === "initialize") {
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "append-only", version: "1.0.0" },
+            capabilities: { session: { systemPrompt: {} } },
+          },
+        });
+      } else if (msg.method === "session/new") {
+        seenNew.push(msg.params as Record<string, unknown>);
+        void agentTransport.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
+      }
+    });
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    await expect(
+      client.newSession({ systemPrompt: { mode: "override", content: [{ type: "text", text: "x" }] } }),
+    ).rejects.toThrow(/does not support system prompt mode "override"/);
+    expect(seenNew).toHaveLength(0);
+    await client.newSession({ systemPrompt: "appended" });
+    expect((seenNew[0]?.systemPrompt as { mode: string }).mode).toBe("append");
   });
 });

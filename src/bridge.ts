@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { Duplex } from "node:stream";
+import { isV1InitializeResult } from "./v1-compat.js";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -249,6 +250,20 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
 
     let closed = false;
     let stdoutBuf = "";
+    let initRequestId: string | number | null = null;
+    let agentProtocol: "unknown" | "v1" | "v2" = "unknown";
+
+    const observeAgentLine = (line: string) => {
+      if (agentProtocol !== "unknown" || initRequestId === null) return;
+      try {
+        const parsed = JSON.parse(line) as { id?: unknown; result?: unknown };
+        if (parsed && parsed.id === initRequestId && "result" in parsed) {
+          agentProtocol = isV1InitializeResult(parsed.result) ? "v1" : "v2";
+        }
+      } catch {
+        // Ignore non-JSON lines
+      }
+    };
 
     const cleanup = () => {
       if (closed) return;
@@ -275,6 +290,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
         const line = stdoutBuf.slice(0, nlIdx).trim();
         stdoutBuf = stdoutBuf.slice(nlIdx + 1);
         if (!line) continue;
+        observeAgentLine(line);
         if (!socket.destroyed && !closed) {
           socket.write(encodeWsFrame(0x1, Buffer.from(line, "utf8")));
         }
@@ -286,6 +302,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       const line = stdoutBuf.trim();
       stdoutBuf = "";
       if (line && !socket.destroyed && !closed) {
+        observeAgentLine(line);
         socket.write(encodeWsFrame(0x1, Buffer.from(line, "utf8")));
       }
     });
@@ -317,38 +334,50 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
         const trimmed = text.trim();
         if (!trimmed) return;
         let outgoing = trimmed;
-        if (injectedMcpServers.length > 0) {
-          try {
-            const parsed = JSON.parse(trimmed) as {
-              method?: string;
-              params?: Record<string, unknown>;
-            };
-            if (parsed && typeof parsed.method === "string" && SESSION_SETUP_METHODS.has(parsed.method)) {
-              const params = (parsed.params ?? {}) as Record<string, unknown>;
-              const existing = Array.isArray(params.mcpServers)
-                ? (params.mcpServers as { name?: string }[])
-                : [];
-              const existingNames = new Set(existing.map((s) => s?.name).filter(Boolean));
-              const merged = [...existing];
-              for (const srv of injectedMcpServers) {
-                if (existingNames.has(srv.name)) continue;
-                merged.push({
-                  name: srv.name,
-                  command: srv.command,
-                  args: srv.args ?? [],
-                  ...(srv.env
-                    ? {
-                        env: Object.entries(srv.env).map(([name, value]) => ({ name, value })),
-                      }
-                    : { env: [] }),
-                } as unknown as { name?: string });
-              }
-              parsed.params = { ...params, mcpServers: merged };
-              outgoing = JSON.stringify(parsed);
-            }
-          } catch {
-            // Forward raw text as-is if not JSON
+        try {
+          const parsed = JSON.parse(trimmed) as {
+            id?: unknown;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+          if (
+            parsed &&
+            parsed.method === "initialize" &&
+            (typeof parsed.id === "string" || typeof parsed.id === "number")
+          ) {
+            initRequestId = parsed.id;
           }
+          if (
+            injectedMcpServers.length > 0 &&
+            parsed &&
+            typeof parsed.method === "string" &&
+            SESSION_SETUP_METHODS.has(parsed.method)
+          ) {
+            const params = (parsed.params ?? {}) as Record<string, unknown>;
+            const existing = Array.isArray(params.mcpServers)
+              ? (params.mcpServers as { name?: string }[])
+              : [];
+            const existingNames = new Set(existing.map((s) => s?.name).filter(Boolean));
+            const merged = [...existing];
+            const useV1StdioShape = parsed.method === "session/load" || agentProtocol === "v1";
+            for (const srv of injectedMcpServers) {
+              if (existingNames.has(srv.name)) continue;
+              const entry: Record<string, unknown> = {
+                ...(useV1StdioShape ? {} : { type: "stdio" }),
+                name: srv.name,
+                command: srv.command,
+                args: srv.args ?? [],
+                env: srv.env
+                  ? Object.entries(srv.env).map(([name, value]) => ({ name, value }))
+                  : [],
+              };
+              merged.push(entry as { name?: string });
+            }
+            parsed.params = { ...params, mcpServers: merged };
+            outgoing = JSON.stringify(parsed);
+          }
+        } catch {
+          // Forward raw text as-is if not JSON
         }
         // Write one JSON-RPC line per message to the stdio ACP agent.
         child.stdin.write(`${outgoing}\n`);

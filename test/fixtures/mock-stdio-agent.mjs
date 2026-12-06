@@ -42,7 +42,9 @@ rl.on("line", (line) => {
       id: req.id,
       result: {
         sessionId: `stdio_sess_${nextSession++}`,
-        receivedMcpServers: req.params?.mcpServers ?? [],
+        _meta: {
+          receivedMcpServers: req.params?.mcpServers ?? [],
+        },
       },
     });
     return;

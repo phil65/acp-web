@@ -3,16 +3,17 @@ import {
   AcpClient,
   type AcpClientOptions,
   type CollectedToolCall,
+  type NewSessionOptions,
 } from "./client.js";
 import type {
   AcpTransport,
-  ConfigOption,
+  AgentCapabilities,
   ContentBlock,
-  ImplementationInfo,
-  NewSessionParams,
+  Implementation,
+  SessionConfigOption,
   SessionUpdate,
   StopReason,
-  UsageInfo,
+  Usage,
 } from "./protocol.js";
 
 export type AcpSessionStatus = "idle" | "connecting" | "ready" | "streaming" | "error";
@@ -25,29 +26,42 @@ export interface AcpUiMessage {
   toolCalls: CollectedToolCall[];
   images: { data: string; mimeType: string }[];
   stopReason?: StopReason;
-  usage?: UsageInfo;
+  usage?: Usage;
   createdAt: number;
 }
 
 export interface AcpSessionSnapshot {
   status: AcpSessionStatus;
   sessionId: string | null;
-  agentInfo: ImplementationInfo | null;
-  configOptions: ConfigOption[];
+  agentInfo: Implementation | null;
+  agentCapabilities: AgentCapabilities | null;
+  configOptions: SessionConfigOption[];
   messages: readonly AcpUiMessage[];
-  usage: UsageInfo | null;
+  usage: Usage | null;
   error: string | null;
 }
 
 export interface AcpSessionStoreOptions {
   /** Factory that creates a fresh `AcpTransport` when connecting/reconnecting. */
   createTransport: () => AcpTransport;
-  /** Optional `AcpClient` options (`clientInfo`, `mcpHandlers`, `onPermissionRequest`). */
+  /** Optional `AcpClient` options (`clientInfo`, `mcpServers`, `onPermissionRequest`). */
   clientOptions?: AcpClientOptions;
-  /** Optional `session/new` params (`cwd`, `systemPrompt`, `model`, `mcpServers`). */
-  sessionParams?: NewSessionParams;
+  /** Optional `session/new` options (`cwd`, `systemPrompt`, `mcpServers`, `_meta`). */
+  sessionParams?: NewSessionOptions;
   /** Optional raw `SessionUpdate` observer hook. */
   onUpdate?: (update: SessionUpdate) => void;
+}
+
+function collectToolImages(toolCalls: readonly CollectedToolCall[]): { data: string; mimeType: string }[] {
+  const out: { data: string; mimeType: string }[] = [];
+  for (const tc of toolCalls) {
+    for (const block of tc.content) {
+      if (block.type === "image") {
+        out.push({ data: block.data, mimeType: block.mimeType });
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -69,6 +83,7 @@ export class AcpSessionStore {
     status: "idle",
     sessionId: null,
     agentInfo: null,
+    agentCapabilities: null,
     configOptions: [],
     messages: [],
     usage: null,
@@ -121,7 +136,8 @@ export class AcpSessionStore {
         this.#setState({
           status: "ready",
           sessionId: sessRes.sessionId,
-          agentInfo: initRes.agentInfo ?? null,
+          agentInfo: initRes.info ?? null,
+          agentCapabilities: initRes.capabilities ?? null,
           configOptions: sessRes.configOptions ?? [],
           error: null,
         });
@@ -185,6 +201,10 @@ export class AcpSessionStore {
       this.#setState({ messages: next });
     };
 
+    const chunkedMessages = new Set<string>();
+    const chunkedThoughts = new Set<string>();
+    const messageImages: { data: string; mimeType: string }[] = [];
+
     try {
       const sid = await this.connect();
       const client = this.#client!;
@@ -195,76 +215,139 @@ export class AcpSessionStore {
           this.#options.onUpdate?.(u);
           switch (u.sessionUpdate) {
             case "agent_message_chunk":
+              chunkedMessages.add(u.messageId);
               if (u.content.type === "text") {
                 const chunk = u.content.text;
                 patchAssistant((m) => ({ ...m, text: m.text + chunk }));
               } else if (u.content.type === "image") {
                 const img = { data: u.content.data, mimeType: u.content.mimeType };
-                patchAssistant((m) => ({ ...m, images: [...m.images, img] }));
+                messageImages.push(img);
+                patchAssistant((m) => ({
+                  ...m,
+                  images: [...messageImages, ...collectToolImages(m.toolCalls)],
+                }));
+              }
+              break;
+            case "agent_message":
+              if (!chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
+                let addedText = "";
+                let addedImg = false;
+                for (const block of u.content) {
+                  if (block.type === "text") addedText += block.text;
+                  else if (block.type === "image") {
+                    messageImages.push({ data: block.data, mimeType: block.mimeType });
+                    addedImg = true;
+                  }
+                }
+                if (addedText || addedImg) {
+                  patchAssistant((m) => ({
+                    ...m,
+                    text: m.text + addedText,
+                    images: addedImg ? [...messageImages, ...collectToolImages(m.toolCalls)] : m.images,
+                  }));
+                }
               }
               break;
             case "agent_thought_chunk":
+              chunkedThoughts.add(u.messageId);
               if (u.content.type === "text") {
                 const chunk = u.content.text;
                 patchAssistant((m) => ({ ...m, thoughts: m.thoughts + chunk }));
               }
               break;
-            case "tool_call":
-              patchAssistant((m) => ({
-                ...m,
-                toolCalls: [
-                  ...m.toolCalls,
-                  {
-                    toolCallId: u.toolCallId,
-                    title: u.title,
-                    status: u.status,
-                    rawInput: u.rawInput,
-                    content: [],
-                  },
-                ],
-              }));
+            case "agent_thought":
+              if (!chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
+                const addedThought = u.content
+                  .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                  .map((b) => b.text)
+                  .join("");
+                if (addedThought) {
+                  patchAssistant((m) => ({ ...m, thoughts: m.thoughts + addedThought }));
+                }
+              }
               break;
             case "tool_call_update":
               patchAssistant((m) => {
                 const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
-                const newContent = u.content ? u.content.map((c) => c.content) : [];
-                const newImages = newContent
-                  .filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image")
-                  .map((b) => ({ data: b.data, mimeType: b.mimeType }));
                 const updatedTools = [...m.toolCalls];
+                const replacedContent =
+                  u.content !== undefined
+                    ? (u.content ?? [])
+                        .filter(
+                          (item): item is { type: "content"; content: ContentBlock } =>
+                            item.type === "content",
+                        )
+                        .map((item) => item.content)
+                    : undefined;
                 if (idx >= 0) {
                   const prev = updatedTools[idx]!;
+                  const nextName = u.name !== undefined ? u.name : prev.name;
                   updatedTools[idx] = {
                     ...prev,
-                    title: u.title ?? prev.title,
-                    status: u.status ?? prev.status,
+                    name: nextName,
+                    title:
+                      u.title !== undefined
+                        ? (u.title ?? nextName ?? prev.toolCallId)
+                        : prev.title,
+                    kind: u.kind !== undefined ? u.kind : prev.kind,
+                    status: u.status !== undefined ? (u.status ?? "pending") : prev.status,
                     rawInput: u.rawInput !== undefined ? u.rawInput : prev.rawInput,
                     rawOutput: u.rawOutput !== undefined ? u.rawOutput : prev.rawOutput,
-                    content: [...prev.content, ...newContent],
+                    content: replacedContent !== undefined ? replacedContent : prev.content,
                   };
                 } else {
                   updatedTools.push({
                     toolCallId: u.toolCallId,
-                    title: u.title ?? u.toolCallId,
-                    status: u.status ?? "in_progress",
+                    name: u.name,
+                    title: u.title ?? u.name ?? u.toolCallId,
+                    kind: u.kind,
+                    status: u.status ?? "pending",
                     rawInput: u.rawInput,
                     rawOutput: u.rawOutput,
-                    content: newContent,
+                    content: replacedContent ?? [],
                   });
                 }
                 return {
                   ...m,
                   toolCalls: updatedTools,
-                  images: newImages.length > 0 ? [...m.images, ...newImages] : m.images,
+                  images: [...messageImages, ...collectToolImages(updatedTools)],
                 };
               });
+              break;
+            case "tool_call_content_chunk":
+              if (u.content.type === "content") {
+                const block = u.content.content;
+                patchAssistant((m) => {
+                  const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
+                  const updatedTools = [...m.toolCalls];
+                  if (idx >= 0) {
+                    const prev = updatedTools[idx]!;
+                    updatedTools[idx] = { ...prev, content: [...prev.content, block] };
+                  } else {
+                    updatedTools.push({
+                      toolCallId: u.toolCallId,
+                      title: u.toolCallId,
+                      status: "in_progress",
+                      content: [block],
+                    });
+                  }
+                  return {
+                    ...m,
+                    toolCalls: updatedTools,
+                    images: [...messageImages, ...collectToolImages(updatedTools)],
+                  };
+                });
+              }
               break;
             case "config_option_update":
               this.#setState({ configOptions: u.configOptions });
               break;
-            case "usage_update":
-              this.#setState({ usage: u.usage });
-              patchAssistant((m) => ({ ...m, usage: u.usage }));
+            case "state_update":
+              if (u.state === "idle" && u.usage) {
+                const usage = u.usage;
+                this.#setState({ usage });
+                patchAssistant((m) => ({ ...m, usage }));
+              }
               break;
           }
         },
@@ -275,6 +358,7 @@ export class AcpSessionStore {
         text: m.text || turn.text,
         stopReason: turn.stopReason,
         usage: turn.usage ?? m.usage,
+        images: turn.images,
       }));
       this.#setState({
         status: "ready",
@@ -294,7 +378,7 @@ export class AcpSessionStore {
   }
 
   /** Updates an ACP session config option (e.g. `"model"`). */
-  async setConfigOption(configId: string, value: string): Promise<void> {
+  async setConfigOption(configId: string, value: string | boolean): Promise<void> {
     const sid = await this.connect();
     const res = await this.#client!.setConfigOption(sid, configId, value);
     if (res?.configOptions) {
@@ -303,8 +387,12 @@ export class AcpSessionStore {
   }
 
   /** Convenience shortcut for switching the active model via `session/set_config_option`. */
-  setModel(modelId: string): Promise<void> {
-    return this.setConfigOption("model", modelId);
+  async setModel(modelId: string): Promise<void> {
+    await this.connect();
+    const modelOpt = this.#snapshot.configOptions.find(
+      (opt) => opt.type === "select" && opt.category === "model",
+    );
+    return this.setConfigOption(modelOpt?.configId ?? "model", modelId);
   }
 
   /** Closes the current session, clears UI messages, and resets to `"idle"`. */
@@ -314,6 +402,7 @@ export class AcpSessionStore {
       status: "idle",
       sessionId: null,
       agentInfo: null,
+      agentCapabilities: null,
       configOptions: [],
       messages: [],
       usage: null,
