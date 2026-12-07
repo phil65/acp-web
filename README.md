@@ -274,7 +274,7 @@ What the promises mean:
 - A closed connection drops waiting messages; their `prompt()` rejects.
 
 `AcpSessionStore` / `useAcpSession` expose the same: `promptDelivery`, `send(text, { delivery })`
-while `status === "streaming"` (without `delivery` it steers when the agent can, else queues; an agent
+while earlier messages are outstanding (`status` is `"streaming"`, or `"connecting"` for the first send; without `delivery` it steers when the agent can, else queues; an agent
 that supports neither sets `error`), `pending` for
 messages the agent has not inserted yet (they move into `messages` when inserted, and the assistant's
 reply after a steer continues in a new assistant message), `withdraw(pendingId)`, and `cancel()`,

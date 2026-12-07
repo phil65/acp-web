@@ -254,6 +254,7 @@ export class ByokAcpAgent {
   #resolvedTools: AcpToolDefinition[] | null = null;
   #transport: AcpTransport | null = null;
   #unsubMessage?: () => void;
+  #unsubClose?: () => void;
   #sessionCounter = 1;
   #msgCounter = 1;
 
@@ -309,20 +310,28 @@ export class ByokAcpAgent {
   /** Attaches this agent to the agent-side `AcpTransport`. */
   attach(transport: AcpTransport): () => void {
     this.#unsubMessage?.();
+    this.#unsubClose?.();
     this.#transport = transport;
     this.#unsubMessage = transport.onMessage((msg) => {
       void this.#handleMessage(msg);
     });
+    this.#unsubClose = transport.onClose?.(() => this.#dropPendingPrompts());
     return () => {
       this.#unsubMessage?.();
       this.#unsubMessage = undefined;
+      this.#unsubClose?.();
+      this.#unsubClose = undefined;
       this.#transport = null;
-      // Prompts of a closed connection are dropped, never inserted (RFD #1261).
-      for (const session of this.#sessions.values()) {
-        session.steers.length = 0;
-        session.queued.length = 0;
-      }
+      this.#dropPendingPrompts();
     };
+  }
+
+  /** Prompts of a closed connection are dropped, never inserted (RFD #1261). */
+  #dropPendingPrompts(): void {
+    for (const session of this.#sessions.values()) {
+      session.steers.length = 0;
+      session.queued.length = 0;
+    }
   }
 
   async #getTools(): Promise<AcpToolDefinition[]> {
@@ -633,6 +642,10 @@ export class ByokAcpAgent {
         const sid = String(params.sessionId ?? "");
         const session = this.#sessions.get(sid);
         if (session) {
+          // Gone first: a prompt arriving while the turn winds down gets "Unknown session" and
+          // the ending turn starts no next one.
+          this.#sessions.delete(sid);
+          this.#persistSessions();
           for (const pending of [...session.steers.splice(0), ...session.queued.splice(0)]) {
             pending.reject(Object.assign(new Error("Session closed"), { code: -32000 }));
           }
@@ -640,8 +653,6 @@ export class ByokAcpAgent {
             session.activeController.abort();
             await session.activeTurn?.catch(() => {});
           }
-          this.#sessions.delete(sid);
-          this.#persistSessions();
         }
         const res: CloseSessionResponse = {};
         return res;

@@ -6,6 +6,7 @@ import {
   AcpError,
   AcpSessionStore,
   approveAllPermissions,
+  ByokAcpAgent,
   createByokTransport,
   createHttpSseTransport,
   createMemoryTransportPair,
@@ -1787,5 +1788,340 @@ describe("prompt delivery in the BYOK agent and the session store", () => {
     } finally {
       await bridge.close();
     }
+  });
+});
+
+describe("prompt delivery review fixes", () => {
+  function gate() {
+    let open!: () => void;
+    const opened = new Promise<void>((r) => {
+      open = r;
+    });
+    return { open, opened };
+  }
+  const textReply = (text: string) =>
+    makeSseResponse([{ choices: [{ delta: { content: text }, finish_reason: "stop" }] }, "[DONE]"]);
+  const toolCallReply = (id: string) =>
+    makeSseResponse([
+      {
+        choices: [
+          {
+            delta: { tool_calls: [{ index: 0, id, type: "function", function: { name: "wait", arguments: "{}" } }] },
+            finish_reason: "tool_calls",
+          },
+        ],
+      },
+      "[DONE]",
+    ]);
+  /** A fetch that hangs until aborted. */
+  const hangingFetch = (_url: string, init?: RequestInit): Promise<Response> =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () =>
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+      );
+    });
+  const waitFor = async (cond: () => boolean) => {
+    for (let i = 0; i < 200 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(cond()).toBe(true);
+  };
+
+  test("1: an error of a send from before reset() never flips a later clean turn to error", async () => {
+    let calls = 0;
+    const mockFetch: FetchLike = (url, init) => (++calls === 1 ? hangingFetch(String(url), init) : Promise.resolve(textReply("fine")));
+    using store = new AcpSessionStore({
+      createTransport: () => createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }),
+    });
+    const stale = store.send("hangs");
+    await waitFor(() => calls === 1);
+    store.reset();
+    await stale;
+    await store.send("works");
+    const snap = store.getSnapshot();
+    expect(snap.error).toBeNull();
+    expect(snap.status).toBe("ready");
+    expect(snap.messages.map((m) => m.text)).toEqual(["works", "fine"]);
+  });
+
+  test("2: pending entries leave by their own response, not by matching text", async () => {
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent-v2.mjs");
+    const bridge = await startAcpBridge({ agentCommand: process.execPath, agentArgs: [fixturePath], port: 0 });
+    try {
+      using store = new AcpSessionStore({ createTransport: () => createWebSocketTransport(bridge.url) });
+      await store.connect();
+      const first = store.send("slow A");
+      await waitFor(() => store.getSnapshot().messages.some((m) => m.text.startsWith("step 1")));
+      // Once the steer is answered (its "step 2." follows the response), only the queued one waits
+      let pendingAtStep2: (string | null)[] | null = null;
+      const unsub = store.subscribe(() => {
+        const snap = store.getSnapshot();
+        if (pendingAtStep2 === null && snap.messages.some((m) => m.text.endsWith("step 2."))) {
+          pendingAtStep2 = snap.pending.map((p) => p.delivery);
+        }
+      });
+      const queued = store.send("same", { delivery: "queue" });
+      const steer = store.send("same", { delivery: "steer" });
+      await Promise.all([first, queued, steer]);
+      unsub();
+      expect(pendingAtStep2 as (string | null)[] | null).toEqual(["queue"]);
+      expect(store.getSnapshot().pending).toEqual([]);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("3: a send interrupted by reset() during connect never reaches the new session", async () => {
+    const prompts: string[] = [];
+    const mockFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { messages: { content: string }[] };
+      prompts.push(body.messages.at(-1)!.content);
+      return textReply("ok");
+    };
+    using store = new AcpSessionStore({
+      createTransport: () => createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }),
+    });
+    const stale = store.send("old");
+    store.reset();
+    await store.send("new");
+    await stale;
+    expect(prompts).toEqual(["new"]);
+    const snap = store.getSnapshot();
+    expect(snap.status).toBe("ready");
+    expect(snap.error).toBeNull();
+    expect(snap.messages.map((m) => m.text)).toEqual(["new", "ok"]);
+  });
+
+  test("4: BYOK session/close starts no new turn for a prompt arriving while it closes", async () => {
+    let calls = 0;
+    const mockFetch: FetchLike = (url, init) => {
+      calls++;
+      return hangingFetch(String(url), init);
+    };
+    using client = new AcpClient(createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }));
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const first = client.prompt(sessionId, "work").catch((e) => e);
+    await waitFor(() => calls === 1);
+    const closed = client.closeSession(sessionId);
+    const late = await client.prompt(sessionId, "late", { delivery: "queue" }).catch((e) => e);
+    await closed;
+    await new Promise((r) => setTimeout(r, 20));
+    expect((late as AcpError).code).toBe(-32002);
+    expect(calls).toBe(1);
+    void first;
+  });
+
+  test("5: aborting while the transport gets ready never sends session/prompt", async () => {
+    const [c2t, a2t] = createMemoryTransportPair();
+    const seen: string[] = [];
+    a2t.onMessage((msg) => {
+      if (!("method" in msg)) return;
+      seen.push(msg.method);
+      if (msg.method === "initialize" && "id" in msg) {
+        void a2t.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "q", version: "1" },
+            capabilities: { session: { prompt: { delivery: { queue: {} } } } },
+          },
+        });
+      }
+    });
+    let release!: () => void;
+    const transport = { ...c2t, ready: Promise.resolve() as Promise<void> };
+    using client = new AcpClient(transport);
+    await client.initialize();
+    transport.ready = new Promise<void>((r) => {
+      release = r;
+    });
+    const ctl = new AbortController();
+    const p = client.prompt("s1", "x", { delivery: "queue", signal: ctl.signal }).catch((e) => e);
+    ctl.abort();
+    release();
+    expect(((await p) as AcpError).code).toBe(REQUEST_CANCELLED);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seen).toEqual(["initialize"]);
+  });
+
+  test("6: a send while the first connect runs is treated as sent to a working agent", async () => {
+    const release = gate();
+    let calls = 0;
+    const mockFetch: FetchLike = async () => {
+      if (++calls === 1) await release.opened;
+      return textReply(`reply ${calls}`);
+    };
+    using store = new AcpSessionStore({
+      createTransport: () => createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }),
+    });
+    const first = store.send("first");
+    expect(store.getSnapshot().status).toBe("connecting");
+    const second = store.send("second");
+    await waitFor(() => store.getSnapshot().pending.some((p) => p.delivery === "steer"));
+    release.open();
+    await Promise.all([first, second]);
+    const snap = store.getSnapshot();
+    expect(snap.messages.map((m) => [m.role, m.text, m.stopReason])).toEqual([
+      ["user", "first", undefined],
+      ["assistant", "reply 1", "end_turn"], // not cancelled: "second" did not interrupt it
+      ["user", "second", undefined], // no safe point in a turn without tools: it starts the next turn
+      ["assistant", "reply 2", "end_turn"],
+    ]);
+  });
+
+  test("7: a queued prompt waiting through several turns still resolves its own turn", async () => {
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent-v2.mjs");
+    const bridge = await startAcpBridge({ agentCommand: process.execPath, agentArgs: [fixturePath], port: 0 });
+    try {
+      using client = new AcpClient(createWebSocketTransport(bridge.url));
+      await client.initialize();
+      const { sessionId } = await client.newSession();
+      let started!: () => void;
+      const firstStep = new Promise<void>((r) => {
+        started = r;
+      });
+      const first = client.prompt(sessionId, "slow A", {
+        onUpdate: (u) => {
+          if (u.sessionUpdate === "agent_message_chunk") started();
+        },
+      });
+      await firstStep;
+      const q1 = client.prompt(sessionId, "slow Q1", { delivery: "queue" });
+      const q2 = client.prompt(sessionId, "last", { delivery: "queue" });
+      const [, r1, r2] = await Promise.all([first, q1, q2]);
+      expect(r1.text).toBe("step 1 of slow Q1. step 2.");
+      expect(r2.text).toBe("v2 echo: last");
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("8: a transport that throws synchronously rejects the request", async () => {
+    const [c2t] = createMemoryTransportPair();
+    c2t.close();
+    using client = new AcpClient(c2t);
+    const err = await client.request("anything").catch((e) => e);
+    expect(String(err)).toContain("closed");
+    const err2 = await client.prompt("s1", "x").catch((e) => e);
+    expect(String(err2)).toContain("closed");
+  });
+
+  test("9: steers inserted together leave no empty assistant message between them", async () => {
+    const toolStarted = gate();
+    const toolRelease = gate();
+    let calls = 0;
+    const mockFetch: FetchLike = async () => (++calls === 1 ? toolCallReply("call_1") : textReply("done"));
+    using store = new AcpSessionStore({
+      createTransport: () =>
+        createByokTransport({
+          apiKey: "k",
+          model: "m",
+          fetch: mockFetch,
+          tools: [
+            {
+              name: "wait",
+              description: "waits",
+              execute: async () => {
+                toolStarted.open();
+                await toolRelease.opened;
+                return "ok";
+              },
+            },
+          ],
+        }),
+    });
+    const first = store.send("go");
+    await toolStarted.opened;
+    const s1 = store.send("one", { delivery: "steer" });
+    const s2 = store.send("two", { delivery: "steer" });
+    await waitFor(() => store.getSnapshot().pending.length === 2);
+    toolRelease.open();
+    await Promise.all([first, s1, s2]);
+    expect(store.getSnapshot().messages.map((m) => [m.role, m.text])).toEqual([
+      ["user", "go"],
+      ["assistant", ""],
+      ["user", "one"],
+      ["user", "two"],
+      ["assistant", "done"],
+    ]);
+    expect(store.getSnapshot().messages[1]!.toolCalls.length).toBe(1);
+  });
+
+  test("10a: closing the agent's transport drops waiting prompts (no model call for them)", async () => {
+    const release = gate();
+    let calls = 0;
+    const mockFetch: FetchLike = async () => {
+      calls++;
+      await release.opened;
+      return textReply("first");
+    };
+    const [c2t, a2t] = createMemoryTransportPair();
+    const agent = new ByokAcpAgent({ apiKey: "k", model: "m", fetch: mockFetch });
+    agent.attach(a2t);
+    const client = new AcpClient(c2t);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const first = client.prompt(sessionId, "work").catch((e) => e);
+    await waitFor(() => calls === 1);
+    const queued = client.prompt(sessionId, "later", { delivery: "queue" }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 5));
+    c2t.close(); // the raw connection closes; the agent was never detached
+    release.open();
+    await Promise.all([first, queued]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toBe(1);
+  });
+
+  test("10b: several steers in a row reach Anthropic as one user turn", async () => {
+    const toolStarted = gate();
+    const toolRelease = gate();
+    const bodies: { messages: { role: string; content: unknown[] }[] }[] = [];
+    const mockFetch: FetchLike = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      if (bodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "tool_use", id: "tu_1", name: "wait", input: {} }],
+            stop_reason: "tool_use",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ content: [{ type: "text", text: "ok" }], stop_reason: "end_turn" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    using client = new AcpClient(
+      createByokTransport({
+        provider: "anthropic",
+        apiKey: "k",
+        model: "m",
+        fetch: mockFetch,
+        tools: [
+          {
+            name: "wait",
+            description: "waits",
+            execute: async () => {
+              toolStarted.open();
+              await toolRelease.opened;
+              return "ok";
+            },
+          },
+        ],
+      }),
+    );
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const first = client.prompt(sessionId, "go");
+    await toolStarted.opened;
+    const s1 = client.prompt(sessionId, "one", { delivery: "steer" });
+    const s2 = client.prompt(sessionId, "two", { delivery: "steer" });
+    await new Promise((r) => setTimeout(r, 5));
+    toolRelease.open();
+    await Promise.all([first, s1, s2]);
+    const roles = bodies[1]!.messages.map((m) => m.role);
+    expect(roles).toEqual(["user", "assistant", "user"]);
+    expect(bodies[1]!.messages[2]!.content.length).toBe(3); // tool_result, "one", "two"
   });
 });

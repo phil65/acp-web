@@ -439,12 +439,21 @@ export class AcpClient {
    * Sends a request whose outcome goes to `entry`, called synchronously while the response is
    * dispatched (so it runs before any later message). Returns the request id.
    */
-  async #startRequest(method: string, params: unknown, entry: PendingRequest): Promise<number> {
+  async #startRequest(
+    method: string,
+    params: unknown,
+    entry: PendingRequest,
+    signal?: AbortSignal,
+  ): Promise<number> {
     if (this.#disposed) {
       throw new AcpError(-32000, "AcpClient has been disposed");
     }
     if (this.#transport.ready) {
       await this.#transport.ready;
+    }
+    // Aborted while the transport was getting ready: never send it.
+    if (signal?.aborted) {
+      throw new AcpError(REQUEST_CANCELLED, "Request withdrawn before it was sent");
     }
     const id = this.#nextId++;
     const msg: JsonRpcRequest = {
@@ -454,9 +463,15 @@ export class AcpClient {
       ...(params !== undefined ? { params } : {}),
     };
     this.#pending.set(id, entry);
-    Promise.resolve(this.#transport.send(msg)).catch((err) => {
+    const failed = (err: unknown) => {
       if (this.#pending.delete(id)) entry.reject(err instanceof Error ? err : new Error(String(err)));
-    });
+    };
+    try {
+      Promise.resolve(this.#transport.send(msg)).catch(failed);
+    } catch (err) {
+      failed(err); // a transport that throws synchronously (e.g. already closed)
+      throw err;
+    }
     return id;
   }
 
@@ -702,8 +717,11 @@ export class AcpClient {
     };
 
     // Updates seen before insertion: the `user_message` of this prompt may arrive before its
-    // response, and the updates after it belong to this prompt's turn.
+    // response, and the updates after it belong to this prompt's turn. Bounded to the current
+    // turn: once a turn reported `idle`, the next `user_message` starts the buffer afresh (a
+    // waiting prompt never holds the updates of earlier turns).
     let buffered: SessionUpdate[] | null = [];
+    let bufferHasIdle = false;
     let messageId = "";
     let settled = false;
     let resolveOutcome!: (outcome: { idle: IdleStateUpdate } | { error: Error }) => void;
@@ -737,10 +755,19 @@ export class AcpClient {
     this.#activeTurnRejecters.add(rejectTurn);
     const unsub = this.onUpdate((notif) => {
       if (notif.sessionId !== sessionId || settled) return;
-      if (!buffered) collect(notif.update);
-      // Only a `user_message` can start this prompt's part of the session.
-      else if (buffered.length > 0 || notif.update.sessionUpdate === "user_message") {
-        buffered.push(notif.update);
+      const u = notif.update;
+      if (!buffered) {
+        collect(u);
+      } else if (u.sessionUpdate === "user_message") {
+        if (bufferHasIdle) {
+          buffered = [];
+          bufferHasIdle = false;
+        }
+        buffered.push(u);
+      } else if (buffered.length > 0) {
+        // Only a `user_message` can start this prompt's part of the session.
+        buffered.push(u);
+        if (u.sessionUpdate === "state_update" && u.state === "idle") bufferHasIdle = true;
       }
     });
 
@@ -764,8 +791,9 @@ export class AcpClient {
           ...(options._meta !== undefined ? { _meta: options._meta } : {}),
         },
         { resolve: onInserted, reject: rejectTurn },
+        signal,
       );
-      // Aborted while the transport was getting ready: withdraw now that the id is known.
+      // Aborted between sending and learning the id: withdraw now.
       if (signal?.aborted) withdraw();
 
       const result = await outcome;

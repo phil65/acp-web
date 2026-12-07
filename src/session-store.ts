@@ -130,6 +130,7 @@ export class AcpSessionStore {
 
   #client: AcpClient | null = null;
   #connectPromise: Promise<string> | null = null;
+  #connectAttempt: object | null = null;
   #msgSeq = 1;
   #disposed = false;
   /** Sent messages not inserted yet, in send order. */
@@ -189,14 +190,21 @@ export class AcpSessionStore {
 
     this.#setState({ status: "connecting", error: null });
 
+    const generation = this.#generation;
+    // Identifies this attempt, so a stale attempt never clears a newer one's promise.
+    const attempt = {};
+    this.#connectAttempt = attempt;
     this.#connectPromise = (async () => {
+      await Promise.resolve(); // so `finally` never runs before `#connectPromise` is assigned
       try {
+        if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         const transport = this.#options.createTransport();
         const client = new AcpClient(transport, this.#options.clientOptions);
         this.#client = client;
 
         const initRes = await client.initialize();
         const sessRes = await client.newSession(this.#options.sessionParams);
+        if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         client.onUpdate((n) => {
           if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
         });
@@ -212,15 +220,16 @@ export class AcpSessionStore {
         });
         return sessRes.sessionId;
       } catch (err) {
+        // After `reset()` / `dispose()` the failure belongs to a client that is already gone.
+        if (generation !== this.#generation) throw err;
         this.#teardownClient();
         const message = err instanceof Error ? err.message : String(err);
         this.#setState({ status: "error", error: message });
         throw err;
       } finally {
-        this.#connectPromise = null;
+        if (this.#connectAttempt === attempt) this.#connectPromise = null;
       }
     })();
-
     return this.#connectPromise;
   }
 
@@ -228,30 +237,23 @@ export class AcpSessionStore {
    * Sends a user message (text or multimodal `ContentBlock[]`). It shows in `pending` until the
    * agent inserts it, then moves to `messages` followed by the assistant's reply, streamed in.
    *
-   * While a turn runs (`status === "streaming"`), `delivery` says where the message goes:
-   * `"steer"` joins the running turn, `"queue"` waits for its own turn; it must be one the agent
-   * advertises (`promptDelivery`). Without `delivery` it steers when the agent can steer, else it
-   * queues; an agent that advertises neither cannot take it while working (`error` is set). On an
-   * idle session `delivery` is dropped: the message simply starts a turn. Resolves when the message's turn ended (or it was
+   * While earlier messages are outstanding (the agent is working, or the first connect is still
+   * running), `delivery` says where the message goes: `"steer"` joins the running turn, `"queue"`
+   * waits for its own turn; it must be one the agent advertises (`promptDelivery`). Without
+   * `delivery` it steers when the agent can steer, else it queues; an agent that advertises
+   * neither cannot take it while working (`error` is set). On an idle session `delivery` is
+   * dropped: the message simply starts a turn. Resolves when the message's turn ended (or it was
    * withdrawn); failures land in `error`.
    */
   async send(content: string | ContentBlock[], options: AcpSendOptions = {}): Promise<void> {
     if (this.#disposed) return;
-    const streaming = this.#snapshot.status === "streaming";
-    // While the agent works, a message without `delivery` steers when the agent can steer,
-    // else it queues; an agent that takes neither cannot accept it now (an error, not a drop).
+    // The agent is working while earlier sends are outstanding (sent or connecting, their
+    // turns not ended); `status` alone is "connecting" during the first connect.
+    const working = this.#outstanding > 0;
     let delivery: PromptDelivery | undefined;
-    if (streaming) {
-      const supported = this.#client?.promptDelivery ?? [];
-      delivery =
-        options.delivery ??
-        (supported.includes("steer") ? "steer" : supported.includes("queue") ? "queue" : undefined);
-      if (delivery === undefined) {
-        this.#setState({
-          error: "The agent is still working and cannot take another message until it is done.",
-        });
-        return;
-      }
+    if (working && this.#client?.initializeResponse) {
+      delivery = this.#pickDelivery(options.delivery, this.#client.promptDelivery);
+      if (!delivery) return;
     }
 
     const blocks: ContentBlock[] =
@@ -259,32 +261,60 @@ export class AcpSessionStore {
     const entry: PendingSend = {
       id: `msg_${this.#msgSeq++}`,
       blocks,
-      delivery: delivery ?? null,
+      delivery: delivery ?? (working ? (options.delivery ?? null) : null),
       controller: new AbortController(),
       createdAt: Date.now(),
     };
     this.#sends.set(entry.id, entry);
     this.#outstanding++;
+    this.#error = null;
     this.#setState({ status: "streaming", error: null, pending: this.#pendingView() });
 
     const generation = this.#generation;
     try {
       const sid = await this.connect();
-      if (entry.controller.signal.aborted) return;
-      await this.#client!.prompt(sid, blocks, {
+      // `reset()` / `dispose()` meanwhile: this message belongs to a session that is gone.
+      if (generation !== this.#generation || entry.controller.signal.aborted) return;
+      const client = this.#client!;
+      if (working && delivery === undefined) {
+        // Sent while the first connect was running: the agent's capabilities are known now.
+        delivery = this.#pickDelivery(options.delivery, client.promptDelivery);
+        if (!delivery) return;
+        entry.delivery = delivery;
+        this.#setState({ pending: this.#pendingView() });
+      }
+      await client.prompt(sid, blocks, {
         ...(delivery ? { delivery } : {}),
         signal: entry.controller.signal,
         onInserted: (messageId) => this.#onInserted(entry, messageId),
       });
     } catch (err) {
-      if (!(err instanceof AcpError && err.code === REQUEST_CANCELLED)) {
+      if (generation === this.#generation && !(err instanceof AcpError && err.code === REQUEST_CANCELLED)) {
         this.#error = err instanceof Error ? err.message : String(err);
-        if (generation === this.#generation) this.#setState({ error: this.#error });
+        this.#setState({ error: this.#error });
       }
     } finally {
-      // After `reset()` / `dispose()` this send belongs to a session that is gone.
       if (generation === this.#generation) this.#settleSend(entry);
     }
+  }
+
+  /**
+   * The delivery of a message sent while the agent works: the requested one, else steer when
+   * the agent can steer, else queue. An agent that takes neither cannot accept the message now:
+   * `error` is set and `undefined` returned.
+   */
+  #pickDelivery(
+    requested: PromptDelivery | undefined,
+    supported: readonly PromptDelivery[],
+  ): PromptDelivery | undefined {
+    const delivery =
+      requested ?? (supported.includes("steer") ? "steer" : supported.includes("queue") ? "queue" : undefined);
+    if (delivery === undefined) {
+      this.#setState({
+        error: "The agent is still working and cannot take another message until it is done.",
+      });
+    }
+    return delivery;
   }
 
   #settleSend(entry: PendingSend): void {
@@ -343,18 +373,12 @@ export class AcpSessionStore {
    */
   #onUserMessage(messageId: string, content: ContentBlock[]): void {
     if (this.#snapshot.messages.some((m) => m.role === "user" && m.id === messageId)) return;
-    // The agent inserts in the order received: the first pending message with this content.
-    const key = JSON.stringify(content);
-    for (const entry of this.#sends.values()) {
-      if (JSON.stringify(entry.blocks) === key) {
-        this.#sends.delete(entry.id);
-        break;
-      }
-    }
+    // Which pending send this is only shows with its response (`#onInserted`, matched by
+    // request): until then it stays in `pending` too, usually for a moment.
     this.#appendUserMessage(messageId, content);
   }
 
-  /** Appends an inserted user message and starts a new assistant message after it. */
+  /** Appends an inserted user message; the agent's next output starts a new assistant message. */
   #appendUserMessage(id: string, blocks: ContentBlock[]): void {
     const userMsg: AcpUiMessage = {
       id,
@@ -368,7 +392,7 @@ export class AcpSessionStore {
       pending: this.#pendingView(),
       messages: [...this.#snapshot.messages, userMsg],
     });
-    this.#startAssistantMessage();
+    this.#stream = null;
   }
 
   #startAssistantMessage(): string {
@@ -585,6 +609,8 @@ export class AcpSessionStore {
 
   #teardownClient(): void {
     this.#generation++;
+    this.#connectPromise = null;
+    this.#connectAttempt = null;
     this.#sends.clear(); // closing the connection drops them on the agent too
     this.#outstanding = 0;
     this.#error = null;
