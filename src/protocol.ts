@@ -128,11 +128,27 @@ export interface Implementation {
   _meta?: Meta | null;
 }
 
+/**
+ * **UNSTABLE** (ACP RFD #1261): what happens to a `session/prompt` sent while the agent works.
+ * `steer` inserts it into the running turn at the next safe point; `queue` holds it until the
+ * turn ends and starts a new turn with it.
+ */
+export type PromptDelivery = "steer" | "queue";
+
+/** **UNSTABLE** (ACP RFD #1261): the `delivery` values an agent accepts (missing or `null` = unsupported). */
+export interface PromptDeliveryCapabilities {
+  steer?: CapabilityMarker | null;
+  queue?: CapabilityMarker | null;
+  _meta?: Meta | null;
+}
+
 export interface PromptCapabilities {
   image?: CapabilityMarker | null;
   audio?: CapabilityMarker | null;
   embeddedContext?: CapabilityMarker | null;
   skill?: { inline?: CapabilityMarker | null; _meta?: Meta | null } | null;
+  /** **UNSTABLE** (ACP RFD #1261): supported `session/prompt` `delivery` values. */
+  delivery?: PromptDeliveryCapabilities | null;
   _meta?: Meta | null;
 }
 
@@ -468,11 +484,22 @@ export interface PromptRequest {
   sessionId: string;
   prompt: ContentBlock[];
   idempotencyKey?: string | null;
+  /**
+   * **UNSTABLE** (ACP RFD #1261): delivery of a prompt sent while the agent works. Only values
+   * advertised in `PromptCapabilities.delivery` may be sent (agents answer `-32602` otherwise).
+   */
+  delivery?: PromptDelivery | null;
   _meta?: Meta | null;
 }
 
 export interface PromptResponse {
   messageId: string;
+  _meta?: Meta | null;
+}
+
+/** Parameters of `$/cancel_request`: cancel a request the sender issued. */
+export interface CancelRequestNotification {
+  requestId: string | number;
   _meta?: Meta | null;
 }
 
@@ -811,6 +838,12 @@ export interface McpHandlerLike {
 }
 
 /** Structured ACP protocol error thrown by `AcpClient`. */
+/**
+ * JSON-RPC error code for a request cancelled with `$/cancel_request`. A `session/prompt`
+ * withdrawn before the agent inserted it fails with this code.
+ */
+export const REQUEST_CANCELLED = -32800;
+
 export class AcpError extends Error {
   readonly code: number;
   readonly data?: unknown;

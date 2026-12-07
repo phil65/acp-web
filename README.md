@@ -37,6 +37,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Capability-gated `systemPrompt` & `_meta` passthrough** — pass `systemPrompt` (a plain string wrapped as `{ mode: "append", content: [{ type: "text", text }] }`, or a full v2 `SystemPrompt`) to `newSession()` / `resumeSession()`; it is sent only when the agent advertises `capabilities.session.systemPrompt`. Pass `_meta` directly for agent-specific options such as Claude Code's `{ claudeCode: { options: { tools: [], strictMcpConfig: true } } }`.
 - **In-browser `ByokAcpAgent`** — speaks ACP v2 natively over an in-memory transport with native browser CORS adapters for **OpenRouter / OpenAI / Ollama**, **Anthropic** (`provider: "anthropic"`, using `anthropic-dangerous-direct-browser-access`), and **Google Gemini** (`provider: "gemini"`): SSE streaming, reasoning/thinking chunks, multi-step tool loops, vision attachments (automatically forwarding tool-returned PNGs to vision models), `AbortController` cancellation, `session/resume` with `replayFrom`, and optional `localStorage` persistence.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
+- **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
 - **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency, React StrictMode-safe).
 - **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic MCP server injection for both v2 (`session/new`, `session/resume`, `session/fork` with `type: "stdio"`) and v1 (`session/new`, `session/load` untagged), `--unset-env`, `/health` endpoint, and explicit `Origin` allow-listing.
 
@@ -221,7 +222,7 @@ import { createByokTransport } from "acp-web";
 import { useAcpSession } from "acp-web/react";
 
 export function ChatPanel({ apiKey }: { apiKey: string }) {
-  const { messages, status, send, cancel, setModel } = useAcpSession({
+  const { messages, pending, status, send, withdraw, cancel, setModel } = useAcpSession({
     resetKey: apiKey,
     createTransport: () =>
       createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" }),
@@ -229,6 +230,55 @@ export function ChatPanel({ apiKey }: { apiKey: string }) {
   // Render messages (text, thoughts, toolCalls, images) and call send("...")!
 }
 ```
+
+### 6. Steer and Queue: Messages Sent While the Agent Works
+
+ACP's prompt delivery ([RFD #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261),
+still unstable) lets a user write while a turn runs and say what should happen to the message:
+
+- **`steer`**: the agent inserts it into the running turn at its next safe point (for example after
+  the running tool calls, before the next model request) and changes course without starting over.
+- **`queue`**: the agent holds it until the running turn ends; then it starts its own turn.
+
+Agents advertise what they support (`capabilities.session.prompt.delivery`); `client.promptDelivery`
+lists it (`[]` for agents without it, including every ACP v1 agent). Sending a value the agent did
+not advertise rejects locally with `AcpError` `-32602`.
+
+```ts
+const turn = client.prompt(sessionId, "Fix the flaky test");
+
+// Later, while that turn runs:
+const steer = client.prompt(sessionId, "The bug is in retry.ts", {
+  delivery: "steer",
+  onInserted: (messageId) => console.log("in the conversation:", messageId),
+});
+const withdraw = new AbortController();
+const queued = client.prompt(sessionId, "Then run the tests", {
+  delivery: "queue",
+  signal: withdraw.signal, // withdraw.abort() takes it back while it waits
+});
+```
+
+What the promises mean:
+
+- `prompt()` resolves when the message's turn reports `idle`, with what the agent did **from the
+  message's insertion on**: a steered message shares the running turn's end (and its summary is the
+  rest of that turn), a queued message gets the summary of its own turn.
+- Insertion can come long before the turn ends (a queued message may wait minutes):
+  `onInserted(messageId)` reports it.
+- Aborting `signal` while the message waits sends `$/cancel_request`; `prompt()` rejects with
+  `AcpError` code `-32800` (`REQUEST_CANCELLED`) and nothing was inserted. Once inserted, aborting has
+  no effect.
+- `client.cancel(sessionId)` stops the running turn, not the waiting messages: waiting steers start
+  the next turn right away, then queued messages follow. Withdraw them first to drop them as well.
+- A closed connection drops waiting messages; their `prompt()` rejects.
+
+`AcpSessionStore` / `useAcpSession` expose the same: `promptDelivery`, `send(text, { delivery })`
+while `status === "streaming"` (without `delivery` a send is ignored while streaming), `pending` for
+messages the agent has not inserted yet (they move into `messages` when inserted, and the assistant's
+reply after a steer continues in a new assistant message), `withdraw(pendingId)`, and `cancel()`,
+which keeps pending messages. The in-browser BYOK agent supports both values: queued prompts run
+after the turn, steers go in between model requests (after the running tool calls).
 
 ## Subpath Exports
 

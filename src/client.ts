@@ -2,6 +2,7 @@
 import {
   AcpError,
   PROTOCOL_VERSION,
+  REQUEST_CANCELLED,
   type AcpTransport,
   type AgentCapabilities,
   type ClientCapabilities,
@@ -24,6 +25,7 @@ import {
   type Meta,
   type NewSessionResponse,
   type PermissionOption,
+  type PromptDelivery,
   type PromptResponse,
   type ReplayFrom,
   type RequestPermissionRequest,
@@ -94,6 +96,24 @@ export interface ResumeSessionOptions {
 }
 
 export interface PromptOptions {
+  /**
+   * **UNSTABLE** (ACP RFD #1261): what the agent does with a prompt sent while it works.
+   * `"steer"` inserts it into the running turn at the next safe point, `"queue"` holds it until
+   * the turn ends and starts a new turn with it. Only values listed in `client.promptDelivery`
+   * may be used; another value rejects locally with `AcpError` `-32602` before anything is sent.
+   * Omitted: the agent's own behaviour (meant for an idle session).
+   */
+  delivery?: PromptDelivery;
+  /**
+   * Withdraws the prompt while it is pending (sent, not yet inserted): aborting sends
+   * `$/cancel_request` for its request and `prompt()` rejects with `AcpError` `-32800`
+   * (`REQUEST_CANCELLED`); nothing was inserted. Once the message is inserted, aborting has no
+   * effect (the turn goes on; stop it with `cancel()`). Already aborted: rejects without sending.
+   */
+  signal?: AbortSignal;
+  /** Called once the agent inserted the message (the `session/prompt` response), with its `messageId`. */
+  onInserted?: (messageId: string) => void;
+  /** Receives the session updates of this prompt from its insertion until the turn's `idle`. */
   onUpdate?: (update: SessionUpdate) => void;
   idempotencyKey?: string;
   _meta?: Meta | null;
@@ -142,7 +162,13 @@ export interface CollectedToolCall {
   content: ContentBlock[];
 }
 
+/**
+ * Result of `AcpClient.prompt()`: everything the agent did from the insertion of the user message
+ * until the turn reported `idle`. For a steered prompt that is the rest of the running turn; for
+ * a queued prompt it is the prompt's own turn.
+ */
 export interface PromptTurnSummary {
+  /** The inserted user message's id (the `session/prompt` response). */
   messageId: string;
   stopReason: StopReason;
   text: string;
@@ -150,6 +176,11 @@ export interface PromptTurnSummary {
   toolCalls: CollectedToolCall[];
   images: { data: string; mimeType: string }[];
   usage?: Usage;
+}
+
+interface PendingRequest {
+  resolve: (result: unknown) => void;
+  reject: (err: Error) => void;
 }
 
 let clientInstanceCounter = 0;
@@ -195,10 +226,7 @@ export class AcpClient {
   #initializeResponse?: InitializeResponse;
   #nextId = 1;
   #disposed = false;
-  readonly #pending = new Map<
-    string | number,
-    { resolve: (result: unknown) => void; reject: (err: Error) => void }
-  >();
+  readonly #pending = new Map<string | number, PendingRequest>();
   readonly #activeTurnRejecters = new Set<(err: Error) => void>();
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
   readonly #unsubMessage: () => void;
@@ -252,6 +280,17 @@ export class AcpClient {
   /** The agent's advertised capabilities (`InitializeResponse.capabilities`). */
   get agentCapabilities(): AgentCapabilities | undefined {
     return this.#initializeResponse?.capabilities;
+  }
+
+  /**
+   * **UNSTABLE** (ACP RFD #1261): the `delivery` values the agent advertised
+   * (`capabilities.session.prompt.delivery`); empty before `initialize()` and for agents
+   * without prompt delivery (every ACP v1 agent).
+   */
+  get promptDelivery(): readonly PromptDelivery[] {
+    const caps = this.#initializeResponse?.capabilities?.session?.prompt?.delivery;
+    if (!caps) return [];
+    return (["steer", "queue"] as const).filter((d) => caps[d] != null);
   }
 
   #rejectAllPending(err: Error): void {
@@ -388,6 +427,19 @@ export class AcpClient {
   }
 
   async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.#startRequest(method, params, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      }).catch(reject);
+    });
+  }
+
+  /**
+   * Sends a request whose outcome goes to `entry`, called synchronously while the response is
+   * dispatched (so it runs before any later message). Returns the request id.
+   */
+  async #startRequest(method: string, params: unknown, entry: PendingRequest): Promise<number> {
     if (this.#disposed) {
       throw new AcpError(-32000, "AcpClient has been disposed");
     }
@@ -401,16 +453,11 @@ export class AcpClient {
       method,
       ...(params !== undefined ? { params } : {}),
     };
-    return new Promise<T>((resolve, reject) => {
-      this.#pending.set(id, {
-        resolve: resolve as (v: unknown) => void,
-        reject,
-      });
-      Promise.resolve(this.#transport.send(msg)).catch((err) => {
-        this.#pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      });
+    this.#pending.set(id, entry);
+    Promise.resolve(this.#transport.send(msg)).catch((err) => {
+      if (this.#pending.delete(id)) entry.reject(err instanceof Error ? err : new Error(String(err)));
     });
+    return id;
   }
 
   async notify(method: string, params?: unknown): Promise<void> {
@@ -538,11 +585,20 @@ export class AcpClient {
   }
 
   /**
-   * Sends a prompt turn to `sessionId`, streams updates to listeners (plus optional per-call `onUpdate`),
-   * and resolves once the agent reports `state_update: { state: "idle" }` with the aggregated assistant
-   * text, thoughts, tool calls, images, usage, stop reason, and user `messageId`.
-   * Rejects with `AcpError` if the prompt request fails, the turn ends with `stopReason: "error"`,
-   * or the transport closes mid-turn.
+   * Sends a user message to `sessionId` and resolves with the summary of its turn once the agent
+   * reports `state_update: { state: "idle" }`: aggregated assistant text, thoughts, tool calls,
+   * images, usage, stop reason, and the user `messageId`.
+   *
+   * The summary covers the updates from the message's insertion on (ACP v2: the `session/prompt`
+   * response, or the agent's `user_message` with the same id when it comes first) until the next
+   * `idle`. Without `delivery` that is the turn the message starts. With `delivery: "steer"` it is
+   * the rest of the running turn; with `delivery: "queue"` it is the message's own turn after the
+   * running one. `onInserted` reports the insertion, which may come long before `idle`.
+   *
+   * Rejects with `AcpError`: `-32602` for a `delivery` value the agent did not advertise (nothing
+   * is sent), `-32800` when `signal` withdrew the prompt before insertion, the agent's error when
+   * `session/prompt` fails, the turn's error when it ends with `stopReason: "error"`, and `-32000`
+   * when the transport closes first (a pending prompt is dropped with its connection).
    */
   async prompt(
     sessionId: string,
@@ -551,6 +607,13 @@ export class AcpClient {
   ): Promise<PromptTurnSummary> {
     const blocks: ContentBlock[] =
       typeof content === "string" ? [{ type: "text", text: content }] : content;
+    const { delivery, signal } = options;
+    if (delivery != null && !this.promptDelivery.includes(delivery)) {
+      throw new AcpError(-32602, `The agent does not support prompt delivery "${delivery}"`);
+    }
+    if (signal?.aborted) {
+      throw new AcpError(REQUEST_CANCELLED, "Prompt withdrawn before it was sent");
+    }
 
     let text = "";
     let thoughts = "";
@@ -559,30 +622,7 @@ export class AcpClient {
     const messageImages: { data: string; mimeType: string }[] = [];
     const toolMap = new Map<string, CollectedToolCall>();
 
-    let resolveIdle!: (update: IdleStateUpdate) => void;
-    let rejectIdle!: (err: Error) => void;
-    let idleSettled = false;
-
-    const idlePromise = new Promise<IdleStateUpdate>((resolve, reject) => {
-      resolveIdle = (update) => {
-        if (idleSettled) return;
-        idleSettled = true;
-        resolve(update);
-      };
-      rejectIdle = (err) => {
-        if (idleSettled) return;
-        idleSettled = true;
-        reject(err);
-      };
-    });
-    // Prevent unhandled rejection if `session/prompt` itself rejects before `idlePromise` is awaited.
-    idlePromise.catch(() => {});
-
-    this.#activeTurnRejecters.add(rejectIdle);
-
-    const unsub = this.onUpdate((notif) => {
-      if (notif.sessionId !== sessionId) return;
-      const u = notif.update;
+    const collect = (u: SessionUpdate) => {
       options.onUpdate?.(u);
       switch (u.sessionUpdate) {
         case "agent_message_chunk":
@@ -656,24 +696,81 @@ export class AcpClient {
           break;
         }
         case "state_update":
-          if (u.state === "idle") {
-            resolveIdle(u);
-          }
+          if (u.state === "idle") settle({ idle: u });
           break;
+      }
+    };
+
+    // Updates seen before insertion: the `user_message` of this prompt may arrive before its
+    // response, and the updates after it belong to this prompt's turn.
+    let buffered: SessionUpdate[] | null = [];
+    let messageId = "";
+    let settled = false;
+    let resolveOutcome!: (outcome: { idle: IdleStateUpdate } | { error: Error }) => void;
+    const outcome = new Promise<{ idle: IdleStateUpdate } | { error: Error }>((resolve) => {
+      resolveOutcome = resolve;
+    });
+    const settle = (result: { idle: IdleStateUpdate } | { error: Error }) => {
+      if (settled) return;
+      settled = true;
+      resolveOutcome(result);
+    };
+    const rejectTurn = (err: Error) => settle({ error: err });
+
+    const onInserted = (result: unknown) => {
+      if (settled || buffered === null) return;
+      messageId = (result as PromptResponse | null)?.messageId ?? "";
+      const pending = buffered;
+      buffered = null;
+      options.onInserted?.(messageId);
+      const start = messageId
+        ? pending.findIndex((u) => u.sessionUpdate === "user_message" && u.messageId === messageId)
+        : -1;
+      if (start >= 0) {
+        for (const u of pending.slice(start)) {
+          if (settled) break;
+          collect(u);
+        }
+      }
+    };
+
+    this.#activeTurnRejecters.add(rejectTurn);
+    const unsub = this.onUpdate((notif) => {
+      if (notif.sessionId !== sessionId || settled) return;
+      if (!buffered) collect(notif.update);
+      // Only a `user_message` can start this prompt's part of the session.
+      else if (buffered.length > 0 || notif.update.sessionUpdate === "user_message") {
+        buffered.push(notif.update);
       }
     });
 
-    try {
-      const promptRes = await this.request<PromptResponse>("session/prompt", {
-        sessionId,
-        prompt: blocks,
-        ...(options.idempotencyKey !== undefined
-          ? { idempotencyKey: options.idempotencyKey }
-          : {}),
-        ...(options._meta !== undefined ? { _meta: options._meta } : {}),
-      });
+    let requestId: number | undefined;
+    const withdraw = () => {
+      if (requestId === undefined || buffered === null || settled) return;
+      void this.notify("$/cancel_request", { requestId }).catch(() => {});
+    };
+    signal?.addEventListener("abort", withdraw, { once: true });
 
-      const idle = await idlePromise;
+    try {
+      requestId = await this.#startRequest(
+        "session/prompt",
+        {
+          sessionId,
+          prompt: blocks,
+          ...(delivery != null ? { delivery } : {}),
+          ...(options.idempotencyKey !== undefined
+            ? { idempotencyKey: options.idempotencyKey }
+            : {}),
+          ...(options._meta !== undefined ? { _meta: options._meta } : {}),
+        },
+        { resolve: onInserted, reject: rejectTurn },
+      );
+      // Aborted while the transport was getting ready: withdraw now that the id is known.
+      if (signal?.aborted) withdraw();
+
+      const result = await outcome;
+      if ("error" in result) throw result.error;
+      const idle = result.idle;
       const stopReason: StopReason = idle.stopReason ?? "end_turn";
 
       if (stopReason === "error") {
@@ -695,7 +792,7 @@ export class AcpClient {
       }
 
       return {
-        messageId: promptRes?.messageId ?? "",
+        messageId,
         stopReason,
         text,
         thoughts,
@@ -704,8 +801,10 @@ export class AcpClient {
         ...(idle.usage ? { usage: idle.usage } : {}),
       };
     } finally {
+      settled = true;
       unsub();
-      this.#activeTurnRejecters.delete(rejectIdle);
+      signal?.removeEventListener("abort", withdraw);
+      this.#activeTurnRejecters.delete(rejectTurn);
     }
   }
 

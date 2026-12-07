@@ -1029,6 +1029,19 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
         if (method === "session/prompt") {
           const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+          if (params.delivery != null) {
+            // v1 agents never advertise prompt delivery (RFD #1261): refuse it as an agent
+            // would (-32602) instead of dropping it and silently changing its meaning.
+            enqueueToClient({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: {
+                code: -32602,
+                message: "Prompt delivery is not supported by ACP v1 agents",
+              },
+            });
+            return;
+          }
           const session = getSession(sessionId);
           if (session.activePromptId !== null) {
             enqueueToClient({

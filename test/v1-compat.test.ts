@@ -631,6 +631,35 @@ describe("ACP v1 compatibility transport", () => {
     expect((await firstTurn).stopReason).toBe("end_turn");
   });
 
+  test("v1 agents never get prompt delivery: no capability, local and adapter refusal", async () => {
+    const { clientTransport, log } = createV1Agent({ protocolVersion: 1 });
+    using client = new AcpClient(clientTransport);
+    const init = await client.initialize();
+    expect(init.capabilities?.session?.prompt).toEqual({ image: {}, embeddedContext: {} });
+    expect(client.promptDelivery).toEqual([]);
+    const { sessionId } = await client.newSession();
+
+    // AcpClient refuses an unadvertised value before sending anything
+    const local = await client.prompt(sessionId, "later", { delivery: "queue" }).catch((e) => e);
+    expect(local).toBeInstanceOf(AcpError);
+    expect((local as AcpError).code).toBe(-32602);
+
+    // A raw request that bypasses the check is refused by the compat layer, never forwarded
+    const raw = await client
+      .request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "now" }],
+        delivery: "steer",
+      })
+      .catch((e) => e);
+    expect(raw).toBeInstanceOf(AcpError);
+    expect((raw as AcpError).code).toBe(-32602);
+    expect(log.methods).not.toContain("session/prompt");
+
+    // Plain prompts still work
+    expect((await client.prompt(sessionId, "hi")).stopReason).toBe("end_turn");
+  });
+
   test("passes real v2 agents straight through untouched", async () => {
     const [clientTransport, agentTransport] = createMemoryTransportPair();
     const seenRequests: JsonRpcMessage[] = [];

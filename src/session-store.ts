@@ -5,15 +5,18 @@ import {
   type CollectedToolCall,
   type NewSessionOptions,
 } from "./client.js";
-import type {
-  AcpTransport,
-  AgentCapabilities,
-  ContentBlock,
-  Implementation,
-  SessionConfigOption,
-  SessionUpdate,
-  StopReason,
-  Usage,
+import {
+  AcpError,
+  REQUEST_CANCELLED,
+  type AcpTransport,
+  type AgentCapabilities,
+  type ContentBlock,
+  type Implementation,
+  type PromptDelivery,
+  type SessionConfigOption,
+  type SessionUpdate,
+  type StopReason,
+  type Usage,
 } from "./protocol.js";
 
 export type AcpSessionStatus = "idle" | "connecting" | "ready" | "streaming" | "error";
@@ -30,13 +33,34 @@ export interface AcpUiMessage {
   createdAt: number;
 }
 
+/** A sent user message the agent has not inserted yet (a steer or queued message waiting). */
+export interface AcpPendingMessage {
+  /** Local id, for `withdraw()`. */
+  id: string;
+  text: string;
+  images: { data: string; mimeType: string }[];
+  /** The delivery it was sent with; `null` for a message that starts a turn. */
+  delivery: PromptDelivery | null;
+  createdAt: number;
+}
+
+export interface AcpSendOptions {
+  /** **UNSTABLE** (ACP RFD #1261): `"steer"` or `"queue"` for a message sent while the agent works. */
+  delivery?: PromptDelivery;
+}
+
 export interface AcpSessionSnapshot {
   status: AcpSessionStatus;
   sessionId: string | null;
   agentInfo: Implementation | null;
   agentCapabilities: AgentCapabilities | null;
+  /** The `delivery` values the agent supports (`[]` when it supports none). */
+  promptDelivery: readonly PromptDelivery[];
   configOptions: SessionConfigOption[];
+  /** The conversation: inserted user messages and the assistant's replies. */
   messages: readonly AcpUiMessage[];
+  /** Sent messages not inserted yet, in send order. */
+  pending: readonly AcpPendingMessage[];
   usage: Usage | null;
   error: string | null;
 }
@@ -50,6 +74,36 @@ export interface AcpSessionStoreOptions {
   sessionParams?: NewSessionOptions;
   /** Optional raw `SessionUpdate` observer hook. */
   onUpdate?: (update: SessionUpdate) => void;
+}
+
+interface PendingSend {
+  id: string;
+  blocks: ContentBlock[];
+  delivery: PromptDelivery | null;
+  controller: AbortController;
+  createdAt: number;
+}
+
+interface AssistantStream {
+  assistantId: string;
+  chunkedMessages: Set<string>;
+  chunkedThoughts: Set<string>;
+  images: { data: string; mimeType: string }[];
+}
+
+function userParts(blocks: readonly ContentBlock[]): {
+  text: string;
+  images: { data: string; mimeType: string }[];
+} {
+  return {
+    text: blocks
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text)
+      .join("\n"),
+    images: blocks
+      .filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image")
+      .map((b) => ({ data: b.data, mimeType: b.mimeType })),
+  };
 }
 
 function collectToolImages(toolCalls: readonly CollectedToolCall[]): { data: string; mimeType: string }[] {
@@ -78,14 +132,25 @@ export class AcpSessionStore {
   #connectPromise: Promise<string> | null = null;
   #msgSeq = 1;
   #disposed = false;
+  /** Sent messages not inserted yet, in send order. */
+  readonly #sends = new Map<string, PendingSend>();
+  /** `send()` calls not settled yet. */
+  #outstanding = 0;
+  #error: string | null = null;
+  /** Bumped by `reset()` / `dispose()`: sends of an earlier generation no longer touch the state. */
+  #generation = 0;
+  /** The assistant message receiving the agent's output, `null` between turns. */
+  #stream: AssistantStream | null = null;
 
   #snapshot: AcpSessionSnapshot = {
     status: "idle",
     sessionId: null,
     agentInfo: null,
     agentCapabilities: null,
+    promptDelivery: [],
     configOptions: [],
     messages: [],
+    pending: [],
     usage: null,
     error: null,
   };
@@ -132,12 +197,16 @@ export class AcpSessionStore {
 
         const initRes = await client.initialize();
         const sessRes = await client.newSession(this.#options.sessionParams);
+        client.onUpdate((n) => {
+          if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
+        });
 
         this.#setState({
-          status: "ready",
+          status: this.#outstanding > 0 ? "streaming" : "ready",
           sessionId: sessRes.sessionId,
           agentInfo: initRes.info ?? null,
           agentCapabilities: initRes.capabilities ?? null,
+          promptDelivery: client.promptDelivery,
           configOptions: sessRes.configOptions ?? [],
           error: null,
         });
@@ -155,226 +224,314 @@ export class AcpSessionStore {
     return this.#connectPromise;
   }
 
-  /** Sends a user prompt (text or multimodal `ContentBlock[]`) and streams assistant updates into `messages`. */
-  async send(content: string | ContentBlock[]): Promise<void> {
+  /**
+   * Sends a user message (text or multimodal `ContentBlock[]`). It shows in `pending` until the
+   * agent inserts it, then moves to `messages` followed by the assistant's reply, streamed in.
+   *
+   * While a turn runs (`status === "streaming"`), a message needs a `delivery` the agent
+   * advertises (`promptDelivery`): `"steer"` joins the running turn, `"queue"` waits for its own
+   * turn. Without `delivery` it is ignored while streaming. On an idle session `delivery` is
+   * dropped: the message simply starts a turn. Resolves when the message's turn ended (or it was
+   * withdrawn); failures land in `error`.
+   */
+  async send(content: string | ContentBlock[], options: AcpSendOptions = {}): Promise<void> {
     if (this.#disposed) return;
-    if (this.#snapshot.status === "streaming") return;
+    const streaming = this.#snapshot.status === "streaming";
+    if (streaming && options.delivery == null) return;
+    const delivery = streaming ? options.delivery : undefined;
 
     const blocks: ContentBlock[] =
       typeof content === "string" ? [{ type: "text", text: content }] : content;
-    const userText = blocks
-      .filter((b): b is { type: "text"; text: string } => b.type === "text")
-      .map((b) => b.text)
-      .join("\n");
-    const userImages = blocks
-      .filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image")
-      .map((b) => ({ data: b.data, mimeType: b.mimeType }));
-
-    const userMsg: AcpUiMessage = {
+    const entry: PendingSend = {
       id: `msg_${this.#msgSeq++}`,
-      role: "user",
-      text: userText,
-      thoughts: "",
-      toolCalls: [],
-      images: userImages,
+      blocks,
+      delivery: delivery ?? null,
+      controller: new AbortController(),
       createdAt: Date.now(),
     };
-    const assistantId = `msg_${this.#msgSeq++}`;
-    const assistantMsg: AcpUiMessage = {
-      id: assistantId,
-      role: "assistant",
-      text: "",
-      thoughts: "",
-      toolCalls: [],
-      images: [],
-      createdAt: Date.now(),
-    };
+    this.#sends.set(entry.id, entry);
+    this.#outstanding++;
+    this.#setState({ status: "streaming", error: null, pending: this.#pendingView() });
 
-    this.#setState({
-      status: "streaming",
-      error: null,
-      messages: [...this.#snapshot.messages, userMsg, assistantMsg],
-    });
-
-    const patchAssistant = (updater: (cur: AcpUiMessage) => AcpUiMessage) => {
-      const next = this.#snapshot.messages.map((m) => (m.id === assistantId ? updater(m) : m));
-      this.#setState({ messages: next });
-    };
-
-    const chunkedMessages = new Set<string>();
-    const chunkedThoughts = new Set<string>();
-    const messageImages: { data: string; mimeType: string }[] = [];
-
+    const generation = this.#generation;
     try {
       const sid = await this.connect();
-      const client = this.#client!;
-      this.#setState({ status: "streaming" });
-
-      const turn = await client.prompt(sid, blocks, {
-        onUpdate: (u) => {
-          this.#options.onUpdate?.(u);
-          switch (u.sessionUpdate) {
-            case "agent_message_chunk":
-              chunkedMessages.add(u.messageId);
-              if (u.content.type === "text") {
-                const chunk = u.content.text;
-                patchAssistant((m) => ({ ...m, text: m.text + chunk }));
-              } else if (u.content.type === "image") {
-                const img = { data: u.content.data, mimeType: u.content.mimeType };
-                messageImages.push(img);
-                patchAssistant((m) => ({
-                  ...m,
-                  images: [...messageImages, ...collectToolImages(m.toolCalls)],
-                }));
-              }
-              break;
-            case "agent_message":
-              if (!chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
-                let addedText = "";
-                let addedImg = false;
-                for (const block of u.content) {
-                  if (block.type === "text") addedText += block.text;
-                  else if (block.type === "image") {
-                    messageImages.push({ data: block.data, mimeType: block.mimeType });
-                    addedImg = true;
-                  }
-                }
-                if (addedText || addedImg) {
-                  patchAssistant((m) => ({
-                    ...m,
-                    text: m.text + addedText,
-                    images: addedImg ? [...messageImages, ...collectToolImages(m.toolCalls)] : m.images,
-                  }));
-                }
-              }
-              break;
-            case "agent_thought_chunk":
-              chunkedThoughts.add(u.messageId);
-              if (u.content.type === "text") {
-                const chunk = u.content.text;
-                patchAssistant((m) => ({ ...m, thoughts: m.thoughts + chunk }));
-              }
-              break;
-            case "agent_thought":
-              if (!chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
-                const addedThought = u.content
-                  .filter((b): b is { type: "text"; text: string } => b.type === "text")
-                  .map((b) => b.text)
-                  .join("");
-                if (addedThought) {
-                  patchAssistant((m) => ({ ...m, thoughts: m.thoughts + addedThought }));
-                }
-              }
-              break;
-            case "tool_call_update":
-              patchAssistant((m) => {
-                const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
-                const updatedTools = [...m.toolCalls];
-                const replacedContent =
-                  u.content !== undefined
-                    ? (u.content ?? [])
-                        .filter(
-                          (item): item is { type: "content"; content: ContentBlock } =>
-                            item.type === "content",
-                        )
-                        .map((item) => item.content)
-                    : undefined;
-                if (idx >= 0) {
-                  const prev = updatedTools[idx]!;
-                  const nextName = u.name !== undefined ? u.name : prev.name;
-                  updatedTools[idx] = {
-                    ...prev,
-                    name: nextName,
-                    title:
-                      u.title !== undefined
-                        ? (u.title ?? nextName ?? prev.toolCallId)
-                        : prev.title,
-                    kind: u.kind !== undefined ? u.kind : prev.kind,
-                    status: u.status !== undefined ? (u.status ?? "pending") : prev.status,
-                    rawInput: u.rawInput !== undefined ? u.rawInput : prev.rawInput,
-                    rawOutput: u.rawOutput !== undefined ? u.rawOutput : prev.rawOutput,
-                    content: replacedContent !== undefined ? replacedContent : prev.content,
-                  };
-                } else {
-                  updatedTools.push({
-                    toolCallId: u.toolCallId,
-                    name: u.name,
-                    title: u.title ?? u.name ?? u.toolCallId,
-                    kind: u.kind,
-                    status: u.status ?? "pending",
-                    rawInput: u.rawInput,
-                    rawOutput: u.rawOutput,
-                    content: replacedContent ?? [],
-                  });
-                }
-                return {
-                  ...m,
-                  toolCalls: updatedTools,
-                  images: [...messageImages, ...collectToolImages(updatedTools)],
-                };
-              });
-              break;
-            case "tool_call_content_chunk":
-              if (u.content.type === "content") {
-                const block = u.content.content;
-                patchAssistant((m) => {
-                  const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
-                  const updatedTools = [...m.toolCalls];
-                  if (idx >= 0) {
-                    const prev = updatedTools[idx]!;
-                    updatedTools[idx] = { ...prev, content: [...prev.content, block] };
-                  } else {
-                    updatedTools.push({
-                      toolCallId: u.toolCallId,
-                      title: u.toolCallId,
-                      status: "in_progress",
-                      content: [block],
-                    });
-                  }
-                  return {
-                    ...m,
-                    toolCalls: updatedTools,
-                    images: [...messageImages, ...collectToolImages(updatedTools)],
-                  };
-                });
-              }
-              break;
-            case "config_option_update":
-              this.#setState({ configOptions: u.configOptions });
-              break;
-            case "state_update":
-              if (u.state === "idle" && u.usage) {
-                const usage = u.usage;
-                this.#setState({ usage });
-                patchAssistant((m) => ({ ...m, usage }));
-              }
-              break;
-          }
-        },
-      });
-
-      patchAssistant((m) => ({
-        ...m,
-        text: m.text || turn.text,
-        stopReason: turn.stopReason,
-        usage: turn.usage ?? m.usage,
-        images: turn.images,
-      }));
-      this.#setState({
-        status: "ready",
-        usage: turn.usage ?? this.#snapshot.usage,
+      if (entry.controller.signal.aborted) return;
+      await this.#client!.prompt(sid, blocks, {
+        ...(delivery ? { delivery } : {}),
+        signal: entry.controller.signal,
+        onInserted: (messageId) => this.#onInserted(entry, messageId),
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.#setState({ status: "error", error: message });
+      if (!(err instanceof AcpError && err.code === REQUEST_CANCELLED)) {
+        this.#error = err instanceof Error ? err.message : String(err);
+        if (generation === this.#generation) this.#setState({ error: this.#error });
+      }
+    } finally {
+      // After `reset()` / `dispose()` this send belongs to a session that is gone.
+      if (generation === this.#generation) this.#settleSend(entry);
     }
   }
 
-  /** Cancels any in-flight streaming turn. */
+  #settleSend(entry: PendingSend): void {
+    if (this.#sends.delete(entry.id)) this.#setState({ pending: this.#pendingView() });
+    this.#outstanding--;
+    if (this.#outstanding > 0) return;
+    const error = this.#error;
+    this.#error = null;
+    this.#setState(
+      error !== null
+        ? { status: "error", error }
+        : { status: this.#client ? "ready" : "idle" },
+    );
+  }
+
+  /**
+   * Withdraws a pending message (by its `pending[].id`) the agent has not inserted yet
+   * (`$/cancel_request`). Once it is inserted, withdrawing has no effect.
+   */
+  withdraw(pendingId: string): void {
+    this.#sends.get(pendingId)?.controller.abort();
+  }
+
+  /**
+   * Cancels the running turn (`session/cancel`). Pending steered and queued messages stay
+   * pending: the agent inserts them next. Withdraw them first to drop them too.
+   */
   async cancel(): Promise<void> {
     if (this.#client && this.#snapshot.sessionId) {
       await this.#client.cancel(this.#snapshot.sessionId);
     }
+  }
+
+  #pendingView(): AcpPendingMessage[] {
+    return Array.from(this.#sends.values(), (e) => ({
+      id: e.id,
+      ...userParts(e.blocks),
+      delivery: e.delivery,
+      createdAt: e.createdAt,
+    }));
+  }
+
+  /** The agent answered `session/prompt`: the message is in the conversation. */
+  #onInserted(entry: PendingSend, messageId: string): void {
+    if (!this.#sends.delete(entry.id)) return;
+    if (!this.#snapshot.messages.some((m) => m.role === "user" && m.id === messageId)) {
+      this.#appendUserMessage(messageId || entry.id, entry.blocks);
+    } else {
+      this.#setState({ pending: this.#pendingView() });
+    }
+  }
+
+  /**
+   * A `user_message` update: the agent inserted a message, possibly before answering its
+   * `session/prompt` (or one from another client of the same session).
+   */
+  #onUserMessage(messageId: string, content: ContentBlock[]): void {
+    if (this.#snapshot.messages.some((m) => m.role === "user" && m.id === messageId)) return;
+    // The agent inserts in the order received: the first pending message with this content.
+    const key = JSON.stringify(content);
+    for (const entry of this.#sends.values()) {
+      if (JSON.stringify(entry.blocks) === key) {
+        this.#sends.delete(entry.id);
+        break;
+      }
+    }
+    this.#appendUserMessage(messageId, content);
+  }
+
+  /** Appends an inserted user message and starts a new assistant message after it. */
+  #appendUserMessage(id: string, blocks: ContentBlock[]): void {
+    const userMsg: AcpUiMessage = {
+      id,
+      role: "user",
+      ...userParts(blocks),
+      thoughts: "",
+      toolCalls: [],
+      createdAt: Date.now(),
+    };
+    this.#setState({
+      pending: this.#pendingView(),
+      messages: [...this.#snapshot.messages, userMsg],
+    });
+    this.#startAssistantMessage();
+  }
+
+  #startAssistantMessage(): string {
+    const id = `msg_${this.#msgSeq++}`;
+    this.#stream = { assistantId: id, chunkedMessages: new Set(), chunkedThoughts: new Set(), images: [] };
+    this.#setState({
+      messages: [
+        ...this.#snapshot.messages,
+        { id, role: "assistant", text: "", thoughts: "", toolCalls: [], images: [], createdAt: Date.now() },
+      ],
+    });
+    return id;
+  }
+
+  #patchAssistant(updater: (cur: AcpUiMessage) => AcpUiMessage): void {
+    const id = this.#stream?.assistantId ?? this.#startAssistantMessage();
+    this.#setState({ messages: this.#snapshot.messages.map((m) => (m.id === id ? updater(m) : m)) });
+  }
+
+  #onSessionUpdate(u: SessionUpdate): void {
+    this.#options.onUpdate?.(u);
+    switch (u.sessionUpdate) {
+      case "user_message":
+        this.#onUserMessage(u.messageId, u.content ?? []);
+        break;
+      case "agent_message_chunk": {
+        const stream = this.#currentStream();
+        stream.chunkedMessages.add(u.messageId);
+        if (u.content.type === "text") {
+          const chunk = u.content.text;
+          this.#patchAssistant((m) => ({ ...m, text: m.text + chunk }));
+        } else if (u.content.type === "image") {
+          stream.images.push({ data: u.content.data, mimeType: u.content.mimeType });
+          this.#patchAssistant((m) => ({
+            ...m,
+            images: [...stream.images, ...collectToolImages(m.toolCalls)],
+          }));
+        }
+        break;
+      }
+      case "agent_message": {
+        const stream = this.#currentStream();
+        if (!stream.chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
+          let addedText = "";
+          let addedImg = false;
+          for (const block of u.content) {
+            if (block.type === "text") addedText += block.text;
+            else if (block.type === "image") {
+              stream.images.push({ data: block.data, mimeType: block.mimeType });
+              addedImg = true;
+            }
+          }
+          if (addedText || addedImg) {
+            this.#patchAssistant((m) => ({
+              ...m,
+              text: m.text + addedText,
+              images: addedImg ? [...stream.images, ...collectToolImages(m.toolCalls)] : m.images,
+            }));
+          }
+        }
+        break;
+      }
+      case "agent_thought_chunk":
+        this.#currentStream().chunkedThoughts.add(u.messageId);
+        if (u.content.type === "text") {
+          const chunk = u.content.text;
+          this.#patchAssistant((m) => ({ ...m, thoughts: m.thoughts + chunk }));
+        }
+        break;
+      case "agent_thought":
+        if (!this.#currentStream().chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
+          const addedThought = u.content
+            .filter((b): b is { type: "text"; text: string } => b.type === "text")
+            .map((b) => b.text)
+            .join("");
+          if (addedThought) {
+            this.#patchAssistant((m) => ({ ...m, thoughts: m.thoughts + addedThought }));
+          }
+        }
+        break;
+      case "tool_call_update": {
+        const stream = this.#currentStream();
+        this.#patchAssistant((m) => {
+          const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
+          const updatedTools = [...m.toolCalls];
+          const replacedContent =
+            u.content !== undefined
+              ? (u.content ?? [])
+                  .filter(
+                    (item): item is { type: "content"; content: ContentBlock } =>
+                      item.type === "content",
+                  )
+                  .map((item) => item.content)
+              : undefined;
+          if (idx >= 0) {
+            const prev = updatedTools[idx]!;
+            const nextName = u.name !== undefined ? u.name : prev.name;
+            updatedTools[idx] = {
+              ...prev,
+              name: nextName,
+              title:
+                u.title !== undefined
+                  ? (u.title ?? nextName ?? prev.toolCallId)
+                  : prev.title,
+              kind: u.kind !== undefined ? u.kind : prev.kind,
+              status: u.status !== undefined ? (u.status ?? "pending") : prev.status,
+              rawInput: u.rawInput !== undefined ? u.rawInput : prev.rawInput,
+              rawOutput: u.rawOutput !== undefined ? u.rawOutput : prev.rawOutput,
+              content: replacedContent !== undefined ? replacedContent : prev.content,
+            };
+          } else {
+            updatedTools.push({
+              toolCallId: u.toolCallId,
+              name: u.name,
+              title: u.title ?? u.name ?? u.toolCallId,
+              kind: u.kind,
+              status: u.status ?? "pending",
+              rawInput: u.rawInput,
+              rawOutput: u.rawOutput,
+              content: replacedContent ?? [],
+            });
+          }
+          return {
+            ...m,
+            toolCalls: updatedTools,
+            images: [...stream.images, ...collectToolImages(updatedTools)],
+          };
+        });
+        break;
+      }
+      case "tool_call_content_chunk":
+        if (u.content.type === "content") {
+          const stream = this.#currentStream();
+          const block = u.content.content;
+          this.#patchAssistant((m) => {
+            const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
+            const updatedTools = [...m.toolCalls];
+            if (idx >= 0) {
+              const prev = updatedTools[idx]!;
+              updatedTools[idx] = { ...prev, content: [...prev.content, block] };
+            } else {
+              updatedTools.push({
+                toolCallId: u.toolCallId,
+                title: u.toolCallId,
+                status: "in_progress",
+                content: [block],
+              });
+            }
+            return {
+              ...m,
+              toolCalls: updatedTools,
+              images: [...stream.images, ...collectToolImages(updatedTools)],
+            };
+          });
+        }
+        break;
+      case "config_option_update":
+        this.#setState({ configOptions: u.configOptions });
+        break;
+      case "state_update":
+        if (u.state === "idle") {
+          if (this.#stream) {
+            const usage = u.usage;
+            const stopReason = u.stopReason ?? "end_turn";
+            this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }));
+          }
+          if (u.usage) this.#setState({ usage: u.usage });
+          // The turn is over: anything after it (the next turn) starts a new assistant message.
+          this.#stream = null;
+        }
+        break;
+    }
+  }
+
+  #currentStream(): AssistantStream {
+    if (!this.#stream) this.#startAssistantMessage();
+    return this.#stream!;
   }
 
   /** Updates an ACP session config option (e.g. `"model"`). */
@@ -403,14 +560,21 @@ export class AcpSessionStore {
       sessionId: null,
       agentInfo: null,
       agentCapabilities: null,
+      promptDelivery: [],
       configOptions: [],
       messages: [],
+      pending: [],
       usage: null,
       error: null,
     });
   }
 
   #teardownClient(): void {
+    this.#generation++;
+    this.#sends.clear(); // closing the connection drops them on the agent too
+    this.#outstanding = 0;
+    this.#error = null;
+    this.#stream = null;
     if (this.#client) {
       try {
         this.#client.dispose();

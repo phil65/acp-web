@@ -1,11 +1,13 @@
 import {
   PROTOCOL_VERSION,
+  REQUEST_CANCELLED,
   type AcpToolDefinition,
   type AcpTransport,
   type CloseSessionResponse,
   type ContentBlock,
   type FetchLike,
   type InitializeResponse,
+  type JsonRpcId,
   type JsonRpcMessage,
   type JsonRpcRequest,
   type ListSessionsRequest,
@@ -198,6 +200,20 @@ interface ByokSessionState {
   updatedAt: string;
   activeController?: AbortController;
   activeTurn?: Promise<void>;
+  /** A turn is running (from `running` until `idle`). */
+  busy: boolean;
+  /** Prompts waiting for the next safe point of the running turn (RFD #1261 `steer`). */
+  steers: PendingPrompt[];
+  /** Prompts waiting for their own turn after the running one (RFD #1261 `queue`). */
+  queued: PendingPrompt[];
+}
+
+/** A `session/prompt` not inserted yet: its response is sent on insertion. */
+interface PendingPrompt {
+  requestId: JsonRpcId;
+  blocks: ContentBlock[];
+  resolve: (response: PromptResponse) => void;
+  reject: (err: Error) => void;
 }
 
 interface PersistedSessionSnapshot {
@@ -301,6 +317,11 @@ export class ByokAcpAgent {
       this.#unsubMessage?.();
       this.#unsubMessage = undefined;
       this.#transport = null;
+      // Prompts of a closed connection are dropped, never inserted (RFD #1261).
+      for (const session of this.#sessions.values()) {
+        session.steers.length = 0;
+        session.queued.length = 0;
+      }
     };
   }
 
@@ -387,6 +408,9 @@ export class ByokAcpAgent {
           title: snap.title,
           model: snap.model ?? this.#defaultModel,
           systemPrompt: snap.systemPrompt,
+          busy: false,
+          steers: [],
+          queued: [],
           messages: snap.messages,
           updatedAt: snap.updatedAt ?? new Date().toISOString(),
         });
@@ -400,10 +424,14 @@ export class ByokAcpAgent {
     // Notifications
     if ("method" in msg && !("id" in msg)) {
       if (msg.method === "session/cancel") {
+        // Stops the running turn; waiting steers and queued prompts still go next.
         const sid = (msg.params as { sessionId?: string } | undefined)?.sessionId;
         if (sid) {
           this.#sessions.get(sid)?.activeController?.abort();
         }
+      } else if (msg.method === "$/cancel_request") {
+        const requestId = (msg.params as { requestId?: JsonRpcId } | undefined)?.requestId;
+        if (requestId !== undefined) this.#withdrawPrompt(requestId);
       }
       return;
     }
@@ -447,6 +475,7 @@ export class ByokAcpAgent {
               prompt: {
                 image: {},
                 embeddedContext: {},
+                delivery: { steer: {}, queue: {} },
               },
               systemPrompt: {
                 mode: {
@@ -486,6 +515,9 @@ export class ByokAcpAgent {
           systemPrompt,
           messages,
           updatedAt: new Date().toISOString(),
+          busy: false,
+          steers: [],
+          queued: [],
         };
         this.#sessions.set(sessionId, session);
         this.#persistSessions();
@@ -601,6 +633,9 @@ export class ByokAcpAgent {
         const sid = String(params.sessionId ?? "");
         const session = this.#sessions.get(sid);
         if (session) {
+          for (const pending of [...session.steers.splice(0), ...session.queued.splice(0)]) {
+            pending.reject(Object.assign(new Error("Session closed"), { code: -32000 }));
+          }
           if (session.activeController) {
             session.activeController.abort();
             await session.activeTurn?.catch(() => {});
@@ -613,7 +648,7 @@ export class ByokAcpAgent {
       }
 
       case "session/prompt": {
-        return this.#startPrompt(params as unknown as PromptRequest);
+        return this.#startPrompt(params as unknown as PromptRequest, req.id);
       }
 
       default:
@@ -621,7 +656,7 @@ export class ByokAcpAgent {
     }
   }
 
-  #startPrompt(params: PromptRequest): PromptResponse {
+  #startPrompt(params: PromptRequest, requestId: JsonRpcId): Promise<PromptResponse> {
     const session = this.#sessions.get(params.sessionId);
     if (!session) {
       throw Object.assign(new Error(`Unknown session "${params.sessionId}"`), {
@@ -639,46 +674,82 @@ export class ByokAcpAgent {
     if (blocks.length === 0) {
       throw Object.assign(new Error("Prompt content must not be empty"), { code: -32602 });
     }
+    const delivery = params.delivery ?? null;
+    if (delivery !== null && delivery !== "steer" && delivery !== "queue") {
+      throw Object.assign(new Error(`Unsupported prompt delivery ${JSON.stringify(delivery)}`), {
+        code: -32602,
+      });
+    }
 
-    const messageId = `byok_msg_${this.#msgCounter++}`;
+    // The response goes out once the message is inserted (ACP v2), which for a waiting
+    // steer or queued prompt is later.
+    return new Promise<PromptResponse>((resolve, reject) => {
+      const pending: PendingPrompt = { requestId, blocks, resolve, reject };
+      if (!session.busy) {
+        this.#startTurn(session, [pending]);
+      } else if (delivery === "queue") {
+        session.queued.push(pending);
+      } else if (delivery === "steer") {
+        session.steers.push(pending);
+      } else {
+        // No delivery while busy (this agent's own behaviour): stop the running turn and
+        // start the next one with this prompt.
+        session.steers.push(pending);
+        session.activeController?.abort();
+      }
+    });
+  }
 
-    // Abort any overlapping run on the same session and chain after it finishes.
-    const prevTurn = session.activeTurn;
-    session.activeController?.abort();
+  /** `$/cancel_request` on a waiting prompt: withdrawn with `-32800`, nothing inserted. */
+  #withdrawPrompt(requestId: JsonRpcId): void {
+    for (const session of this.#sessions.values()) {
+      for (const list of [session.steers, session.queued]) {
+        const idx = list.findIndex((p) => p.requestId === requestId);
+        if (idx < 0) continue;
+        const [pending] = list.splice(idx, 1);
+        pending!.reject(Object.assign(new Error("Prompt withdrawn"), { code: REQUEST_CANCELLED }));
+        return;
+      }
+    }
+  }
+
+  #startTurn(session: ByokSessionState, prompts: PendingPrompt[]): void {
+    session.busy = true;
     const controller = new AbortController();
     session.activeController = controller;
+    const turn = this.#runPromptTurn(session, prompts, controller).finally(() => {
+      session.busy = false;
+      if (!this.#sessions.has(session.sessionId)) return;
+      // Waiting steers start the next turn together, then each queued prompt gets its own.
+      const next = session.steers.length > 0 ? session.steers.splice(0) : session.queued.splice(0, 1);
+      if (next.length > 0) this.#startTurn(session, next);
+    });
+    session.activeTurn = turn;
+    turn.catch(() => {});
+  }
 
-    const turnPromise = this.#runPromptTurn(session, blocks, messageId, controller, prevTurn);
-    session.activeTurn = turnPromise;
-    turnPromise.catch(() => {});
-
-    return { messageId };
+  /** Inserts user messages: answers their `session/prompt`, echoes them and adds them to the history. */
+  #insertPrompts(session: ByokSessionState, prompts: PendingPrompt[]): void {
+    for (const pending of prompts) {
+      const messageId = `byok_msg_${this.#msgCounter++}`;
+      pending.resolve({ messageId });
+      this.#emitUpdate(session.sessionId, {
+        sessionUpdate: "user_message",
+        messageId,
+        content: pending.blocks,
+      });
+      session.messages.push({ role: "user", content: contentBlocksToOpenAiContent(pending.blocks) });
+    }
+    session.updatedAt = new Date().toISOString();
   }
 
   async #runPromptTurn(
     session: ByokSessionState,
-    blocks: ContentBlock[],
-    userMessageId: string,
+    prompts: PendingPrompt[],
     controller: AbortController,
-    prevTurn?: Promise<void>,
   ): Promise<void> {
-    // Yield a microtask so the `session/prompt` response (`{ messageId }`) goes out first.
-    await Promise.resolve();
-    if (prevTurn) {
-      await prevTurn.catch(() => {});
-    }
-
-    // Echo the user message per ACP v2 prompt lifecycle.
-    this.#emitUpdate(session.sessionId, {
-      sessionUpdate: "user_message",
-      messageId: userMessageId,
-      content: blocks,
-    });
-
-    // Append user prompt to conversation history
-    const userContent = contentBlocksToOpenAiContent(blocks);
-    session.messages.push({ role: "user", content: userContent });
-    session.updatedAt = new Date().toISOString();
+    this.#insertPrompts(session, prompts);
+    const blocks = prompts.flatMap((p) => p.blocks);
 
     if (!session.title) {
       const firstText = blocks
@@ -725,6 +796,10 @@ export class ByokAcpAgent {
         if (controller.signal.aborted) {
           stopReason = "cancelled";
           break;
+        }
+        // Safe point between model requests: waiting steers join the turn here.
+        if (step > 0 && session.steers.length > 0) {
+          this.#insertPrompts(session, session.steers.splice(0));
         }
 
         const msgId = `byok_msg_${this.#msgCounter++}`;

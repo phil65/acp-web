@@ -12,6 +12,7 @@ import {
   createWebSocketTransport,
   PROTOCOL_VERSION,
   rejectAllPermissions,
+  REQUEST_CANCELLED,
   toolsFromMcpHandler,
   type FetchLike,
   type JsonRpcMessage,
@@ -1416,6 +1417,373 @@ describe("bridge working directory", () => {
         cwd: string;
       };
       expect(health.cwd).toBe(expected);
+    } finally {
+      await bridge.close();
+    }
+  });
+});
+
+describe("prompt delivery (steer / queue, RFD #1261)", () => {
+  async function withV2Agent(
+    fn: (client: AcpClient, sessionId: string, updates: SessionUpdate[]) => Promise<void>,
+  ): Promise<void> {
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent-v2.mjs");
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: [fixturePath],
+      port: 0,
+    });
+    try {
+      using client = new AcpClient(createWebSocketTransport(bridge.url));
+      await client.initialize();
+      const { sessionId } = await client.newSession();
+      const updates: SessionUpdate[] = [];
+      client.onUpdate((n) => updates.push(n.update));
+      await fn(client, sessionId, updates);
+    } finally {
+      await bridge.close();
+    }
+  }
+
+  /** Starts a slow two-step turn and waits until its first step streamed. */
+  async function startSlowTurn(client: AcpClient, sessionId: string, text = "slow A") {
+    let started!: () => void;
+    const firstStep = new Promise<void>((r) => {
+      started = r;
+    });
+    const turn = client.prompt(sessionId, text, {
+      onUpdate: (u) => {
+        if (u.sessionUpdate === "agent_message_chunk") started();
+      },
+    });
+    await firstStep;
+    return { turn }; // wrapped: an async function returning the promise would wait for it
+  }
+
+  test("exposes the advertised delivery values", async () => {
+    await withV2Agent(async (client) => {
+      expect(client.promptDelivery).toEqual(["steer", "queue"]);
+      expect(client.agentCapabilities?.session?.prompt?.delivery).toEqual({ steer: {}, queue: {} });
+    });
+  });
+
+  test("steer joins the running turn: insertion reported, summary from insertion to the same idle", async () => {
+    await withV2Agent(async (client, sessionId, updates) => {
+      const { turn: first } = await startSlowTurn(client, sessionId);
+      const inserted: string[] = [];
+      const steer = client.prompt(sessionId, "use the helper", {
+        delivery: "steer",
+        onInserted: (id) => inserted.push(id),
+      });
+      const [a, b] = await Promise.all([first, steer]);
+
+      // The steer's user_message came before its response, with output in between.
+      expect(inserted).toEqual([b.messageId]);
+      expect(b.text).toBe("[steered: use the helper] step 2.");
+      expect(b.thoughts).toBe("");
+      expect(a.text).toBe("step 1 of slow A. [steered: use the helper] step 2.");
+      expect(a.stopReason).toBe("end_turn");
+      expect(b.stopReason).toBe("end_turn");
+      expect(b.usage).toEqual(a.usage!);
+      // One turn: running -> idle once, no idle between the two messages.
+      const states = updates.filter((u) => u.sessionUpdate === "state_update").map((u) => u.state);
+      expect(states).toEqual(["running", "idle"]);
+    });
+  });
+
+  test("queue waits for the running turn and gets its own turn", async () => {
+    await withV2Agent(async (client, sessionId, updates) => {
+      const { turn: first } = await startSlowTurn(client, sessionId);
+      let insertedAt = -1;
+      const queued = client.prompt(sessionId, "run the tests", {
+        delivery: "queue",
+        onInserted: () => {
+          insertedAt = updates.length;
+        },
+      });
+      const [a, q] = await Promise.all([first, queued]);
+      expect(a.text).toBe("step 1 of slow A. step 2.");
+      expect(q.text).toBe("v2 echo: run the tests");
+      expect(q.thoughts).toBe("Checking v2 request...");
+      // Inserted only after the first turn's idle
+      const firstIdle = updates.findIndex((u) => u.sessionUpdate === "state_update" && u.state === "idle");
+      expect(insertedAt).toBeGreaterThan(firstIdle);
+      const states = updates.filter((u) => u.sessionUpdate === "state_update").map((u) => u.state);
+      expect(states).toEqual(["running", "idle", "running", "idle"]);
+    });
+  });
+
+  test("an aborted signal withdraws a pending prompt with -32800 and nothing is inserted", async () => {
+    await withV2Agent(async (client, sessionId, updates) => {
+      const { turn: first } = await startSlowTurn(client, sessionId);
+      const controller = new AbortController();
+      const inserted: string[] = [];
+      const queued = client.prompt(sessionId, "never mind", {
+        delivery: "queue",
+        signal: controller.signal,
+        onInserted: (id) => inserted.push(id),
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      controller.abort();
+      const err = await queued.catch((e) => e);
+      expect(err).toBeInstanceOf(AcpError);
+      expect((err as AcpError).code).toBe(REQUEST_CANCELLED);
+      expect(inserted).toEqual([]);
+
+      expect((await first).text).toBe("step 1 of slow A. step 2.");
+      await new Promise((r) => setTimeout(r, 20));
+      const userMessages = updates.filter((u) => u.sessionUpdate === "user_message");
+      expect(userMessages.length).toBe(1);
+
+      // Already aborted: rejected without sending
+      const pre = await client
+        .prompt(sessionId, "x", { delivery: "queue", signal: AbortSignal.abort() })
+        .catch((e) => e);
+      expect((pre as AcpError).code).toBe(REQUEST_CANCELLED);
+    });
+  });
+
+  test("session/cancel stops the turn, a waiting steer starts the next turn", async () => {
+    await withV2Agent(async (client, sessionId) => {
+      const { turn: first } = await startSlowTurn(client, sessionId);
+      const steer = client.prompt(sessionId, "stop and do this", { delivery: "steer" });
+      await client.cancel(sessionId);
+      const a = await first;
+      expect(a.stopReason).toBe("cancelled");
+      const s = await steer;
+      expect(s.stopReason).toBe("end_turn");
+      expect(s.text).toBe("v2 echo: stop and do this");
+    });
+  });
+
+  test("an unadvertised delivery value is refused locally with -32602", async () => {
+    const [c2t, a2t] = createMemoryTransportPair();
+    const prompts: unknown[] = [];
+    a2t.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      if (msg.method === "initialize") {
+        void a2t.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "queue-only", version: "1.0.0" },
+            capabilities: { session: { prompt: { delivery: { queue: {}, steer: null } } } },
+          },
+        });
+      } else if (msg.method === "session/prompt") {
+        prompts.push(msg.params);
+      }
+    });
+    using client = new AcpClient(c2t);
+    const early = await client.prompt("s1", "hi", { delivery: "queue" }).catch((e) => e);
+    expect((early as AcpError).code).toBe(-32602); // nothing advertised before initialize
+    await client.initialize();
+    expect(client.promptDelivery).toEqual(["queue"]);
+    const err = await client.prompt("s1", "hi", { delivery: "steer" }).catch((e) => e);
+    expect(err).toBeInstanceOf(AcpError);
+    expect((err as AcpError).code).toBe(-32602);
+    expect(prompts).toEqual([]);
+  });
+});
+
+describe("prompt delivery in the BYOK agent and the session store", () => {
+  function gate() {
+    let open!: () => void;
+    const opened = new Promise<void>((r) => {
+      open = r;
+    });
+    return { open, opened };
+  }
+
+  const textReply = (text: string) =>
+    makeSseResponse([{ choices: [{ delta: { content: text }, finish_reason: "stop" }] }, "[DONE]"]);
+
+  test("BYOK steers at the step boundary after the running tool call", async () => {
+    const toolStarted = gate();
+    const toolRelease = gate();
+    const requests: { messages: { role: string; content: unknown }[] }[] = [];
+    const mockFetch: FetchLike = async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body ?? "{}")));
+      if (requests.length === 1) {
+        return makeSseResponse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: "call_1", type: "function", function: { name: "wait", arguments: "{}" } },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          },
+          "[DONE]",
+        ]);
+      }
+      return textReply("Using the helper.");
+    };
+    const transport = createByokTransport({
+      apiKey: "k",
+      model: "m",
+      fetch: mockFetch,
+      tools: [
+        {
+          name: "wait",
+          description: "waits",
+          execute: async () => {
+            toolStarted.open();
+            await toolRelease.opened;
+            return "done";
+          },
+        },
+      ],
+    });
+    using client = new AcpClient(transport);
+    await client.initialize();
+    expect(client.promptDelivery).toEqual(["steer", "queue"]);
+    const { sessionId } = await client.newSession();
+    const states: string[] = [];
+    client.onUpdate((n) => {
+      if (n.update.sessionUpdate === "state_update") states.push(n.update.state);
+    });
+
+    const first = client.prompt(sessionId, "Fix the test");
+    await toolStarted.opened;
+    let insertedId = "";
+    const steer = client.prompt(sessionId, "Use the retry helper", {
+      delivery: "steer",
+      onInserted: (id) => {
+        insertedId = id;
+      },
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(insertedId).toBe(""); // still pending while the tool runs
+    toolRelease.open();
+    const [a, b] = await Promise.all([first, steer]);
+
+    expect(b.messageId).toBe(insertedId);
+    expect(b.text).toBe("Using the helper.");
+    expect(a.text).toBe("Using the helper.");
+    expect(a.toolCalls.map((t) => t.toolCallId)).toEqual(["call_1"]);
+    expect(b.toolCalls).toEqual([]);
+    expect(states).toEqual(["running", "idle"]);
+    // The steer went in after the tool result, before the second model request
+    const roles = requests[1]!.messages.map((m) => m.role);
+    expect(roles).toEqual(["user", "assistant", "tool", "user"]);
+    expect(requests[1]!.messages[3]!.content).toBe("Use the retry helper");
+  });
+
+  test("BYOK queues for its own turn, withdraws with -32800, and keeps pending prompts on cancel", async () => {
+    const release = gate();
+    let calls = 0;
+    const mockFetch: FetchLike = async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        await new Promise<void>((resolveWait, rejectWait) => {
+          void release.opened.then(() => resolveWait());
+          init?.signal?.addEventListener("abort", () =>
+            rejectWait(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        });
+        return textReply("first");
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { messages: { content: string }[] };
+      return textReply(`echo ${body.messages.at(-1)!.content}`);
+    };
+    using client = new AcpClient(createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }));
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+
+    const first = client.prompt(sessionId, "long task");
+    await new Promise((r) => setTimeout(r, 5));
+    const withdrawn = new AbortController();
+    const dropped = client.prompt(sessionId, "never", { delivery: "queue", signal: withdrawn.signal });
+    const queued = client.prompt(sessionId, "after", { delivery: "queue" });
+    const steer = client.prompt(sessionId, "instead", { delivery: "steer" });
+    withdrawn.abort();
+    expect(((await dropped.catch((e) => e)) as AcpError).code).toBe(REQUEST_CANCELLED);
+
+    // Cancel: the turn stops, the steer starts the next turn, the queued prompt follows
+    await client.cancel(sessionId);
+    expect((await first).stopReason).toBe("cancelled");
+    expect((await steer).text).toBe("echo instead");
+    expect((await queued).text).toBe("echo after");
+    expect(calls).toBe(3);
+  });
+
+  test("AcpSessionStore shows pending messages, steers, queues, withdraws, and keeps pending on cancel", async () => {
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent-v2.mjs");
+    const bridge = await startAcpBridge({ agentCommand: process.execPath, agentArgs: [fixturePath], port: 0 });
+    try {
+      using store = new AcpSessionStore({ createTransport: () => createWebSocketTransport(bridge.url) });
+      await store.connect();
+      expect(store.getSnapshot().promptDelivery).toEqual(["steer", "queue"]);
+
+      const firstStep = new Promise<void>((r) => {
+        const unsub = store.subscribe(() => {
+          if (store.getSnapshot().messages.some((m) => m.text.startsWith("step 1"))) {
+            unsub();
+            r();
+          }
+        });
+      });
+      const first = store.send("slow A");
+      await firstStep;
+      expect(store.getSnapshot().status).toBe("streaming");
+
+      // Without delivery a message is ignored while streaming
+      await store.send("ignored");
+      const steer = store.send("use the helper", { delivery: "steer" });
+      const queued = store.send("run the tests", { delivery: "queue" });
+      const dropped = store.send("never mind", { delivery: "queue" });
+      let snap = store.getSnapshot();
+      expect(snap.pending.map((p) => [p.text, p.delivery])).toEqual([
+        ["use the helper", "steer"],
+        ["run the tests", "queue"],
+        ["never mind", "queue"],
+      ]);
+      store.withdraw(snap.pending[2]!.id);
+      await Promise.all([first, steer, queued, dropped]);
+
+      snap = store.getSnapshot();
+      expect(snap.status).toBe("ready");
+      expect(snap.error).toBeNull();
+      expect(snap.pending).toEqual([]);
+      expect(snap.messages.map((m) => [m.role, m.text])).toEqual([
+        ["user", "slow A"],
+        ["assistant", "step 1 of slow A. "],
+        ["user", "use the helper"],
+        ["assistant", "[steered: use the helper] step 2."],
+        ["user", "run the tests"],
+        ["assistant", "v2 echo: run the tests"],
+      ]);
+      expect(snap.messages[3]!.stopReason).toBe("end_turn");
+
+      // Cancel keeps a pending steer: it starts the next turn
+      const firstStep2 = new Promise<void>((r) => {
+        const unsub = store.subscribe(() => {
+          if (store.getSnapshot().messages.some((m) => m.text.startsWith("step 1 of slow B"))) {
+            unsub();
+            r();
+          }
+        });
+      });
+      const second = store.send("slow B");
+      await firstStep2;
+      const steer2 = store.send("do this now", { delivery: "steer" });
+      await store.cancel();
+      expect(store.getSnapshot().pending.length).toBe(1);
+      await Promise.all([second, steer2]);
+      snap = store.getSnapshot();
+      expect(snap.messages.slice(-4).map((m) => [m.role, m.text, m.stopReason])).toEqual([
+        ["user", "slow B", undefined],
+        ["assistant", "step 1 of slow B. ", "cancelled"],
+        ["user", "do this now", undefined],
+        ["assistant", "v2 echo: do this now", "end_turn"],
+      ]);
+      expect(snap.status).toBe("ready");
     } finally {
       await bridge.close();
     }

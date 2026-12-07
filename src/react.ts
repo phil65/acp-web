@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { ContentBlock } from "./protocol.js";
 import {
   AcpSessionStore,
+  type AcpSendOptions,
   type AcpSessionSnapshot,
   type AcpSessionStoreOptions,
 } from "./session-store.js";
@@ -15,7 +16,11 @@ export interface UseAcpSessionOptions extends AcpSessionStoreOptions {
 
 export interface UseAcpSessionResult extends AcpSessionSnapshot {
   connect: () => Promise<string>;
-  send: (content: string | ContentBlock[]) => Promise<void>;
+  /** See `AcpSessionStore.send()`: pass `{ delivery: "steer" | "queue" }` while streaming. */
+  send: (content: string | ContentBlock[], options?: AcpSendOptions) => Promise<void>;
+  /** Withdraws a pending message by its `pending[].id` (no effect once inserted). */
+  withdraw: (pendingId: string) => void;
+  /** Cancels the running turn; pending messages stay and go next. */
   cancel: () => Promise<void>;
   setModel: (modelId: string) => Promise<void>;
   setConfigOption: (configId: string, value: string | boolean) => Promise<void>;
@@ -75,7 +80,8 @@ export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResul
   return {
     ...snapshot,
     connect: () => store.connect(),
-    send: (content) => store.send(content),
+    send: (content, sendOptions) => store.send(content, sendOptions),
+    withdraw: (pendingId) => store.withdraw(pendingId),
     cancel: () => store.cancel(),
     setModel: (modelId) => store.setModel(modelId),
     setConfigOption: (configId, value) => store.setConfigOption(configId, value),
