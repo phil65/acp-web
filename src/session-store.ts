@@ -228,17 +228,31 @@ export class AcpSessionStore {
    * Sends a user message (text or multimodal `ContentBlock[]`). It shows in `pending` until the
    * agent inserts it, then moves to `messages` followed by the assistant's reply, streamed in.
    *
-   * While a turn runs (`status === "streaming"`), a message needs a `delivery` the agent
-   * advertises (`promptDelivery`): `"steer"` joins the running turn, `"queue"` waits for its own
-   * turn. Without `delivery` it is ignored while streaming. On an idle session `delivery` is
-   * dropped: the message simply starts a turn. Resolves when the message's turn ended (or it was
+   * While a turn runs (`status === "streaming"`), `delivery` says where the message goes:
+   * `"steer"` joins the running turn, `"queue"` waits for its own turn; it must be one the agent
+   * advertises (`promptDelivery`). Without `delivery` it steers when the agent can steer, else it
+   * queues; an agent that advertises neither cannot take it while working (`error` is set). On an
+   * idle session `delivery` is dropped: the message simply starts a turn. Resolves when the message's turn ended (or it was
    * withdrawn); failures land in `error`.
    */
   async send(content: string | ContentBlock[], options: AcpSendOptions = {}): Promise<void> {
     if (this.#disposed) return;
     const streaming = this.#snapshot.status === "streaming";
-    if (streaming && options.delivery == null) return;
-    const delivery = streaming ? options.delivery : undefined;
+    // While the agent works, a message without `delivery` steers when the agent can steer,
+    // else it queues; an agent that takes neither cannot accept it now (an error, not a drop).
+    let delivery: PromptDelivery | undefined;
+    if (streaming) {
+      const supported = this.#client?.promptDelivery ?? [];
+      delivery =
+        options.delivery ??
+        (supported.includes("steer") ? "steer" : supported.includes("queue") ? "queue" : undefined);
+      if (delivery === undefined) {
+        this.#setState({
+          error: "The agent is still working and cannot take another message until it is done.",
+        });
+        return;
+      }
+    }
 
     const blocks: ContentBlock[] =
       typeof content === "string" ? [{ type: "text", text: content }] : content;

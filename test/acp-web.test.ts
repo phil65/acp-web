@@ -1713,7 +1713,7 @@ describe("prompt delivery in the BYOK agent and the session store", () => {
     expect(calls).toBe(3);
   });
 
-  test("AcpSessionStore shows pending messages, steers, queues, withdraws, and keeps pending on cancel", async () => {
+  test("AcpSessionStore shows pending messages, steers, queues, withdraws, steers by default, and keeps pending on cancel", async () => {
     const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent-v2.mjs");
     const bridge = await startAcpBridge({ agentCommand: process.execPath, agentArgs: [fixturePath], port: 0 });
     try {
@@ -1733,8 +1733,6 @@ describe("prompt delivery in the BYOK agent and the session store", () => {
       await firstStep;
       expect(store.getSnapshot().status).toBe("streaming");
 
-      // Without delivery a message is ignored while streaming
-      await store.send("ignored");
       const steer = store.send("use the helper", { delivery: "steer" });
       const queued = store.send("run the tests", { delivery: "queue" });
       const dropped = store.send("never mind", { delivery: "queue" });
@@ -1772,7 +1770,9 @@ describe("prompt delivery in the BYOK agent and the session store", () => {
       });
       const second = store.send("slow B");
       await firstStep2;
-      const steer2 = store.send("do this now", { delivery: "steer" });
+      // Without delivery a message sent while the agent works steers (the agent can steer)
+      const steer2 = store.send("do this now");
+      expect(store.getSnapshot().pending.map((p) => p.delivery)).toEqual(["steer"]);
       await store.cancel();
       expect(store.getSnapshot().pending.length).toBe(1);
       await Promise.all([second, steer2]);
