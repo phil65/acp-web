@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { AcpClient, createByokTransport, createWebSocketTransport } from "../dist/index.js";
 import { startAcpBridge } from "../dist/bridge.js";
+import { createStdioTransport } from "../dist/stdio.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
@@ -69,6 +70,22 @@ test("Node native: startAcpBridge + WebSocket roundtrip", async () => {
   } finally {
     await bridge.close();
   }
+});
+
+test("Node native: createStdioTransport roundtrip", async () => {
+  const fixture = resolve(__dirname, "fixtures/mock-stdio-agent-v2.mjs");
+  const transport = createStdioTransport({ command: process.execPath, args: [fixture] });
+  const client = new AcpClient(transport);
+  try {
+    const init = await client.initialize();
+    assert.equal(init.info.name, "mock-stdio-acp-v2");
+    const { sessionId } = await client.newSession();
+    const res = await client.prompt(sessionId, "hello stdio");
+    assert.equal(res.text, "v2 echo: hello stdio");
+  } finally {
+    client.dispose();
+  }
+  await transport.exited;
 });
 
 test("Node native: CLI --help exits cleanly", () => {

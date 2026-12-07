@@ -22,6 +22,7 @@ import {
   type SessionUpdate,
 } from "../src/index.js";
 import { buildAgentEnv, claudeApiKeyWarning, parseMcpCliSpec, startAcpBridge } from "../src/bridge.js";
+import { createStdioTransport } from "../src/stdio.js";
 import { VERSION } from "../src/version.js";
 
 function makeSseResponse(chunks: (object | "[DONE]")[]): Response {
@@ -916,6 +917,51 @@ describe("startAcpBridge + createWebSocketTransport", () => {
     } finally {
       await bridge.close();
     }
+  });
+
+  test("createStdioTransport speaks ACP v2 with a spawned agent, and reports its exit", async () => {
+    const fixturePath = resolve(import.meta.dir, "fixtures/mock-stdio-agent-v2.mjs");
+    const transport = createStdioTransport({ command: process.execPath, args: [fixturePath] });
+    const client = new AcpClient(transport);
+    const init = await client.initialize();
+    expect(init.protocolVersion).toBe(2);
+    expect(init.info.name).toBe("mock-stdio-acp-v2");
+    const sess = await client.newSession({ systemPrompt: "Design cleanly." });
+    expect(sess._meta?.receivedSystemPrompt).toEqual({ mode: "append", content: [{ type: "text", text: "Design cleanly." }] });
+    const turn = await client.prompt(sess.sessionId, "hello stdio");
+    expect(turn.text).toBe("v2 echo: hello stdio");
+    let closedWith: unknown = "open";
+    transport.onClose?.((reason) => {
+      closedWith = reason;
+    });
+    client.dispose();
+    expect(await transport.exited).toBeNull(); // SIGTERM
+    expect(closedWith).toBeUndefined();
+    expect(() => transport.send({ jsonrpc: "2.0", method: "x" })).toThrow("closed");
+  });
+
+  test("createStdioTransport: a missing executable rejects ready; ANTHROPIC_API_KEY for a Claude agent warns", async () => {
+    const missing = createStdioTransport({ command: "acp-web-no-such-agent" });
+    await expect(missing.ready).rejects.toThrow(/ENOENT|not found/);
+    const warnings: string[] = [];
+    const claude = createStdioTransport({
+      command: process.execPath,
+      args: ["-e", "", "claude-agent-acp"],
+      env: { ANTHROPIC_API_KEY: "x" },
+      onWarning: (w) => warnings.push(w),
+    });
+    expect(warnings[0]).toContain("ANTHROPIC_API_KEY is set");
+    await claude.exited;
+    const quiet: string[] = [];
+    const unset = createStdioTransport({
+      command: process.execPath,
+      args: ["-e", "", "claude-agent-acp"],
+      env: { ANTHROPIC_API_KEY: "x" },
+      unsetEnv: ["ANTHROPIC_API_KEY"],
+      onWarning: (w) => quiet.push(w),
+    });
+    expect(quiet).toEqual([]);
+    await unset.exited;
   });
 
   test("injects --mcp servers in v1 untagged stdio shape for v1 stdio agent (session/new and session/load)", async () => {

@@ -6,7 +6,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 
 1. **BYOK in the browser** (`createByokTransport`) — works on static HTML / GitHub Pages with OpenRouter, OpenAI, Anthropic, Gemini, or any OpenAI-compatible CORS API, speaking ACP v2 natively with multi-session history, SSE streaming, reasoning chunks, cancellation, and multi-step tool calling (including wiring any in-browser MCP handler like [`formcad`](https://github.com/phil65/formcad)'s `createMcpHandler()`).
 2. **Remote ACP HTTP/SSE servers** (`createHttpSseTransport`) — connects directly to Streamable HTTP ACP endpoints (like Contexter `/api/acp`).
-3. **Local stdio ACP agents** (`createWebSocketTransport` + `npx acp-web bridge`) — connects even a static HTTPS site to local agents (`claude-agent-acp`, `codex`, `gemini`, etc.) over loopback WebSocket with Origin validation, and exposes in-browser tools to them via **MCP over ACP** (`mcp/message`).
+3. **Local stdio ACP agents** (`createWebSocketTransport` + `npx acp-web bridge`, or `createStdioTransport` from Node.js / Bun) — connects even a static HTTPS site to local agents (`claude-agent-acp`, `codex`, `gemini`, etc.) over loopback WebSocket with Origin validation, and exposes in-browser tools to them via **MCP over ACP** (`mcp/message`).
 
 ```text
                        ┌─────────────────────────────────────────────┐
@@ -205,6 +205,40 @@ const bridge = await startAcpBridge({
 console.log("Bridge listening on", bridge.url);
 ```
 
+#### From Node.js or Bun without the bridge: `acp-web/stdio`
+
+A script talks to a local agent directly over stdio with `createStdioTransport`, and can serve it
+in-process MCP servers over ACP. For example an eval that lets Claude Code (on the Claude
+subscription login) build with an in-process tool server, with Claude Code's own tools, settings
+and system prompt turned off:
+
+```ts
+import { AcpClient, approveAllPermissions } from "acp-web";
+import { createStdioTransport } from "acp-web/stdio";
+
+const transport = createStdioTransport({
+  command: "claude-agent-acp",
+  unsetEnv: ["ANTHROPIC_API_KEY"], // the subscription login, not an API key
+  cwd: emptyDir,
+});
+const client = new AcpClient(transport, {
+  onPermissionRequest: approveAllPermissions,
+  mcpServers: { cad: createMcpHandler() }, // MCP over ACP: the agent calls back into this process
+});
+await client.initialize();
+const { sessionId, configOptions } = await client.newSession({
+  cwd: emptyDir,
+  systemPrompt: { mode: "override", content: [{ type: "text", text: instructions }] },
+  _meta: { claudeCode: { options: { tools: [], settingSources: [], strictMcpConfig: true } } },
+});
+await client.setConfigOption(sessionId, modelOptionId, "haiku");
+const turn = await client.prompt(sessionId, task);
+client.dispose(); // ends the agent process; `await transport.exited` for its exit code
+```
+
+The transport warns (`onWarning`, default `console.warn`) when `ANTHROPIC_API_KEY` would reach a
+Claude agent. Its types name no Node types, so a consumer needs no `@types/node`.
+
 #### Permissions
 
 Before a local agent runs a shell command or edits a file it sends `session/request_permission`
@@ -289,6 +323,7 @@ after the turn, steers go in between model requests (after the running tool call
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
+| `acp-web/stdio` | Node.js 20+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
 
 ## Development
 

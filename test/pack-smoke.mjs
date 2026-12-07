@@ -58,6 +58,7 @@ import {
 } from "acp-web";
 import { ByokAcpAgent } from "acp-web/byok";
 import { parseMcpCliSpec, startAcpBridge } from "acp-web/bridge";
+import { createStdioTransport } from "acp-web/stdio";
 
 export const check = {
   AcpClient,
@@ -69,6 +70,7 @@ export const check = {
   toolsFromMcpHandler,
   parseMcpCliSpec,
   startAcpBridge,
+  createStdioTransport,
 };
 export type U = SessionUpdate;
 export type P = ByokProvider;
