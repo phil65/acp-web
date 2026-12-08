@@ -1,2 +1,2 @@
 /** acp-web package version (kept equal to package.json by a test). */
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";

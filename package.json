@@ -1,6 +1,6 @@
 {
   "name": "acp-web",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Zero-dependency browser & web ACP client, in-browser BYOK-as-ACP agent shim, and local stdio-to-WebSocket ACP bridge",
   "license": "Apache-2.0",
   "repository": {
