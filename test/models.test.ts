@@ -227,7 +227,8 @@ describe("BYOK model discovery", () => {
   }
 
   const manyModels = Array.from({ length: 25 }, (_, i) => ({
-    id: `${i % 2 ? "openai" : "anthropic"}/model-${i}`,
+    // OpenRouter's "latest" aliases start with "~" and belong to their vendor's group.
+    id: `${i === 24 ? "~" : ""}${i % 2 ? "openai" : "anthropic"}/model-${i}`,
     name: `Model ${i}`,
     architecture: { output_modalities: ["text"] },
   }));

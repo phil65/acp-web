@@ -1806,9 +1806,11 @@ export function createByokTransport(options: ByokAcpAgentOptions): ByokAcpTransp
 function groupModelChoices(
   choices: SessionConfigSelectOption[],
 ): SessionConfigSelectOption[] | SessionConfigSelectGroup[] {
+  // OpenRouter's "latest" aliases (`~google/gemini-…-latest`) go with their vendor.
   const vendorOf = (id: string) => {
-    const slash = id.indexOf("/");
-    return slash > 0 ? id.slice(0, slash) : "";
+    const bare = id.replace(/^~/, "");
+    const slash = bare.indexOf("/");
+    return slash > 0 ? bare.slice(0, slash) : "";
   };
   if (choices.length <= GROUP_MODELS_ABOVE || !choices.some((c) => vendorOf(c.value))) {
     return choices;
