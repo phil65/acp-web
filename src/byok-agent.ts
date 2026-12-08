@@ -545,7 +545,8 @@ export class ByokAcpAgent {
         description: "How much the model reasons before answering (more is slower and costs more).",
         category: "thought_level",
         type: "select",
-        currentValue: session.effort ?? "default",
+        // A stored level the model no longer lists shows (and is sent) as the default.
+        currentValue: session.effort && efforts.includes(session.effort) ? session.effort : "default",
         options: [
           { value: "default", name: fallback ? `Default (${fallback})` : "Default" },
           ...efforts.map((e) => ({ value: e, name: e })),
@@ -587,7 +588,9 @@ export class ByokAcpAgent {
           cwd: snap.cwd ?? "/",
           title: snap.title,
           model: snap.model ?? this.#defaultModel,
-          ...(typeof snap.effort === "string" ? { effort: snap.effort } : {}),
+          ...(typeof snap.effort === "string" && snap.effort && snap.effort !== "default"
+            ? { effort: snap.effort }
+            : {}),
           systemPrompt: snap.systemPrompt,
           busy: false,
           steers: [],
@@ -811,8 +814,10 @@ export class ByokAcpAgent {
         }
         if (isModel) {
           session.model = p.value as string;
-          // An effort the new model doesn't take goes back to the model's default.
-          if (session.effort && !this.#effortsOf(session.model)?.includes(session.effort)) {
+          // An effort the new model doesn't take goes back to the model's default (only when its
+          // levels are known: before the list arrives the pick is kept, and sent once they are).
+          const efforts = this.#effortsOf(session.model);
+          if (session.effort && efforts && !efforts.includes(session.effort)) {
             session.effort = undefined;
           }
         }

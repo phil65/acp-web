@@ -201,7 +201,7 @@ const NON_CHAT_ID = /(embed|rerank|tts|whisper|transcri|dall-e|moderation|realti
  */
 export function isChatModel(model: ModelInfo): boolean {
   // OpenRouter lists batch-only variants (`…:batch`) that chat/completions refuses.
-  if (model.endpoints) return model.endpoints.some((e) => e.endsWith("/chat/completions"));
+  if (model.endpoints && !model.endpoints.some((e) => e.endsWith("/chat/completions"))) return false;
   if (model.outputModalities) return model.outputModalities.includes("text");
   if (model.type && NON_CHAT_TYPES.has(model.type)) return false;
   if (model.supportedMethods) return model.supportedMethods.includes("generateContent");

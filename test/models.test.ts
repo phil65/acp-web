@@ -129,6 +129,8 @@ describe("isChatModel", () => {
     expect(keep(OPENROUTER_ENTRY)).toBe(true);
     expect(keep({ ...OPENROUTER_ENTRY, endpoints: ["/api/v1/chat/completions", "/api/v1/messages"] })).toBe(true);
     expect(keep({ ...OPENROUTER_ENTRY, id: "openai/gpt-x:batch", endpoints: ["/api/v1/batches"] })).toBe(false);
+    // Image models are served over chat/completions too: the endpoint alone doesn't make a chat model.
+    expect(keep({ ...OPENROUTER_IMAGE_ONLY, endpoints: ["/api/v1/chat/completions"] })).toBe(false);
     expect(keep(OPENROUTER_IMAGE_ONLY)).toBe(false);
     expect(keep(VERCEL_ENTRY)).toBe(true);
     expect(keep(VERCEL_EMBEDDING)).toBe(false);
@@ -478,7 +480,7 @@ describe("BYOK Effort option (OpenRouter's reasoning levels)", () => {
     return options?.find((o) => o.configId === id);
   }
 
-  test("shown for a model with levels, sent as reasoning.effort, reset by a model without", async () => {
+  test("shown for a model with levels, sent as reasoning.effort, not sent for a model without", async () => {
     const { client, bodies } = setup();
     using _ = client;
     await client.initialize();
@@ -516,9 +518,9 @@ describe("BYOK Effort option (OpenRouter's reasoning levels)", () => {
     expect(option(plain.configOptions, "effort")).toBeUndefined();
     await client.prompt(session.sessionId, "plain");
     expect(bodies[2]?.reasoning).toBeUndefined();
-    // Back to the reasoning model: the effort was reset to the model's default.
+    // A model without levels doesn't get it sent, but the pick is kept for the way back.
     const back = await client.setConfigOption(session.sessionId, "model", "openai/gpt-5");
-    expect(option(back.configOptions, "effort")?.currentValue).toBe("default");
+    expect(option(back.configOptions, "effort")?.currentValue).toBe("high");
   });
 
   test("not offered over the Anthropic or Gemini wire (their fields differ)", async () => {
