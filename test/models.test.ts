@@ -1,0 +1,328 @@
+import { describe, expect, test } from "bun:test";
+import {
+  AcpClient,
+  createByokTransport,
+  describeModel,
+  fetchModelList,
+  isChatModel,
+  parseModelList,
+  type FetchLike,
+  type SessionConfigOption,
+  type SessionUpdate,
+} from "../src/index.js";
+
+// Trimmed entries in the shapes the live APIs return (checked 2026-12-08).
+const OPENROUTER_ENTRY = {
+  id: "anthropic/claude-sonnet-4",
+  canonical_slug: "anthropic/claude-sonnet-4-20250514",
+  name: "Anthropic: Claude Sonnet 4",
+  description: "Balanced model.",
+  context_length: 200000,
+  architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+  pricing: { prompt: "0.000003", completion: "0.000015" },
+  top_provider: { context_length: 200000, max_completion_tokens: 64000 },
+  supported_parameters: ["tools", "reasoning"],
+};
+const OPENROUTER_AUTO = {
+  id: "openrouter/auto",
+  name: "Auto Router",
+  architecture: { output_modalities: ["text"] },
+  pricing: { prompt: "-1", completion: "-1" },
+};
+const OPENROUTER_IMAGE_ONLY = {
+  id: "black-forest-labs/flux",
+  architecture: { output_modalities: ["image"] },
+};
+const VERCEL_ENTRY = {
+  id: "alibaba/qwen-3-14b",
+  object: "model",
+  owned_by: "alibaba",
+  name: "Qwen3-14B",
+  context_window: 40960,
+  max_tokens: 16384,
+  type: "language",
+  modalities: { input: ["text"], output: ["text"] },
+  pricing: { input: "0.00000012", output: "0.00000024" },
+};
+const VERCEL_EMBEDDING = { id: "openai/text-embedding-3-small", type: "embedding" };
+
+describe("parseModelList", () => {
+  test("reads OpenRouter's fields", () => {
+    const [m] = parseModelList({ data: [OPENROUTER_ENTRY] });
+    expect(m).toEqual({
+      id: "anthropic/claude-sonnet-4",
+      name: "Anthropic: Claude Sonnet 4",
+      description: "Balanced model.",
+      contextLength: 200000,
+      maxOutputTokens: 64000,
+      inputModalities: ["text", "image"],
+      outputModalities: ["text"],
+      pricing: { prompt: 0.000003, completion: 0.000015 },
+    });
+  });
+
+  test("reads Vercel AI Gateway's spellings of the same facts", () => {
+    const [m] = parseModelList({ object: "list", data: [VERCEL_ENTRY] });
+    expect(m).toEqual({
+      id: "alibaba/qwen-3-14b",
+      name: "Qwen3-14B",
+      contextLength: 40960,
+      maxOutputTokens: 16384,
+      inputModalities: ["text"],
+      outputModalities: ["text"],
+      pricing: { prompt: 0.00000012, completion: 0.00000024 },
+      type: "language",
+    });
+  });
+
+  test("plain OpenAI gives ids only; Anthropic display_name; Gemini models/ names", () => {
+    expect(parseModelList({ data: [{ id: "gpt-4.1", object: "model", owned_by: "system" }] })).toEqual([
+      { id: "gpt-4.1" },
+    ]);
+    expect(
+      parseModelList({ data: [{ id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", type: "model" }] }),
+    ).toEqual([{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", type: "model" }]);
+    expect(
+      parseModelList({
+        models: [
+          {
+            name: "models/gemini-2.5-pro",
+            displayName: "Gemini 2.5 Pro",
+            inputTokenLimit: 1048576,
+            outputTokenLimit: 65536,
+            supportedGenerationMethods: ["generateContent", "countTokens"],
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        id: "gemini-2.5-pro",
+        name: "Gemini 2.5 Pro",
+        contextLength: 1048576,
+        maxOutputTokens: 65536,
+        supportedMethods: ["generateContent", "countTokens"],
+      },
+    ]);
+  });
+
+  test("skips entries without an id, duplicates and negative (variable) prices", () => {
+    const models = parseModelList({ data: [OPENROUTER_AUTO, { name: "" }, 3, OPENROUTER_AUTO] });
+    expect(models).toEqual([{ id: "openrouter/auto", name: "Auto Router", outputModalities: ["text"] }]);
+    expect(parseModelList("nope")).toEqual([]);
+  });
+});
+
+describe("isChatModel", () => {
+  test("uses what the list says, and the id only when it says nothing", () => {
+    const keep = (entry: object) => isChatModel(parseModelList([entry])[0]!);
+    expect(keep(OPENROUTER_ENTRY)).toBe(true);
+    expect(keep(OPENROUTER_IMAGE_ONLY)).toBe(false);
+    expect(keep(VERCEL_ENTRY)).toBe(true);
+    expect(keep(VERCEL_EMBEDDING)).toBe(false);
+    expect(keep({ name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"] })).toBe(false);
+    expect(keep({ id: "gpt-4.1" })).toBe(true);
+    expect(keep({ id: "text-embedding-3-large" })).toBe(false);
+    expect(keep({ id: "whisper-1" })).toBe(false);
+    expect(keep({ id: "gpt-image-1" })).toBe(false);
+    expect(keep({ id: "nomic-embed-text:latest" })).toBe(false);
+    expect(keep({ id: "qwen2.5-coder:14b" })).toBe(true);
+  });
+});
+
+test("describeModel: context and price per 1M tokens", () => {
+  const [m] = parseModelList([OPENROUTER_ENTRY]);
+  expect(describeModel(m!)).toBe("200K context · $3 / $15 per 1M tokens");
+  expect(describeModel({ id: "x", contextLength: 1048576, pricing: { prompt: 0, completion: 0 } })).toBe(
+    "1M context · free",
+  );
+  expect(describeModel({ id: "x" })).toBeUndefined();
+});
+
+describe("fetchModelList", () => {
+  function recordingFetch(body: unknown) {
+    const calls: { url: string; headers: Record<string, string> }[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      calls.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string> });
+      return new Response(JSON.stringify(body), { status: 200 });
+    };
+    return { calls, fetch };
+  }
+
+  test("OpenAI-compatible: GET {baseUrl}/models, Bearer only with a key", async () => {
+    const { calls, fetch } = recordingFetch({ data: [VERCEL_ENTRY] });
+    const models = await fetchModelList({ baseUrl: "https://ai-gateway.vercel.sh/v1/", fetch });
+    expect(models.map((m) => m.id)).toEqual(["alibaba/qwen-3-14b"]);
+    expect(calls[0]?.url).toBe("https://ai-gateway.vercel.sh/v1/models");
+    expect(calls[0]?.headers.authorization).toBeUndefined();
+    await fetchModelList({ baseUrl: "https://api.openai.com/v1", apiKey: "sk", fetch });
+    expect(calls[1]?.headers.authorization).toBe("Bearer sk");
+  });
+
+  test("Anthropic and Gemini get their own auth headers", async () => {
+    const { calls, fetch } = recordingFetch({ data: [] });
+    await fetchModelList({ baseUrl: "https://api.anthropic.com/v1", apiKey: "a", protocol: "anthropic", fetch });
+    expect(calls[0]?.url).toBe("https://api.anthropic.com/v1/models?limit=1000");
+    expect(calls[0]?.headers["x-api-key"]).toBe("a");
+    expect(calls[0]?.headers["anthropic-dangerous-direct-browser-access"]).toBe("true");
+    await fetchModelList({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      apiKey: "g",
+      protocol: "gemini",
+      fetch,
+    });
+    expect(calls[1]?.url).toBe("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
+    expect(calls[1]?.headers["x-goog-api-key"]).toBe("g");
+  });
+
+  test("a failed request rejects", async () => {
+    const fetch: FetchLike = async () => new Response("no", { status: 401 });
+    await expect(fetchModelList({ baseUrl: "https://x.invalid/v1", fetch })).rejects.toThrow("401");
+  });
+});
+
+describe("BYOK model discovery", () => {
+  function modelOption(options: SessionConfigOption[] | undefined) {
+    const opt = options?.find((o) => o.configId === "model");
+    if (!opt || opt.type !== "select") throw new Error("no model option");
+    return opt;
+  }
+
+  function flatValues(opt: ReturnType<typeof modelOption>): string[] {
+    return opt.options.flatMap((o) => ("options" in o ? o.options.map((c) => c.value) : [o.value]));
+  }
+
+  function nextConfigUpdate(client: AcpClient): Promise<SessionConfigOption[]> {
+    return new Promise((resolve) => {
+      const off = client.onUpdate(({ update }: { update: SessionUpdate }) => {
+        if (update.sessionUpdate === "config_option_update") {
+          off();
+          resolve(update.configOptions);
+        }
+      });
+    });
+  }
+
+  const manyModels = Array.from({ length: 25 }, (_, i) => ({
+    id: `${i % 2 ? "openai" : "anthropic"}/model-${i}`,
+    name: `Model ${i}`,
+    architecture: { output_modalities: ["text"] },
+  }));
+
+  test("the session starts with availableModels; the provider's list follows as an update, grouped", async () => {
+    const urls: string[] = [];
+    const fetch: FetchLike = async (url) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({ data: [...manyModels, OPENROUTER_IMAGE_ONLY, OPENROUTER_ENTRY] }));
+    };
+    using client = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        model: "anthropic/claude-sonnet-4",
+        availableModels: [{ id: "anthropic/claude-sonnet-4", name: "Sonnet (preset)" }],
+        fetch,
+      }),
+    );
+    await client.initialize();
+    const updated = nextConfigUpdate(client);
+    const session = await client.newSession({});
+    expect(flatValues(modelOption(session.configOptions))).toEqual(["anthropic/claude-sonnet-4"]);
+
+    const opt = modelOption(await updated);
+    expect(urls).toEqual(["https://openrouter.ai/api/v1/models"]);
+    expect(opt.currentValue).toBe("anthropic/claude-sonnet-4");
+    const groups = opt.options as { groupId: string; options: { value: string; description?: string }[] }[];
+    expect(groups.map((g) => g.groupId)).toEqual(["anthropic", "openai"]);
+    const values = flatValues(opt);
+    expect(values).toHaveLength(26); // 25 + Sonnet; the image-only model is filtered out
+    expect(values).not.toContain("black-forest-labs/flux");
+    const sonnet = groups[0]!.options.find((o) => o.value === "anthropic/claude-sonnet-4");
+    expect(sonnet?.description).toBe("200K context · $3 / $15 per 1M tokens\n\nBalanced model.");
+
+    // Picking a discovered model works like any other choice.
+    const res = await client.setConfigOption(session.sessionId, "model", "openai/model-1");
+    expect(modelOption(res.configOptions).currentValue).toBe("openai/model-1");
+  });
+
+  test("a list that fails to load leaves availableModels, without an update", async () => {
+    let updates = 0;
+    const fetch: FetchLike = async () => new Response("unauthorized", { status: 401 });
+    using client = new AcpClient(
+      createByokTransport({ apiKey: "", model: "gpt-4.1", availableModels: [{ id: "gpt-4.1" }, { id: "o3" }], fetch }),
+    );
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "config_option_update") updates++;
+    });
+    await client.initialize();
+    const session = await client.newSession({});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(flatValues(modelOption(session.configOptions))).toEqual(["gpt-4.1", "o3"]);
+    expect(updates).toBe(0);
+  });
+
+  test("a loaded list is cached in storage and used at once by the next agent", async () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+    };
+    let fetches = 0;
+    const fetch: FetchLike = async () => {
+      fetches++;
+      return new Response(JSON.stringify({ data: [VERCEL_ENTRY, OPENROUTER_ENTRY] }));
+    };
+    const opts = { apiKey: "k", model: "alibaba/qwen-3-14b", baseUrl: "https://ai-gateway.vercel.sh/v1", storage, fetch };
+    {
+      using client = new AcpClient(createByokTransport(opts));
+      await client.initialize();
+      const updated = nextConfigUpdate(client);
+      await client.newSession({});
+      await updated;
+    }
+    using client = new AcpClient(createByokTransport(opts));
+    await client.initialize();
+    const session = await client.newSession({});
+    expect(flatValues(modelOption(session.configOptions))).toEqual([
+      "alibaba/qwen-3-14b",
+      "anthropic/claude-sonnet-4",
+    ]);
+    expect(fetches).toBe(1);
+  });
+
+  test("discoverModels takes your own source; false turns discovery off", async () => {
+    using custom = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        model: "a",
+        fetch: async () => {
+          throw new Error("not used");
+        },
+        discoverModels: async ({ baseUrl }) => [{ id: "a" }, { id: "b", name: `from ${baseUrl}` }],
+      }),
+    );
+    await custom.initialize();
+    const updated = nextConfigUpdate(custom);
+    await custom.newSession({});
+    const opt = modelOption(await updated);
+    expect(opt.options).toEqual([
+      { value: "a", name: "a" },
+      { value: "b", name: "from https://openrouter.ai/api/v1" },
+    ]);
+
+    let fetches = 0;
+    using off = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        model: "a",
+        discoverModels: false,
+        fetch: async () => {
+          fetches++;
+          return new Response("{}");
+        },
+      }),
+    );
+    await off.initialize();
+    await off.newSession({});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetches).toBe(0);
+  });
+});

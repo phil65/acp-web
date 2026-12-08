@@ -36,6 +36,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Spec MCP over ACP (`mcpServers` / `mcp/message`)** — pass client-side `McpHandlerLike` servers to `new AcpClient(transport, { mcpServers })`. Each gets a unique `serverId` and is automatically declared as `{ type: "acp", name, serverId }` on `session/new` and `session/resume` whenever the agent advertises `capabilities.session.mcp.acp` (or v1 `mcpCapabilities.acp`). Incoming `mcp/message` requests return `{ result }` or `{ error }` per `MessageMcpResponse`; incoming notifications are forwarded without replying.
 - **Capability-gated `systemPrompt` & `_meta` passthrough** — pass `systemPrompt` (a plain string wrapped as `{ mode: "append", content: [{ type: "text", text }] }`, or a full v2 `SystemPrompt`) to `newSession()` / `resumeSession()`; it is sent only when the agent advertises `capabilities.session.systemPrompt`. Pass `_meta` directly for agent-specific options such as Claude Code's `{ claudeCode: { options: { tools: [], strictMcpConfig: true } } }`.
 - **In-browser `ByokAcpAgent`** — speaks ACP v2 natively over an in-memory transport with native browser CORS adapters for **OpenRouter / OpenAI / Ollama**, **Anthropic** (`provider: "anthropic"`, using `anthropic-dangerous-direct-browser-access`), and **Google Gemini** (`provider: "gemini"`): SSE streaming, reasoning/thinking chunks, multi-step tool loops, vision attachments (automatically forwarding tool-returned PNGs to vision models), `AbortController` cancellation, `session/resume` with `replayFrom`, and optional `localStorage` persistence.
+- **Model lists without provider upkeep** — the BYOK agent's Model option fills itself from the provider's `GET /models` (OpenAI's shape; OpenRouter's fields, plus the other spellings of Vercel AI Gateway, Anthropic and Gemini), with context size and prices where the list has them. `fetchModelList` / `parseModelList` / `isChatModel` are exported for your own pickers.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
 - **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency, React StrictMode-safe).
@@ -96,6 +97,24 @@ const turn = await client.prompt(sessionId, "What time is it?", {
 });
 
 console.log(turn.messageId, turn.text, turn.usage);
+```
+
+#### The Model option: the provider's own list
+
+Every BYOK session has a `model` config option (`configOptions`, change it with `client.setConfigOption(sessionId, "model", id)`). Its choices are the provider's own list, `GET ${baseUrl}/models`, loaded in the background when the first session starts: the session starts with `availableModels` and gets a `config_option_update` once the list arrives. If it can't be loaded (offline, no key, CORS), `availableModels` stays.
+
+The list is read without code per provider: OpenAI's shape (`{ data: [{ id }] }`) with OpenRouter's fields (`name`, `description`, `context_length`, `pricing`, `architecture.output_modalities`) and the other spellings of the same facts (Vercel AI Gateway's `context_window` / `modalities` / `type`, Anthropic's `display_name`, Gemini's `models/…` names). What a list doesn't have is left out: plain OpenAI gives ids, OpenRouter context size and prices (shown in the option's description). Models that don't output text are filtered out, and lists above 20 models are grouped by vendor prefix (`anthropic/…`). With `storage`, a loaded list is reused for 24 hours.
+
+```ts
+createByokTransport({
+  apiKey,
+  model: "anthropic/claude-sonnet-4",
+  availableModels: [{ id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" }], // until the list is there
+  // discoverModels: true (default) | false (availableModels only) | your own source:
+  discoverModels: async ({ baseUrl, apiKey, fetch }) => [{ id: "my-model", name: "My model" }],
+  modelFilter: (m) => !m.id.endsWith(":free"), // default: isChatModel
+  modelListTtlMs: 60 * 60 * 1000,
+});
 ```
 
 ### 2. Wire an In-Browser MCP Handler to BYOK or an External Agent (MCP over ACP)

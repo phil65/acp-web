@@ -20,6 +20,8 @@ import {
   type ResumeSessionRequest,
   type ResumeSessionResponse,
   type SessionConfigOption,
+  type SessionConfigSelectGroup,
+  type SessionConfigSelectOption,
   type SessionUpdate,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
@@ -27,6 +29,13 @@ import {
   type SystemPrompt,
   type Usage,
 } from "./protocol.js";
+import {
+  describeModel,
+  fetchModelList,
+  isChatModel,
+  type ModelInfo,
+  type ModelSource,
+} from "./models.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
 
@@ -139,11 +148,12 @@ export interface ByokSessionStorage {
   removeItem?(key: string): void;
 }
 
-export interface ByokModelOption {
-  id: string;
-  name?: string;
-  description?: string;
-}
+/** A model offered in the session's Model option (`id` is sent as `model`). */
+export type ByokModelOption = ModelInfo;
+
+/** Above this many models the Model option groups them by the vendor prefix of their id (`anthropic/…`). */
+const GROUP_MODELS_ABOVE = 20;
+const DEFAULT_MODEL_LIST_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type ByokProvider = "openai" | "anthropic" | "gemini";
 
@@ -172,8 +182,22 @@ export interface ByokAcpAgentOptions {
   tools?: AcpToolDefinition[];
   /** MCP handlers (e.g. `formcad/mcp` `createMcpHandler()`) whose tools are auto-discovered and wired into the agent. */
   mcpHandlers?: McpHandlerLike[];
-  /** Optional selectable models exposed as ACP `configOptions` (`id: "model"`). */
+  /**
+   * Models offered in the session's Model option (ACP `configOptions`, `configId: "model"`): shown
+   * until the provider's own list arrives (`discoverModels`), and kept when it can't be loaded.
+   */
   availableModels?: ByokModelOption[];
+  /**
+   * Where the Model option's choices come from. `true` (default): the provider's list,
+   * `${baseUrl}/models` (see `fetchModelList`), loaded in the background when the first session
+   * starts; sessions get a `config_option_update` when it arrives. `false`: `availableModels` only.
+   * A function: your own source, for an API whose list has another shape.
+   */
+  discoverModels?: boolean | ModelSource;
+  /** Which of the provider's models to offer. Default: `isChatModel` (models that output text). */
+  modelFilter?: (model: ModelInfo) => boolean;
+  /** How long a loaded model list is reused, in `storage` when given. Default 24 hours. */
+  modelListTtlMs?: number;
   /** Maximum tool-calling loop iterations per prompt turn. Defaults to `12`. */
   maxSteps?: number;
   /** Optional sampling temperature. */
@@ -242,6 +266,12 @@ export class ByokAcpAgent {
   readonly #inlineTools: AcpToolDefinition[];
   readonly #mcpHandlers: McpHandlerLike[];
   readonly #availableModels: ByokModelOption[];
+  readonly #modelSource: ModelSource | null;
+  readonly #modelFilter: (model: ModelInfo) => boolean;
+  readonly #modelListTtlMs: number;
+  /** The provider's list (unfiltered), once loaded. */
+  #discoveredModels: ModelInfo[] | null = null;
+  #modelDiscovery: Promise<void> | null = null;
   readonly #maxSteps: number;
   readonly #temperature?: number;
   readonly #maxTokens?: number;
@@ -280,6 +310,11 @@ export class ByokAcpAgent {
     this.#inlineTools = [...(options.tools ?? [])];
     this.#mcpHandlers = [...(options.mcpHandlers ?? [])];
     this.#availableModels = options.availableModels ?? [];
+    const discover = options.discoverModels ?? true;
+    this.#modelSource =
+      typeof discover === "function" ? discover : discover ? (o) => fetchModelList(o) : null;
+    this.#modelFilter = options.modelFilter ?? isChatModel;
+    this.#modelListTtlMs = options.modelListTtlMs ?? DEFAULT_MODEL_LIST_TTL_MS;
     this.#maxSteps = Math.max(1, options.maxSteps ?? 12);
     this.#temperature = options.temperature;
     this.#maxTokens = options.maxTokens;
@@ -294,6 +329,8 @@ export class ByokAcpAgent {
   /** Updates the BYOK API key at runtime (e.g. when the user enters or rotates their key in UI settings). */
   setApiKey(apiKey: string): void {
     this.#apiKey = apiKey;
+    // A list that failed (e.g. a missing key) is tried again with the new key.
+    if (!this.#discoveredModels) this.#modelDiscovery = null;
   }
 
   /** Updates the default model used for newly created sessions. */
@@ -360,17 +397,84 @@ export class ByokAcpAgent {
     });
   }
 
+  get #modelListCacheKey(): string {
+    return `${this.#storageKey}:models`;
+  }
+
+  /**
+   * Starts loading the provider's model list once (a fresh cached list is used at once). When it
+   * arrives, every session gets the new Model option; when it fails, `availableModels` stays.
+   */
+  #ensureModelDiscovery(): void {
+    if (!this.#modelSource || this.#discoveredModels || this.#modelDiscovery) return;
+    const cached = this.#readCachedModelList();
+    if (cached) {
+      this.#discoveredModels = cached;
+      return;
+    }
+    const source = this.#modelSource;
+    this.#modelDiscovery = source({
+      baseUrl: this.#baseUrl,
+      apiKey: this.#apiKey,
+      protocol: this.#provider,
+      headers: this.#headers,
+      fetch: this.#fetch,
+    }).then(
+      (models) => {
+        if (models.length === 0) return;
+        this.#discoveredModels = models;
+        this.#writeCachedModelList(models);
+        for (const session of this.#sessions.values()) {
+          this.#emitUpdate(session.sessionId, {
+            sessionUpdate: "config_option_update",
+            configOptions: this.#buildConfigOptions(session),
+          });
+        }
+      },
+      () => {
+        // No list (offline, no key, another shape): `availableModels` stays.
+      },
+    );
+  }
+
+  #readCachedModelList(): ModelInfo[] | null {
+    if (!this.#storage) return null;
+    try {
+      const raw = this.#storage.getItem(this.#modelListCacheKey);
+      if (!raw) return null;
+      const cached = JSON.parse(raw) as { baseUrl?: string; fetchedAt?: number; models?: ModelInfo[] };
+      const fresh =
+        cached.baseUrl === this.#baseUrl &&
+        typeof cached.fetchedAt === "number" &&
+        Date.now() - cached.fetchedAt < this.#modelListTtlMs;
+      return fresh && Array.isArray(cached.models) && cached.models.length > 0 ? cached.models : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #writeCachedModelList(models: ModelInfo[]): void {
+    if (!this.#storage) return;
+    try {
+      this.#storage.setItem(
+        this.#modelListCacheKey,
+        JSON.stringify({ baseUrl: this.#baseUrl, fetchedAt: Date.now(), models }),
+      );
+    } catch {
+      // Ignore quota errors: the list is loaded again next time
+    }
+  }
+
   #buildConfigOptions(session: ByokSessionState): SessionConfigOption[] {
-    const options =
-      this.#availableModels.length > 0
-        ? this.#availableModels.map((m) => ({
-            value: m.id,
-            name: m.name ?? m.id,
-            ...(m.description !== undefined ? { description: m.description } : {}),
-          }))
-        : [{ value: session.model, name: session.model }];
-    if (!options.some((o) => o.value === session.model)) {
-      options.unshift({ value: session.model, name: session.model });
+    this.#ensureModelDiscovery();
+    const discovered = this.#discoveredModels?.filter(this.#modelFilter);
+    const models = discovered && discovered.length > 0 ? discovered : this.#availableModels;
+    const choices: SessionConfigSelectOption[] = models.map((m) => {
+      const description = [describeModel(m), m.description].filter(Boolean).join("\n\n");
+      return { value: m.id, name: m.name ?? m.id, ...(description ? { description } : {}) };
+    });
+    if (!choices.some((o) => o.value === session.model)) {
+      choices.unshift({ value: session.model, name: session.model });
     }
     return [
       {
@@ -379,7 +483,7 @@ export class ByokAcpAgent {
         category: "model",
         type: "select",
         currentValue: session.model,
-        options,
+        options: groupModelChoices(choices),
       },
     ];
   }
@@ -1665,6 +1769,29 @@ export function createByokTransport(options: ByokAcpAgentOptions): ByokAcpTransp
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
+
+/**
+ * A long list (OpenRouter has hundreds) grouped by the vendor prefix of the ids
+ * (`anthropic/claude-…` under "anthropic"), groups sorted by name, models in the API's order.
+ */
+function groupModelChoices(
+  choices: SessionConfigSelectOption[],
+): SessionConfigSelectOption[] | SessionConfigSelectGroup[] {
+  if (choices.length <= GROUP_MODELS_ABOVE || !choices.some((c) => c.value.includes("/"))) {
+    return choices;
+  }
+  const groups = new Map<string, SessionConfigSelectOption[]>();
+  for (const choice of choices) {
+    const slash = choice.value.indexOf("/");
+    const vendor = slash > 0 ? choice.value.slice(0, slash) : "";
+    let group = groups.get(vendor);
+    if (!group) groups.set(vendor, (group = []));
+    group.push(choice);
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)))
+    .map(([vendor, options]) => ({ groupId: vendor || "other", name: vendor || "Other", options }));
+}
 
 function resolveSessionSystemPrompt(
   defaultPrompt: string | undefined,

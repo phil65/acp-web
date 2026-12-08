@@ -66,6 +66,7 @@ describe("ByokAcpAgent + AcpClient (ACP v2 native)", () => {
     };
 
     const transport = createByokTransport({
+      discoverModels: false,
       apiKey: "test-key",
       model: "anthropic/claude-sonnet-4",
       systemPrompt: "You are a CAD assistant.",
@@ -129,6 +130,7 @@ describe("ByokAcpAgent + AcpClient (ACP v2 native)", () => {
       new Response("Upstream overloaded", { status: 503, statusText: "Service Unavailable" });
 
     const transport = createByokTransport({
+      discoverModels: false,
       apiKey: "test-key",
       model: "openai/gpt-4.1",
       fetch: mockFetch,
@@ -242,6 +244,7 @@ describe("ByokAcpAgent + AcpClient (ACP v2 native)", () => {
     expect(standalone[0]!.name).toBe("render_preview");
 
     const transport = createByokTransport({
+      discoverModels: false,
       apiKey: "test-key",
       model: "openai/gpt-4.1",
       mcpHandlers: [mockFormcadMcp],
@@ -283,6 +286,7 @@ describe("ByokAcpAgent + AcpClient (ACP v2 native)", () => {
     };
 
     const transport = createByokTransport({
+      discoverModels: false,
       apiKey: "test-key",
       model: "openai/gpt-4.1",
       fetch: mockFetch,
@@ -314,14 +318,14 @@ describe("ByokAcpAgent + AcpClient (ACP v2 native)", () => {
         "[DONE]",
       ]);
 
-    const t1 = createByokTransport({ apiKey: "k", model: "m1", storage, fetch: mockFetch });
+    const t1 = createByokTransport({ discoverModels: false, apiKey: "k", model: "m1", storage, fetch: mockFetch });
     const c1 = new AcpClient(t1);
     await c1.initialize();
     const { sessionId } = await c1.newSession();
     await c1.prompt(sessionId, "Remember me");
     c1.dispose();
 
-    const t2 = createByokTransport({ apiKey: "k", model: "m1", storage, fetch: mockFetch });
+    const t2 = createByokTransport({ discoverModels: false, apiKey: "k", model: "m1", storage, fetch: mockFetch });
     const c2 = new AcpClient(t2);
     await c2.initialize();
     const listed = await c2.listSessions();
@@ -618,6 +622,7 @@ describe("ACP v2 MCP over ACP & capability gating", () => {
     };
 
     const transport = createByokTransport({
+      discoverModels: false,
       apiKey: "k",
       model: "m",
       systemPrompt: "Default prompt",
@@ -1045,6 +1050,7 @@ describe("Native Anthropic & Gemini CORS providers", () => {
     };
 
     const transport = createByokTransport({
+      discoverModels: false,
       provider: "anthropic",
       apiKey: "sk-ant-test",
       model: "claude-sonnet-4-20250514",
@@ -1132,6 +1138,7 @@ describe("Native Anthropic & Gemini CORS providers", () => {
     };
 
     const transport = createByokTransport({
+      discoverModels: false,
       provider: "gemini",
       apiKey: "AIza-test",
       model: "gemini-2.5-pro",
@@ -1195,6 +1202,7 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
     using store = new AcpSessionStore({
       createTransport: () =>
         createByokTransport({
+          discoverModels: false,
           apiKey: "k",
           model: "m1",
           availableModels: [{ id: "m1" }, { id: "m2" }],
@@ -1284,6 +1292,7 @@ describe("review fixes", () => {
     let sessionId = "";
     let client!: AcpClient;
     const transport = createByokTransport({
+      discoverModels: false,
       apiKey: "k",
       model: "m",
       fetch: mockFetch,
@@ -1672,6 +1681,7 @@ describe("prompt delivery in the BYOK agent and the session store", () => {
       return textReply("Using the helper.");
     };
     const transport = createByokTransport({
+      discoverModels: false,
       apiKey: "k",
       model: "m",
       fetch: mockFetch,
@@ -1739,7 +1749,7 @@ describe("prompt delivery in the BYOK agent and the session store", () => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { messages: { content: string }[] };
       return textReply(`echo ${body.messages.at(-1)!.content}`);
     };
-    using client = new AcpClient(createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }));
+    using client = new AcpClient(createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }));
     await client.initialize();
     const { sessionId } = await client.newSession();
 
@@ -1875,7 +1885,7 @@ describe("prompt delivery review fixes", () => {
     let calls = 0;
     const mockFetch: FetchLike = (url, init) => (++calls === 1 ? hangingFetch(String(url), init) : Promise.resolve(textReply("fine")));
     using store = new AcpSessionStore({
-      createTransport: () => createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }),
+      createTransport: () => createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }),
     });
     const stale = store.send("hangs");
     await waitFor(() => calls === 1);
@@ -1923,7 +1933,7 @@ describe("prompt delivery review fixes", () => {
       return textReply("ok");
     };
     using store = new AcpSessionStore({
-      createTransport: () => createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }),
+      createTransport: () => createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }),
     });
     const stale = store.send("old");
     store.reset();
@@ -1942,7 +1952,7 @@ describe("prompt delivery review fixes", () => {
       calls++;
       return hangingFetch(String(url), init);
     };
-    using client = new AcpClient(createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }));
+    using client = new AcpClient(createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }));
     await client.initialize();
     const { sessionId } = await client.newSession();
     const first = client.prompt(sessionId, "work").catch((e) => e);
@@ -1998,7 +2008,7 @@ describe("prompt delivery review fixes", () => {
       return textReply(`reply ${calls}`);
     };
     using store = new AcpSessionStore({
-      createTransport: () => createByokTransport({ apiKey: "k", model: "m", fetch: mockFetch }),
+      createTransport: () => createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }),
     });
     const first = store.send("first");
     expect(store.getSnapshot().status).toBe("connecting");
@@ -2060,6 +2070,7 @@ describe("prompt delivery review fixes", () => {
     using store = new AcpSessionStore({
       createTransport: () =>
         createByokTransport({
+          discoverModels: false,
           apiKey: "k",
           model: "m",
           fetch: mockFetch,
@@ -2102,7 +2113,7 @@ describe("prompt delivery review fixes", () => {
       return textReply("first");
     };
     const [c2t, a2t] = createMemoryTransportPair();
-    const agent = new ByokAcpAgent({ apiKey: "k", model: "m", fetch: mockFetch });
+    const agent = new ByokAcpAgent({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch });
     agent.attach(a2t);
     const client = new AcpClient(c2t);
     await client.initialize();
@@ -2140,6 +2151,7 @@ describe("prompt delivery review fixes", () => {
     };
     using client = new AcpClient(
       createByokTransport({
+        discoverModels: false,
         provider: "anthropic",
         apiKey: "k",
         model: "m",
