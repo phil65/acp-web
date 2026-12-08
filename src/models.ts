@@ -60,14 +60,20 @@ function str(v: unknown): string | undefined {
 }
 
 function num(v: unknown): number | undefined {
-  const n = typeof v === "string" ? Number(v) : v;
+  // `Number("")` is 0: a blank string is no number.
+  const n = typeof v === "string" ? (v.trim() ? Number(v) : Number.NaN) : v;
   return typeof n === "number" && Number.isFinite(n) ? n : undefined;
 }
 
+/** A token limit: positive, or not given (0 and -1 are "unknown" in some lists). */
+function limit(v: unknown): number | undefined {
+  const n = num(v);
+  return n !== undefined && n > 0 ? n : undefined;
+}
+
+/** An array of strings; an explicit empty array stays empty (it says "none"). */
 function strings(v: unknown): string[] | undefined {
-  if (!Array.isArray(v)) return undefined;
-  const out = v.filter((x): x is string => typeof x === "string");
-  return out.length > 0 ? out : undefined;
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined;
 }
 
 /** Parses one entry of a model list; `undefined` when it has no usable id. */
@@ -98,18 +104,18 @@ export function parseModelEntry(entry: unknown): ModelInfo | undefined {
   set("description", str(entry.description));
   set(
     "contextLength",
-    num(entry.context_length) ??
-      num(entry.context_window) ??
-      num(top.context_length) ??
-      num(entry.max_input_tokens) ??
-      num(entry.inputTokenLimit),
+    limit(entry.context_length) ??
+      limit(entry.context_window) ??
+      limit(top.context_length) ??
+      limit(entry.max_input_tokens) ??
+      limit(entry.inputTokenLimit),
   );
   set(
     "maxOutputTokens",
-    num(top.max_completion_tokens) ??
-      num(entry.max_output_tokens) ??
-      num(entry.max_tokens) ??
-      num(entry.outputTokenLimit),
+    limit(top.max_completion_tokens) ??
+      limit(entry.max_output_tokens) ??
+      limit(entry.max_tokens) ??
+      limit(entry.outputTokenLimit),
   );
   set("inputModalities", strings(arch.input_modalities) ?? strings(modalities.input));
   set("outputModalities", strings(arch.output_modalities) ?? strings(modalities.output));

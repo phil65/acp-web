@@ -278,6 +278,8 @@ export class ByokAcpAgent {
   /** The provider's list (unfiltered), once loaded. */
   #discoveredModels: ModelInfo[] | null = null;
   #modelDiscovery: Promise<void> | null = null;
+  /** Bumped when a load is superseded (new key): an older load's result is dropped. */
+  #discoveryGen = 0;
   readonly #maxSteps: number;
   readonly #temperature?: number;
   readonly #maxTokens?: number;
@@ -336,8 +338,13 @@ export class ByokAcpAgent {
   /** Updates the BYOK API key at runtime (e.g. when the user enters or rotates their key in UI settings). */
   setApiKey(apiKey: string): void {
     this.#apiKey = apiKey;
-    // A list that failed (e.g. a missing key) is tried again with the new key.
-    if (!this.#discoveredModels) this.#modelDiscovery = null;
+    // A list that failed or is still loading (e.g. without a key) is loaded again with the new
+    // key, and reaches the open sessions as a `config_option_update`.
+    if (!this.#discoveredModels && this.#modelDiscovery) {
+      this.#discoveryGen++;
+      this.#modelDiscovery = null;
+      this.#ensureModelDiscovery();
+    }
   }
 
   /** Updates the default model used for newly created sessions. */
@@ -366,6 +373,7 @@ export class ByokAcpAgent {
       this.#unsubClose?.();
       this.#unsubClose = undefined;
       this.#transport = null;
+      this.#openSessions.clear();
       this.#dropPendingPrompts();
     };
   }
@@ -420,6 +428,7 @@ export class ByokAcpAgent {
       return;
     }
     const source = this.#modelSource;
+    const gen = this.#discoveryGen;
     // `.then` first: a source that throws synchronously must not fail the session request.
     this.#modelDiscovery = Promise.resolve()
       .then(() =>
@@ -431,9 +440,8 @@ export class ByokAcpAgent {
           fetch: this.#fetch,
         }),
       )
-      .then(
-      (models) => {
-        if (models.length === 0) return;
+      .then((models) => {
+        if (gen !== this.#discoveryGen || !Array.isArray(models) || models.length === 0) return;
         this.#discoveredModels = models;
         if (this.#cacheModelList) this.#writeCachedModelList(models);
         for (const sessionId of this.#openSessions) {
@@ -444,11 +452,9 @@ export class ByokAcpAgent {
             configOptions: this.#buildConfigOptions(session),
           });
         }
-      },
-      () => {
-        // No list (offline, no key, another shape): `availableModels` stays.
-      },
-    );
+      })
+      // No list (offline, no key, another shape) or a throwing `modelFilter`: `availableModels` stays.
+      .catch(() => {});
   }
 
   #readCachedModelList(): ModelInfo[] | null {
@@ -481,7 +487,12 @@ export class ByokAcpAgent {
 
   #buildConfigOptions(session: ByokSessionState): SessionConfigOption[] {
     this.#ensureModelDiscovery();
-    const discovered = this.#discoveredModels?.filter(this.#modelFilter);
+    let discovered: ModelInfo[] | undefined;
+    try {
+      discovered = this.#discoveredModels?.filter(this.#modelFilter);
+    } catch {
+      discovered = undefined; // a throwing `modelFilter`: the given models, not a broken session
+    }
     const models = discovered && discovered.length > 0 ? discovered : this.#availableModels;
     const choices: SessionConfigSelectOption[] = models.map((m) => {
       const description = [describeModel(m), m.description].filter(Boolean).join("\n\n");
@@ -647,12 +658,13 @@ export class ByokAcpAgent {
           queued: [],
         };
         this.#sessions.set(sessionId, session);
-        this.#openSessions.add(sessionId);
         this.#persistSessions();
 
         // Warm tool discovery so errors surface early
         await this.#getTools();
 
+        // Open from its response on: a late model list is sent to it after that.
+        this.#openSessions.add(sessionId);
         const res: NewSessionResponse = {
           sessionId,
           configOptions: this.#buildConfigOptions(session),
@@ -669,7 +681,6 @@ export class ByokAcpAgent {
             data: { sessionId: p.sessionId },
           });
         }
-        this.#openSessions.add(session.sessionId);
         if (p.systemPrompt !== undefined && p.systemPrompt !== null) {
           const resolved = resolveSessionSystemPrompt(this.#defaultSystemPrompt, p.systemPrompt);
           session.systemPrompt = resolved;
@@ -712,6 +723,7 @@ export class ByokAcpAgent {
           sessionUpdate: "state_update",
           state: session.activeController ? "running" : "idle",
         });
+        this.#openSessions.add(session.sessionId);
         const res: ResumeSessionResponse = {
           configOptions: this.#buildConfigOptions(session),
         };

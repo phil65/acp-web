@@ -109,6 +109,13 @@ describe("parseModelList", () => {
     const models = parseModelList({ data: [OPENROUTER_AUTO, { name: "" }, 3, OPENROUTER_AUTO] });
     expect(models).toEqual([{ id: "openrouter/auto", name: "Auto Router", outputModalities: ["text"] }]);
     expect(parseModelList("nope")).toEqual([]);
+    // Blank numbers are no numbers (no "free", the next field is read); empty lists say "none".
+    expect(
+      parseModelList([
+        { id: "v/m", pricing: { prompt: "", completion: " " }, context_length: "", context_window: 128000 },
+      ]),
+    ).toEqual([{ id: "v/m", contextLength: 128000 }]);
+    expect(isChatModel(parseModelList([{ id: "v/x", architecture: { output_modalities: [] } }])[0]!)).toBe(false);
     // A null or empty id falls back to Gemini's name; "models/" alone is no id.
     expect(parseModelList([{ id: null, name: "models/gemini-x", displayName: "Gemini X" }, { name: "models/" }])).toEqual([
       { id: "gemini-x", name: "Gemini X" },
@@ -330,6 +337,50 @@ describe("BYOK model discovery", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(flatValues(modelOption(session.configOptions))).toEqual(["a", "b"]);
     expect(fetches).toBe(0);
+  });
+
+  test("setApiKey loads a list that failed without a key, and sends it to the open session", async () => {
+    let key = "";
+    const fetch: FetchLike = async (_url, init) => {
+      key = String((init?.headers as Record<string, string>).authorization ?? "");
+      return key
+        ? new Response(JSON.stringify({ data: [{ id: "a" }, { id: "b" }] }))
+        : new Response("no key", { status: 401 });
+    };
+    const transport = createByokTransport({ apiKey: "", model: "a", fetch });
+    using client = new AcpClient(transport);
+    await client.initialize();
+    const session = await client.newSession({});
+    await new Promise((r) => setTimeout(r, 10));
+    expect(flatValues(modelOption(session.configOptions))).toEqual(["a"]);
+    const updated = nextConfigUpdate(client);
+    transport.agent.setApiKey("sk");
+    expect(flatValues(modelOption(await updated))).toEqual(["a", "b"]);
+    expect(key).toBe("Bearer sk");
+  });
+
+  test("a throwing modelFilter leaves the session's list as it was", async () => {
+    const lists: string[][] = [];
+    using client = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        model: "a",
+        fetch: async () => new Response(JSON.stringify({ data: [{ id: "x" }] })),
+        modelFilter: () => {
+          throw new Error("bad filter");
+        },
+      }),
+    );
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "config_option_update") lists.push(flatValues(modelOption(update.configOptions)));
+    });
+    await client.initialize();
+    await client.newSession({});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(lists.every((l) => l.length === 1 && l[0] === "a")).toBe(true);
+    // Later sessions still open, with the given models.
+    const later = await client.newSession({});
+    expect(flatValues(modelOption(later.configOptions))).toEqual(["a"]);
   });
 
   test("a source that throws synchronously does not fail the session", async () => {
