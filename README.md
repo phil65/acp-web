@@ -118,6 +118,8 @@ createByokTransport({
 });
 ```
 
+**Effort (OpenRouter):** a model whose list entry has reasoning levels (OpenRouter's `reasoning.supported_efforts`) gets an Effort option (`configId: "effort"`, category `thought_level`): `Default` (the model's own, e.g. "Default (medium)") plus its levels from least to most. A picked level is sent as `reasoning: { effort }`, which OpenRouter maps to each upstream provider; switching to a model without that level goes back to `Default`. Other lists report reasoning in other shapes and fields, so the option is OpenRouter-only for now. OpenRouter's batch-only variants (`…:batch`, no chat endpoint) are left out of the Model option.
+
 ### 2. Wire an In-Browser MCP Handler to BYOK or an External Agent (MCP over ACP)
 
 **With `ByokAcpAgent`** (runs tools directly in the browser loop, attaching returned PNGs for vision models):

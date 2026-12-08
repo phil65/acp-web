@@ -221,6 +221,8 @@ interface ByokSessionState {
   cwd: string;
   title?: string;
   model: string;
+  /** Reasoning effort picked in the Effort option; unset: the model's default. */
+  effort?: string;
   systemPrompt?: string;
   messages: OpenAiChatMessage[];
   updatedAt: string;
@@ -247,6 +249,7 @@ interface PersistedSessionSnapshot {
   cwd: string;
   title?: string;
   model: string;
+  effort?: string;
   systemPrompt?: string;
   messages: OpenAiChatMessage[];
   updatedAt: string;
@@ -413,7 +416,8 @@ export class ByokAcpAgent {
   }
 
   get #modelListCacheKey(): string {
-    return `${this.#storageKey}:models:${this.#provider}:${this.#baseUrl}`;
+    // v2: entries carry reasoning efforts (acp-web 0.8); older cached lists are loaded again.
+    return `${this.#storageKey}:models:v2:${this.#provider}:${this.#baseUrl}`;
   }
 
   /**
@@ -510,6 +514,43 @@ export class ByokAcpAgent {
         currentValue: session.model,
         options: groupModelChoices(choices),
       },
+      ...this.#effortOption(session),
+    ];
+  }
+
+  /** The model's info from the provider's list or `availableModels`. */
+  #modelInfo(modelId: string): ModelInfo | undefined {
+    return (
+      this.#discoveredModels?.find((m) => m.id === modelId) ??
+      this.#availableModels.find((m) => m.id === modelId)
+    );
+  }
+
+  /** Effort levels the model accepts, when its list says so (OpenRouter), over the OpenAI wire. */
+  #effortsOf(modelId: string): string[] | undefined {
+    if (this.#provider !== "openai") return undefined;
+    const efforts = this.#modelInfo(modelId)?.reasoningEfforts;
+    return efforts && efforts.length > 0 ? efforts : undefined;
+  }
+
+  /** The Effort option (ACP category `thought_level`), only for models with known levels. */
+  #effortOption(session: ByokSessionState): SessionConfigOption[] {
+    const efforts = this.#effortsOf(session.model);
+    if (!efforts) return [];
+    const fallback = this.#modelInfo(session.model)?.defaultEffort;
+    return [
+      {
+        configId: "effort",
+        name: "Effort",
+        description: "How much the model reasons before answering (more is slower and costs more).",
+        category: "thought_level",
+        type: "select",
+        currentValue: session.effort ?? "default",
+        options: [
+          { value: "default", name: fallback ? `Default (${fallback})` : "Default" },
+          ...efforts.map((e) => ({ value: e, name: e })),
+        ],
+      },
     ];
   }
 
@@ -521,6 +562,7 @@ export class ByokAcpAgent {
         cwd: s.cwd,
         title: s.title,
         model: s.model,
+        effort: s.effort,
         systemPrompt: s.systemPrompt,
         messages: s.messages,
         updatedAt: s.updatedAt,
@@ -545,6 +587,7 @@ export class ByokAcpAgent {
           cwd: snap.cwd ?? "/",
           title: snap.title,
           model: snap.model ?? this.#defaultModel,
+          ...(typeof snap.effort === "string" ? { effort: snap.effort } : {}),
           systemPrompt: snap.systemPrompt,
           busy: false,
           steers: [],
@@ -755,8 +798,25 @@ export class ByokAcpAgent {
             data: { sessionId: p.sessionId },
           });
         }
-        if (p.configId === "model" && p.type === "id" && typeof p.value === "string") {
-          session.model = p.value;
+        const isModel = p.configId === "model" && p.type === "id" && typeof p.value === "string";
+        const isEffort = p.configId === "effort" && p.type === "id" && typeof p.value === "string";
+        if (isEffort) {
+          const efforts = this.#effortsOf(session.model);
+          if (p.value !== "default" && !efforts?.includes(p.value as string)) {
+            throw Object.assign(new Error(`Effort "${String(p.value)}" is not offered for ${session.model}`), {
+              code: -32602,
+            });
+          }
+          session.effort = p.value === "default" ? undefined : (p.value as string);
+        }
+        if (isModel) {
+          session.model = p.value as string;
+          // An effort the new model doesn't take goes back to the model's default.
+          if (session.effort && !this.#effortsOf(session.model)?.includes(session.effort)) {
+            session.effort = undefined;
+          }
+        }
+        if (isModel || isEffort) {
           session.updatedAt = new Date().toISOString();
           const configOptions = this.#buildConfigOptions(session);
           this.#persistSessions();
@@ -1174,6 +1234,10 @@ export class ByokAcpAgent {
       ...(openAiTools ? { tools: openAiTools } : {}),
       ...(this.#temperature !== undefined ? { temperature: this.#temperature } : {}),
       ...(this.#maxTokens !== undefined ? { max_tokens: this.#maxTokens } : {}),
+      // OpenRouter's unified reasoning setting (it maps the effort to each upstream provider).
+      ...(session.effort && this.#effortsOf(session.model)?.includes(session.effort)
+        ? { reasoning: { effort: session.effort } }
+        : {}),
     };
 
     const response = await this.#fetch(`${this.#baseUrl}/chat/completions`, {

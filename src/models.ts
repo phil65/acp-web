@@ -32,6 +32,15 @@ export interface ModelInfo {
   type?: string;
   /** Gemini: the API methods this model accepts (`generateContent`, `embedContent`, ...). */
   supportedMethods?: string[];
+  /** The API paths the model can be used with (OpenRouter's `endpoints`, e.g. `/api/v1/chat/completions`). */
+  endpoints?: string[];
+  /**
+   * Reasoning effort levels the model accepts, from OpenRouter's `reasoning.supported_efforts`
+   * (sent as `reasoning: { effort }`, which OpenRouter maps to each upstream provider).
+   */
+  reasoningEfforts?: string[];
+  /** The effort the model uses when none is sent (OpenRouter's `reasoning.default_effort`). */
+  defaultEffort?: string;
 }
 
 /** The wire protocol a list is fetched with (auth headers and URL differ, the parsing does not). */
@@ -127,7 +136,26 @@ export function parseModelEntry(entry: unknown): ModelInfo | undefined {
   }
   set("type", str(entry.type));
   set("supportedMethods", strings(entry.supportedGenerationMethods));
+  set("endpoints", strings(entry.endpoints));
+  // OpenRouter only for now: other lists report reasoning in other shapes, sent in other fields.
+  const reasoning = isRecord(entry.reasoning) ? entry.reasoning : undefined;
+  if (reasoning) {
+    const efforts = strings(reasoning.supported_efforts);
+    if (efforts && efforts.length > 0) info.reasoningEfforts = sortEfforts(efforts);
+    set("defaultEffort", str(reasoning.default_effort));
+  }
   return info;
+}
+
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Efforts from least to most (OpenRouter lists them alphabetically); unknown ones last. */
+export function sortEfforts(efforts: string[]): string[] {
+  const rank = (e: string) => {
+    const i = EFFORT_ORDER.indexOf(e);
+    return i === -1 ? EFFORT_ORDER.length : i;
+  };
+  return [...new Set(efforts)].sort((a, b) => rank(a) - rank(b));
 }
 
 /** Parses a model list response: `{ data: [...] }` (OpenAI and most others), `{ models: [...] }` (Gemini) or a bare array. */
@@ -172,6 +200,8 @@ const NON_CHAT_ID = /(embed|rerank|tts|whisper|transcri|dall-e|moderation|realti
  * list says nothing, by its id.
  */
 export function isChatModel(model: ModelInfo): boolean {
+  // OpenRouter lists batch-only variants (`…:batch`) that chat/completions refuses.
+  if (model.endpoints) return model.endpoints.some((e) => e.endsWith("/chat/completions"));
   if (model.outputModalities) return model.outputModalities.includes("text");
   if (model.type && NON_CHAT_TYPES.has(model.type)) return false;
   if (model.supportedMethods) return model.supportedMethods.includes("generateContent");

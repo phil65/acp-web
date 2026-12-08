@@ -127,6 +127,8 @@ describe("isChatModel", () => {
   test("uses what the list says, and the id only when it says nothing", () => {
     const keep = (entry: object) => isChatModel(parseModelList([entry])[0]!);
     expect(keep(OPENROUTER_ENTRY)).toBe(true);
+    expect(keep({ ...OPENROUTER_ENTRY, endpoints: ["/api/v1/chat/completions", "/api/v1/messages"] })).toBe(true);
+    expect(keep({ ...OPENROUTER_ENTRY, id: "openai/gpt-x:batch", endpoints: ["/api/v1/batches"] })).toBe(false);
     expect(keep(OPENROUTER_IMAGE_ONLY)).toBe(false);
     expect(keep(VERCEL_ENTRY)).toBe(true);
     expect(keep(VERCEL_EMBEDDING)).toBe(false);
@@ -435,5 +437,97 @@ describe("BYOK model discovery", () => {
     await off.newSession({});
     await new Promise((r) => setTimeout(r, 20));
     expect(fetches).toBe(0);
+  });
+});
+
+describe("BYOK Effort option (OpenRouter's reasoning levels)", () => {
+  const REASONING_MODEL = {
+    id: "openai/gpt-5",
+    name: "OpenAI: GPT-5",
+    architecture: { output_modalities: ["text"] },
+    reasoning: { supported_efforts: ["high", "low", "medium", "minimal"], default_effort: "medium" },
+  };
+  const PLAIN_MODEL = { id: "meta/llama", architecture: { output_modalities: ["text"] } };
+
+  test("parsed from reasoning.supported_efforts, least to most", () => {
+    const [m] = parseModelList([REASONING_MODEL]);
+    expect(m?.reasoningEfforts).toEqual(["minimal", "low", "medium", "high"]);
+    expect(m?.defaultEffort).toBe("medium");
+    expect(parseModelList([{ id: "x", reasoning: { supported_efforts: [] } }])[0]?.reasoningEfforts).toBeUndefined();
+  });
+
+  function setup(provider?: "anthropic") {
+    const bodies: Record<string, unknown>[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      if (String(url).endsWith("/models") || String(url).includes("/models?")) {
+        return new Response(JSON.stringify({ data: [REASONING_MODEL, PLAIN_MODEL] }));
+      }
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const client = new AcpClient(
+      createByokTransport({ apiKey: "k", model: "openai/gpt-5", fetch, ...(provider ? { provider } : {}) }),
+    );
+    return { client, bodies };
+  }
+
+  function option(options: SessionConfigOption[] | undefined, id: string) {
+    return options?.find((o) => o.configId === id);
+  }
+
+  test("shown for a model with levels, sent as reasoning.effort, reset by a model without", async () => {
+    const { client, bodies } = setup();
+    using _ = client;
+    await client.initialize();
+    const listed = new Promise<SessionConfigOption[]>((resolve) => {
+      const off = client.onUpdate(({ update }) => {
+        if (update.sessionUpdate === "config_option_update") {
+          off();
+          resolve(update.configOptions);
+        }
+      });
+    });
+    const session = await client.newSession({});
+    expect(option(session.configOptions, "effort")).toBeUndefined(); // no list yet: no levels known
+    const effort = option(await listed, "effort");
+    expect(effort).toMatchObject({ category: "thought_level", type: "select", currentValue: "default" });
+    expect(effort?.type === "select" && effort.options).toEqual([
+      { value: "default", name: "Default (medium)" },
+      { value: "minimal", name: "minimal" },
+      { value: "low", name: "low" },
+      { value: "medium", name: "medium" },
+      { value: "high", name: "high" },
+    ]);
+
+    await client.prompt(session.sessionId, "hi");
+    expect(bodies[0]?.reasoning).toBeUndefined(); // default: nothing sent
+
+    const res = await client.setConfigOption(session.sessionId, "effort", "high");
+    expect(option(res.configOptions, "effort")?.currentValue).toBe("high");
+    await client.prompt(session.sessionId, "again");
+    expect(bodies[1]?.reasoning).toEqual({ effort: "high" });
+
+    await expect(client.setConfigOption(session.sessionId, "effort", "ultra")).rejects.toThrow("not offered");
+
+    const plain = await client.setConfigOption(session.sessionId, "model", "meta/llama");
+    expect(option(plain.configOptions, "effort")).toBeUndefined();
+    await client.prompt(session.sessionId, "plain");
+    expect(bodies[2]?.reasoning).toBeUndefined();
+    // Back to the reasoning model: the effort was reset to the model's default.
+    const back = await client.setConfigOption(session.sessionId, "model", "openai/gpt-5");
+    expect(option(back.configOptions, "effort")?.currentValue).toBe("default");
+  });
+
+  test("not offered over the Anthropic or Gemini wire (their fields differ)", async () => {
+    const { client } = setup("anthropic");
+    using _ = client;
+    await client.initialize();
+    const session = await client.newSession({});
+    await new Promise((r) => setTimeout(r, 20));
+    const again = await client.setConfigOption(session.sessionId, "model", "openai/gpt-5");
+    expect(option(again.configOptions, "effort")).toBeUndefined();
   });
 });
