@@ -101,7 +101,7 @@ console.log(turn.messageId, turn.text, turn.usage);
 
 #### The Model option: the provider's own list
 
-Every BYOK session has a `model` config option (`configOptions`, change it with `client.setConfigOption(sessionId, "model", id)`). Its choices are the provider's own list, `GET ${baseUrl}/models`, loaded in the background when the first session starts: the session starts with `availableModels` and gets a `config_option_update` once the list arrives. If it can't be loaded (offline, no key, CORS), `availableModels` stays.
+Every BYOK session has a `model` config option (`configOptions`, change it with `client.setConfigOption(sessionId, "model", id)`). Without `availableModels`, its choices are the provider's own list, `GET ${baseUrl}/models`, loaded in the background when the first session starts; the session gets a `config_option_update` once the list arrives. With `availableModels` the list stays as given, unless `discoverModels: true` makes it the fallback shown until the provider's list arrives (and kept when it can't be loaded: offline, no key, CORS).
 
 The list is read without code per provider: OpenAI's shape (`{ data: [{ id }] }`) with OpenRouter's fields (`name`, `description`, `context_length`, `pricing`, `architecture.output_modalities`) and the other spellings of the same facts (Vercel AI Gateway's `context_window` / `modalities` / `type`, Anthropic's `display_name`, Gemini's `models/…` names). What a list doesn't have is left out: plain OpenAI gives ids, OpenRouter context size and prices (shown in the option's description). Models that don't output text are filtered out, and lists above 20 models are grouped by vendor prefix (`anthropic/…`). With `storage`, a loaded list is reused for 24 hours.
 
@@ -110,8 +110,9 @@ createByokTransport({
   apiKey,
   model: "anthropic/claude-sonnet-4",
   availableModels: [{ id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" }], // until the list is there
-  // discoverModels: true (default) | false (availableModels only) | your own source:
-  discoverModels: async ({ baseUrl, apiKey, fetch }) => [{ id: "my-model", name: "My model" }],
+  // true: provider list, availableModels as fallback | false: availableModels only | your own source:
+  // discoverModels: async ({ baseUrl, apiKey, fetch }) => [{ id: "my-model", name: "My model" }],
+  discoverModels: true,
   modelFilter: (m) => !m.id.endsWith(":free"), // default: isChatModel
   modelListTtlMs: 60 * 60 * 1000,
 });

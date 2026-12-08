@@ -109,6 +109,10 @@ describe("parseModelList", () => {
     const models = parseModelList({ data: [OPENROUTER_AUTO, { name: "" }, 3, OPENROUTER_AUTO] });
     expect(models).toEqual([{ id: "openrouter/auto", name: "Auto Router", outputModalities: ["text"] }]);
     expect(parseModelList("nope")).toEqual([]);
+    // A null or empty id falls back to Gemini's name; "models/" alone is no id.
+    expect(parseModelList([{ id: null, name: "models/gemini-x", displayName: "Gemini X" }, { name: "models/" }])).toEqual([
+      { id: "gemini-x", name: "Gemini X" },
+    ]);
   });
 });
 
@@ -174,6 +178,19 @@ describe("fetchModelList", () => {
     expect(calls[1]?.headers["x-goog-api-key"]).toBe("g");
   });
 
+  test("the caller's headers replace ours whatever their case", async () => {
+    const { calls, fetch } = recordingFetch({ data: [] });
+    await fetchModelList({
+      baseUrl: "https://api.anthropic.com/v1",
+      apiKey: "a",
+      protocol: "anthropic",
+      headers: { "Anthropic-Version": "2024-06-01" },
+      fetch,
+    });
+    expect(calls[0]?.headers["anthropic-version"]).toBeUndefined();
+    expect(calls[0]?.headers["Anthropic-Version"]).toBe("2024-06-01");
+  });
+
   test("a failed request rejects", async () => {
     const fetch: FetchLike = async () => new Response("no", { status: 401 });
     await expect(fetchModelList({ baseUrl: "https://x.invalid/v1", fetch })).rejects.toThrow("401");
@@ -219,6 +236,7 @@ describe("BYOK model discovery", () => {
         apiKey: "k",
         model: "anthropic/claude-sonnet-4",
         availableModels: [{ id: "anthropic/claude-sonnet-4", name: "Sonnet (preset)" }],
+        discoverModels: true, // the presets are only the fallback
         fetch,
       }),
     );
@@ -247,7 +265,13 @@ describe("BYOK model discovery", () => {
     let updates = 0;
     const fetch: FetchLike = async () => new Response("unauthorized", { status: 401 });
     using client = new AcpClient(
-      createByokTransport({ apiKey: "", model: "gpt-4.1", availableModels: [{ id: "gpt-4.1" }, { id: "o3" }], fetch }),
+      createByokTransport({
+        apiKey: "",
+        model: "gpt-4.1",
+        availableModels: [{ id: "gpt-4.1" }, { id: "o3" }],
+        discoverModels: true,
+        fetch,
+      }),
     );
     client.onUpdate(({ update }) => {
       if (update.sessionUpdate === "config_option_update") updates++;
@@ -286,6 +310,41 @@ describe("BYOK model discovery", () => {
       "anthropic/claude-sonnet-4",
     ]);
     expect(fetches).toBe(1);
+  });
+
+  test("a curated availableModels list stays curated unless discoverModels is true", async () => {
+    let fetches = 0;
+    using client = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        model: "a",
+        availableModels: [{ id: "a" }, { id: "b" }],
+        fetch: async () => {
+          fetches++;
+          return new Response(JSON.stringify({ data: [VERCEL_ENTRY] }));
+        },
+      }),
+    );
+    await client.initialize();
+    const session = await client.newSession({});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(flatValues(modelOption(session.configOptions))).toEqual(["a", "b"]);
+    expect(fetches).toBe(0);
+  });
+
+  test("a source that throws synchronously does not fail the session", async () => {
+    using client = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        model: "a",
+        discoverModels: () => {
+          throw new Error("boom");
+        },
+      }),
+    );
+    await client.initialize();
+    const session = await client.newSession({});
+    expect(flatValues(modelOption(session.configOptions))).toEqual(["a"]);
   });
 
   test("discoverModels takes your own source; false turns discovery off", async () => {

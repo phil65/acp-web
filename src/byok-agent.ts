@@ -188,10 +188,12 @@ export interface ByokAcpAgentOptions {
    */
   availableModels?: ByokModelOption[];
   /**
-   * Where the Model option's choices come from. `true` (default): the provider's list,
+   * Where the Model option's choices come from. `true`: the provider's list,
    * `${baseUrl}/models` (see `fetchModelList`), loaded in the background when the first session
-   * starts; sessions get a `config_option_update` when it arrives. `false`: `availableModels` only.
-   * A function: your own source, for an API whose list has another shape.
+   * starts; open sessions get a `config_option_update` when it arrives, and `availableModels`
+   * stays when it can't be loaded. `false`: `availableModels` only. A function: your own source,
+   * for an API whose list has another shape. Default: `true` without `availableModels`, `false`
+   * with them (a curated list stays curated; pass `true` to treat it as the fallback).
    */
   discoverModels?: boolean | ModelSource;
   /** Which of the provider's models to offer. Default: `isChatModel` (models that output text). */
@@ -267,6 +269,10 @@ export class ByokAcpAgent {
   readonly #mcpHandlers: McpHandlerLike[];
   readonly #availableModels: ByokModelOption[];
   readonly #modelSource: ModelSource | null;
+  /** Only the built-in `/models` source is cached: a custom source decides for itself. */
+  readonly #cacheModelList: boolean;
+  /** Sessions opened (new or resumed) on this agent: the ones a late model list is sent to. */
+  readonly #openSessions = new Set<string>();
   readonly #modelFilter: (model: ModelInfo) => boolean;
   readonly #modelListTtlMs: number;
   /** The provider's list (unfiltered), once loaded. */
@@ -310,9 +316,10 @@ export class ByokAcpAgent {
     this.#inlineTools = [...(options.tools ?? [])];
     this.#mcpHandlers = [...(options.mcpHandlers ?? [])];
     this.#availableModels = options.availableModels ?? [];
-    const discover = options.discoverModels ?? true;
+    const discover = options.discoverModels ?? this.#availableModels.length === 0;
     this.#modelSource =
       typeof discover === "function" ? discover : discover ? (o) => fetchModelList(o) : null;
+    this.#cacheModelList = discover === true;
     this.#modelFilter = options.modelFilter ?? isChatModel;
     this.#modelListTtlMs = options.modelListTtlMs ?? DEFAULT_MODEL_LIST_TTL_MS;
     this.#maxSteps = Math.max(1, options.maxSteps ?? 12);
@@ -398,7 +405,7 @@ export class ByokAcpAgent {
   }
 
   get #modelListCacheKey(): string {
-    return `${this.#storageKey}:models`;
+    return `${this.#storageKey}:models:${this.#provider}:${this.#baseUrl}`;
   }
 
   /**
@@ -407,24 +414,31 @@ export class ByokAcpAgent {
    */
   #ensureModelDiscovery(): void {
     if (!this.#modelSource || this.#discoveredModels || this.#modelDiscovery) return;
-    const cached = this.#readCachedModelList();
+    const cached = this.#cacheModelList ? this.#readCachedModelList() : null;
     if (cached) {
       this.#discoveredModels = cached;
       return;
     }
     const source = this.#modelSource;
-    this.#modelDiscovery = source({
-      baseUrl: this.#baseUrl,
-      apiKey: this.#apiKey,
-      protocol: this.#provider,
-      headers: this.#headers,
-      fetch: this.#fetch,
-    }).then(
+    // `.then` first: a source that throws synchronously must not fail the session request.
+    this.#modelDiscovery = Promise.resolve()
+      .then(() =>
+        source({
+          baseUrl: this.#baseUrl,
+          apiKey: this.#apiKey,
+          protocol: this.#provider,
+          headers: this.#headers,
+          fetch: this.#fetch,
+        }),
+      )
+      .then(
       (models) => {
         if (models.length === 0) return;
         this.#discoveredModels = models;
-        this.#writeCachedModelList(models);
-        for (const session of this.#sessions.values()) {
+        if (this.#cacheModelList) this.#writeCachedModelList(models);
+        for (const sessionId of this.#openSessions) {
+          const session = this.#sessions.get(sessionId);
+          if (!session) continue;
           this.#emitUpdate(session.sessionId, {
             sessionUpdate: "config_option_update",
             configOptions: this.#buildConfigOptions(session),
@@ -633,6 +647,7 @@ export class ByokAcpAgent {
           queued: [],
         };
         this.#sessions.set(sessionId, session);
+        this.#openSessions.add(sessionId);
         this.#persistSessions();
 
         // Warm tool discovery so errors surface early
@@ -654,6 +669,7 @@ export class ByokAcpAgent {
             data: { sessionId: p.sessionId },
           });
         }
+        this.#openSessions.add(session.sessionId);
         if (p.systemPrompt !== undefined && p.systemPrompt !== null) {
           const resolved = resolveSessionSystemPrompt(this.#defaultSystemPrompt, p.systemPrompt);
           session.systemPrompt = resolved;
@@ -749,6 +765,7 @@ export class ByokAcpAgent {
           // Gone first: a prompt arriving while the turn winds down gets "Unknown session" and
           // the ending turn starts no next one.
           this.#sessions.delete(sid);
+          this.#openSessions.delete(sid);
           this.#persistSessions();
           for (const pending of [...session.steers.splice(0), ...session.queued.splice(0)]) {
             pending.reject(Object.assign(new Error("Session closed"), { code: -32000 }));
@@ -1777,20 +1794,24 @@ export function createByokTransport(options: ByokAcpAgentOptions): ByokAcpTransp
 function groupModelChoices(
   choices: SessionConfigSelectOption[],
 ): SessionConfigSelectOption[] | SessionConfigSelectGroup[] {
-  if (choices.length <= GROUP_MODELS_ABOVE || !choices.some((c) => c.value.includes("/"))) {
+  const vendorOf = (id: string) => {
+    const slash = id.indexOf("/");
+    return slash > 0 ? id.slice(0, slash) : "";
+  };
+  if (choices.length <= GROUP_MODELS_ABOVE || !choices.some((c) => vendorOf(c.value))) {
     return choices;
   }
   const groups = new Map<string, SessionConfigSelectOption[]>();
   for (const choice of choices) {
-    const slash = choice.value.indexOf("/");
-    const vendor = slash > 0 ? choice.value.slice(0, slash) : "";
+    const vendor = vendorOf(choice.value);
     let group = groups.get(vendor);
     if (!group) groups.set(vendor, (group = []));
     group.push(choice);
   }
   return [...groups.entries()]
     .sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)))
-    .map(([vendor, options]) => ({ groupId: vendor || "other", name: vendor || "Other", options }));
+    // Models without a vendor prefix get a group id no vendor can have (ids have no "/" there).
+    .map(([vendor, options]) => ({ groupId: vendor || "/", name: vendor || "Other", options }));
 }
 
 function resolveSessionSystemPrompt(

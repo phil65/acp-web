@@ -74,13 +74,10 @@ function strings(v: unknown): string[] | undefined {
 export function parseModelEntry(entry: unknown): ModelInfo | undefined {
   if (!isRecord(entry)) return undefined;
   // Gemini has no `id`: its `name` is the id ("models/gemini-2.5-pro") and `displayName` the name.
-  const rawId = str(entry.id) ?? str(entry.name);
-  if (!rawId) return undefined;
-  const id = entry.id === undefined ? rawId.replace(/^models\//, "") : rawId;
-  const name =
-    (entry.id !== undefined ? str(entry.name) : undefined) ??
-    str(entry.display_name) ??
-    str(entry.displayName);
+  const ownId = str(entry.id);
+  const id = ownId ?? str(entry.name)?.replace(/^models\//, "");
+  if (!id) return undefined;
+  const name = (ownId ? str(entry.name) : undefined) ?? str(entry.display_name) ?? str(entry.displayName);
   const top = isRecord(entry.top_provider) ? entry.top_provider : {};
   const arch = isRecord(entry.architecture) ? entry.architecture : {};
   const modalities = isRecord(entry.modalities) ? entry.modalities : {};
@@ -194,6 +191,8 @@ export async function fetchModelList(options: FetchModelListOptions): Promise<Mo
   } else if (options.apiKey) {
     headers.authorization = `Bearer ${options.apiKey}`;
   }
+  // The caller's headers win, whatever their case ("Authorization" replaces "authorization").
+  for (const key of Object.keys(options.headers ?? {})) delete headers[key.toLowerCase()];
   const res = await doFetch(url, {
     method: "GET",
     headers: { ...headers, ...options.headers },
