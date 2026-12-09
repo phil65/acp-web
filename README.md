@@ -120,6 +120,8 @@ createByokTransport({
 
 **Effort (OpenRouter):** a model whose list entry has reasoning levels (OpenRouter's `reasoning.supported_efforts`) gets an Effort option (`configId: "effort"`, category `thought_level`): `Default` (the model's own, e.g. "Default (medium)") plus its levels from least to most. A picked level is sent as `reasoning: { effort }`, which OpenRouter maps to each upstream provider; switching to a model without that level goes back to `Default`. Other lists report reasoning in other shapes and fields, so the option is OpenRouter-only for now. OpenRouter's batch-only variants (`…:batch`, no chat endpoint) are left out of the Model option.
 
+**Usage and cost:** a turn's `usage` carries `thoughtTokens` and `cachedReadTokens` / `cachedWriteTokens` when the API reports them (OpenAI's `completion_tokens_details` / `prompt_tokens_details`). After every model call the agent sends ACP's `usage_update`: `used` (tokens in context after the call), `size` (the model's context window, from the model list or `availableModels[].contextLength`; without it no `usage_update` is sent, `size` is required) and `cost`, the session's total so far in USD, summed from OpenRouter's per-call `usage.cost`. `AcpSessionStore` keeps the last one as `context`.
+
 ### 2. Wire an In-Browser MCP Handler to BYOK or an External Agent (MCP over ACP)
 
 **With `ByokAcpAgent`** (runs tools directly in the browser loop, attaching returned PNGs for vision models):

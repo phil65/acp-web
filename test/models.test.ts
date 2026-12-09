@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   AcpClient,
+  AcpSessionStore,
   createByokTransport,
   describeModel,
   fetchModelList,
@@ -532,4 +533,119 @@ describe("BYOK Effort option (OpenRouter's reasoning levels)", () => {
     const again = await client.setConfigOption(session.sessionId, "model", "openai/gpt-5");
     expect(option(again.configOptions, "effort")).toBeUndefined();
   });
+});
+
+describe("BYOK usage and cost (ACP usage_update)", () => {
+  const MODEL = {
+    id: "openai/gpt-oss-20b",
+    context_length: 131072,
+    architecture: { output_modalities: ["text"] },
+  };
+  // A streamed response's last chunk in OpenRouter's shape (checked live 2026-12-09).
+  function usageChunk(cost: number) {
+    return {
+      choices: [],
+      usage: {
+        prompt_tokens: 70,
+        completion_tokens: 17,
+        total_tokens: 87,
+        cost,
+        prompt_tokens_details: { cached_tokens: 64, cache_write_tokens: 0 },
+        completion_tokens_details: { reasoning_tokens: 3 },
+      },
+    };
+  }
+
+  function setup(listModels = true) {
+    let calls = 0;
+    const fetch: FetchLike = async (url) => {
+      if (String(url).endsWith("/models")) {
+        return listModels
+          ? new Response(JSON.stringify({ data: [MODEL] }))
+          : new Response("no list", { status: 404 });
+      }
+      calls++;
+      const chunks = [
+        { choices: [{ delta: { content: "hi" }, finish_reason: "stop" }] },
+        usageChunk(calls === 1 ? 0.000002214 : 0.000001),
+      ];
+      return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    const transport = createByokTransport({ apiKey: "k", model: MODEL.id, fetch });
+    return { client: new AcpClient(transport) };
+  }
+
+  test("turn usage has reasoning and cache tokens; usage_update has context and the summed cost", async () => {
+    const { client } = setup();
+    using _ = client;
+    const updates: SessionUpdate[] = [];
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "usage_update") updates.push(update);
+    });
+    await client.initialize();
+    const session = await client.newSession({});
+    await new Promise((r) => setTimeout(r, 20)); // model list with the context window
+
+    const turn = await client.prompt(session.sessionId, "hi");
+    expect(turn.usage).toEqual({
+      inputTokens: 70,
+      outputTokens: 17,
+      totalTokens: 87,
+      thoughtTokens: 3,
+      cachedReadTokens: 64,
+      cachedWriteTokens: 0,
+    });
+    expect(updates.at(-1)).toEqual({
+      sessionUpdate: "usage_update",
+      used: 87,
+      size: 131072,
+      cost: { amount: 0.000002214, currency: "USD" },
+    });
+
+    await client.prompt(session.sessionId, "again");
+    // Cost is the session's total (ACP: cumulative), not the last turn's.
+    expect(updates.at(-1)).toMatchObject({ used: 87, cost: { amount: 0.000003214, currency: "USD" } });
+  });
+
+  test("no usage_update without a known context window (size is required)", async () => {
+    const { client } = setup(false);
+    using _ = client;
+    let updates = 0;
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "usage_update") updates++;
+    });
+    await client.initialize();
+    const session = await client.newSession({});
+    const turn = await client.prompt(session.sessionId, "hi");
+    expect(turn.usage?.thoughtTokens).toBe(3);
+    expect(updates).toBe(0);
+  });
+});
+
+test("AcpSessionStore keeps the last usage_update as `context`", async () => {
+  const fetch: FetchLike = async () =>
+    new Response(
+      [
+        { choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] },
+        { choices: [], usage: { prompt_tokens: 600, completion_tokens: 40, total_tokens: 640, cost: 0.0125 } },
+      ]
+        .map((c) => `data: ${JSON.stringify(c)}\n\n`)
+        .join("") + "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  using store = new AcpSessionStore({
+    createTransport: () =>
+      createByokTransport({
+        apiKey: "k",
+        model: "m",
+        // A curated list can carry the context window too (no discovery needed).
+        availableModels: [{ id: "m", contextLength: 8000 }],
+        fetch,
+      }),
+  });
+  expect(store.getSnapshot().context).toBeNull();
+  await store.send("hi");
+  expect(store.getSnapshot().context).toEqual({ used: 640, size: 8000, cost: { amount: 0.0125, currency: "USD" } });
 });

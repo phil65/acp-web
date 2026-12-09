@@ -16,6 +16,7 @@ import {
   type SessionConfigOption,
   type SessionUpdate,
   type StopReason,
+  type Cost,
   type Usage,
 } from "./protocol.js";
 
@@ -62,6 +63,8 @@ export interface AcpSessionSnapshot {
   /** Sent messages not inserted yet, in send order. */
   pending: readonly AcpPendingMessage[];
   usage: Usage | null;
+  /** The agent's last `usage_update`: tokens in context, the context window, the session's cost so far. */
+  context: { used: number; size: number; cost: Cost | null } | null;
   error: string | null;
 }
 
@@ -153,6 +156,7 @@ export class AcpSessionStore {
     messages: [],
     pending: [],
     usage: null,
+    context: null,
     error: null,
   };
 
@@ -552,6 +556,9 @@ export class AcpSessionStore {
       case "config_option_update":
         this.#setState({ configOptions: u.configOptions });
         break;
+      case "usage_update":
+        this.#setState({ context: { used: u.used, size: u.size, cost: u.cost ?? null } });
+        break;
       case "state_update":
         if (u.state === "idle") {
           if (this.#stream) {
@@ -603,6 +610,7 @@ export class AcpSessionStore {
       messages: [],
       pending: [],
       usage: null,
+      context: null,
       error: null,
     });
   }

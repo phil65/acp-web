@@ -223,6 +223,10 @@ interface ByokSessionState {
   model: string;
   /** Reasoning effort picked in the Effort option; unset: the model's default. */
   effort?: string;
+  /** Sum of the costs the API reported (OpenRouter's `usage.cost`, USD), for `usage_update`. */
+  costUsd?: number;
+  /** Tokens in context after the last model call (its input + output), for `usage_update`. */
+  contextUsed?: number;
   systemPrompt?: string;
   messages: OpenAiChatMessage[];
   updatedAt: string;
@@ -250,6 +254,8 @@ interface PersistedSessionSnapshot {
   title?: string;
   model: string;
   effort?: string;
+  costUsd?: number;
+  contextUsed?: number;
   systemPrompt?: string;
   messages: OpenAiChatMessage[];
   updatedAt: string;
@@ -533,6 +539,24 @@ export class ByokAcpAgent {
     return efforts && efforts.length > 0 ? efforts : undefined;
   }
 
+  /**
+   * ACP `usage_update` (session state): tokens in context against the model's context window,
+   * and the session's cost so far when the API reports one. `size` is required, so nothing is
+   * sent while the context window is unknown (it comes from the model list).
+   */
+  #emitUsageUpdate(session: ByokSessionState): void {
+    const size = this.#modelInfo(session.model)?.contextLength;
+    if (!size || session.contextUsed === undefined) return;
+    this.#emitUpdate(session.sessionId, {
+      sessionUpdate: "usage_update",
+      used: session.contextUsed,
+      size,
+      ...(session.costUsd !== undefined
+        ? { cost: { amount: roundCost(session.costUsd), currency: "USD" } }
+        : {}),
+    });
+  }
+
   /** The Effort option (ACP category `thought_level`), only for models with known levels. */
   #effortOption(session: ByokSessionState): SessionConfigOption[] {
     const efforts = this.#effortsOf(session.model);
@@ -564,6 +588,8 @@ export class ByokAcpAgent {
         title: s.title,
         model: s.model,
         effort: s.effort,
+        costUsd: s.costUsd,
+        contextUsed: s.contextUsed,
         systemPrompt: s.systemPrompt,
         messages: s.messages,
         updatedAt: s.updatedAt,
@@ -591,6 +617,8 @@ export class ByokAcpAgent {
           ...(typeof snap.effort === "string" && snap.effort && snap.effort !== "default"
             ? { effort: snap.effort }
             : {}),
+          ...(typeof snap.costUsd === "number" ? { costUsd: snap.costUsd } : {}),
+          ...(typeof snap.contextUsed === "number" ? { contextUsed: snap.contextUsed } : {}),
           systemPrompt: snap.systemPrompt,
           busy: false,
           steers: [],
@@ -770,6 +798,7 @@ export class ByokAcpAgent {
           state: session.activeController ? "running" : "idle",
         });
         this.#openSessions.add(session.sessionId);
+        this.#emitUsageUpdate(session);
         const res: ResumeSessionResponse = {
           configOptions: this.#buildConfigOptions(session),
         };
@@ -822,6 +851,7 @@ export class ByokAcpAgent {
           }
         }
         if (isModel || isEffort) {
+          if (isModel) this.#emitUsageUpdate(session);
           session.updatedAt = new Date().toISOString();
           const configOptions = this.#buildConfigOptions(session);
           this.#persistSessions();
@@ -1023,9 +1053,17 @@ export class ByokAcpAgent {
 
         if (stepRes.usage) {
           hasUsage = true;
-          totalUsage.inputTokens += stepRes.usage.inputTokens;
-          totalUsage.outputTokens += stepRes.usage.outputTokens;
-          totalUsage.totalTokens += stepRes.usage.totalTokens;
+          const u: StepUsage = stepRes.usage;
+          totalUsage.inputTokens += u.inputTokens;
+          totalUsage.outputTokens += u.outputTokens;
+          totalUsage.totalTokens += u.totalTokens;
+          for (const key of ["thoughtTokens", "cachedReadTokens", "cachedWriteTokens"] as const) {
+            const n = u[key];
+            if (typeof n === "number") totalUsage[key] = (totalUsage[key] ?? 0) + n;
+          }
+          session.contextUsed = u.inputTokens + u.outputTokens;
+          if (typeof u.costUsd === "number") session.costUsd = (session.costUsd ?? 0) + u.costUsd;
+          this.#emitUsageUpdate(session);
         }
 
         // Record assistant message in history
@@ -1976,7 +2014,15 @@ function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMess
   return parts;
 }
 
-function parseOpenAiUsage(raw: Record<string, unknown>): Usage | undefined {
+/** A model call's usage, plus the cost the API reported for it (OpenRouter's `usage.cost`, USD). */
+type StepUsage = Usage & { costUsd?: number };
+
+/** Sums of many small floats: 12 significant digits are plenty for a cost and hide float noise. */
+function roundCost(amount: number): number {
+  return Number(amount.toPrecision(12));
+}
+
+function parseOpenAiUsage(raw: Record<string, unknown>): StepUsage | undefined {
   const inputRaw =
     typeof raw.prompt_tokens === "number"
       ? raw.prompt_tokens
@@ -1996,7 +2042,24 @@ function parseOpenAiUsage(raw: Record<string, unknown>): Usage | undefined {
   const inputTokens = inputRaw ?? 0;
   const outputTokens = outputRaw ?? 0;
   const totalTokens = totalRaw ?? inputTokens + outputTokens;
-  return { inputTokens, outputTokens, totalTokens };
+  const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+  const details = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
+  const prompt = details(raw.prompt_tokens_details);
+  const completion = details(raw.completion_tokens_details);
+  // OpenAI's detail fields (OpenRouter passes them on); OpenRouter adds `cost` and `cache_write_tokens`.
+  const thoughtTokens = count(completion.reasoning_tokens);
+  const cachedReadTokens = count(prompt.cached_tokens);
+  const cachedWriteTokens = count(prompt.cache_write_tokens);
+  const costUsd = count(raw.cost);
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
 }
 
 function mapFinishReason(reason?: string): StopReason {
