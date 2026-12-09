@@ -461,6 +461,9 @@ export class ByokAcpAgent {
             sessionUpdate: "config_option_update",
             configOptions: this.#buildConfigOptions(session),
           });
+          // The list brings the context window: usage kept from before (a resumed session, a
+          // prompt answered before the list arrived) can be reported now.
+          this.#emitUsageUpdate(session);
         }
       })
       // No list (offline, no key, another shape) or a throwing `modelFilter`: `availableModels` stays.
@@ -1061,7 +1064,7 @@ export class ByokAcpAgent {
             const n = u[key];
             if (typeof n === "number") totalUsage[key] = (totalUsage[key] ?? 0) + n;
           }
-          session.contextUsed = u.inputTokens + u.outputTokens;
+          session.contextUsed = u.inputTokens + u.outputTokens || u.totalTokens;
           if (typeof u.costUsd === "number") session.costUsd = (session.costUsd ?? 0) + u.costUsd;
           this.#emitUsageUpdate(session);
         }

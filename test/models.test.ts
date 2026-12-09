@@ -609,6 +609,40 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     expect(updates.at(-1)).toMatchObject({ used: 87, cost: { amount: 0.000003214, currency: "USD" } });
   });
 
+  test("usage kept before the model list arrived is reported once it does", async () => {
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((r) => (releaseList = r));
+    const fetch: FetchLike = async (url) => {
+      if (String(url).endsWith("/models")) {
+        await listGate;
+        return new Response(JSON.stringify({ data: [MODEL] }));
+      }
+      return new Response(
+        [{ choices: [{ delta: { content: "x" }, finish_reason: "stop" }] }, usageChunk(0.5)]
+          .map((c) => `data: ${JSON.stringify(c)}\n\n`)
+          .join("") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    using client = new AcpClient(createByokTransport({ apiKey: "k", model: MODEL.id, fetch }));
+    const updates: SessionUpdate[] = [];
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "usage_update") updates.push(update);
+    });
+    await client.initialize();
+    const session = await client.newSession({});
+    await client.prompt(session.sessionId, "hi"); // answered before the list: no window yet
+    expect(updates).toHaveLength(0);
+    releaseList();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(updates.at(-1)).toEqual({
+      sessionUpdate: "usage_update",
+      used: 87,
+      size: 131072,
+      cost: { amount: 0.5, currency: "USD" },
+    });
+  });
+
   test("no usage_update without a known context window (size is required)", async () => {
     const { client } = setup(false);
     using _ = client;
