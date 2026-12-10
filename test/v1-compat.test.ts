@@ -9,6 +9,7 @@ import {
   PROTOCOL_VERSION,
   type JsonRpcMessage,
   type McpHandlerLike,
+  type QuotaStatusResponse,
   type RequestPermissionRequest,
   type SessionUpdate,
 } from "../src/index.js";
@@ -21,6 +22,8 @@ interface V1MockOptions {
   antigravitySystemPrompt?: boolean;
   nativeSystemPrompt?: boolean;
   mcpAcp?: boolean;
+  /** Advertise `quota` and `auth.status` (+ v1-only `auth.logout`) and answer `quota/status`. */
+  quota?: boolean;
   /** Emulate native v1 configOptions (using `id` instead of `configId`). */
   nativeConfigOptions?: boolean;
   onPrompt?: (
@@ -148,6 +151,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
                 ...(opts.supportsClose ? { close: {} } : {}),
                 ...(opts.nativeSystemPrompt ? { systemPrompt: {} } : {}),
               },
+              ...(opts.quota ? { quota: {}, auth: { status: {}, logout: {} } } : {}),
               ...(opts.antigravitySystemPrompt
                 ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
                 : {}),
@@ -232,6 +236,24 @@ function createV1Agent(opts: V1MockOptions = {}) {
         log.setModes.push(params);
         currentMode = String(params.modeId);
         emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+        return;
+      }
+
+      if (method === "quota/status" && opts.quota) {
+        emit({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            pools: [
+              {
+                poolId: "plan",
+                label: "Plan usage",
+                state: "available",
+                meters: [{ meterId: "5h", usedPercent: 42, window: "PT5H", status: "ok" }],
+              },
+            ],
+          },
+        });
         return;
       }
 
@@ -658,6 +680,48 @@ describe("ACP v1 compatibility transport", () => {
 
     // Plain prompts still work
     expect((await client.prompt(sessionId, "hi")).stopReason).toBe("end_turn");
+  });
+
+  test("v1 quota and auth.status capabilities map to v2; quota/status passes through", async () => {
+    const { clientTransport } = createV1Agent({ protocolVersion: 1, quota: true });
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    expect(client.agentCapabilities?.quota).toEqual({});
+    expect(client.agentCapabilities?.auth).toEqual({ status: {} });
+    const status = await client.request<QuotaStatusResponse>("quota/status", {});
+    expect(status.pools[0]?.meters[0]?.usedPercent).toBe(42);
+  });
+
+  test("v1 agents without quota advertise none", async () => {
+    const { clientTransport } = createV1Agent({ protocolVersion: 1 });
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    expect(client.agentCapabilities?.quota).toBeUndefined();
+    expect(client.agentCapabilities?.auth).toBeUndefined();
+  });
+
+  test("a v1 usage_update (used + size required) passes through as a full v2 patch", async () => {
+    const { clientTransport } = createV1Agent({
+      protocolVersion: 1,
+      onPrompt: async (params, notify) => {
+        notify("session/update", {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: "usage_update", used: 1200, size: 200000, cost: { amount: 0.5, currency: "USD" } },
+        });
+        return { stopReason: "end_turn" };
+      },
+    });
+    using client = new AcpClient(clientTransport);
+    const updates: SessionUpdate[] = [];
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "usage_update") updates.push(update);
+    });
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    await client.prompt(sessionId, "hi");
+    expect(updates).toEqual([
+      { sessionUpdate: "usage_update", used: 1200, size: 200000, cost: { amount: 0.5, currency: "USD" } },
+    ]);
   });
 
   test("passes real v2 agents straight through untouched", async () => {

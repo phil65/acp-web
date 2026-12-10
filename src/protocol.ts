@@ -185,6 +185,8 @@ export interface AgentCapabilities {
   session?: SessionCapabilities | null;
   auth?: { status?: CapabilityMarker | null; _meta?: Meta | null } | null;
   providers?: CapabilityMarker | null;
+  /** **UNSTABLE**: `{}` means the agent answers `quota/status` and may send `quota/status_update`. */
+  quota?: CapabilityMarker | null;
   _meta?: Meta | null;
 }
 
@@ -839,6 +841,69 @@ export interface SessionUpdateNotification {
 }
 
 // -----------------------------------------------------------------------------
+// Quota status (`quota/status`, `quota/status_update`; **UNSTABLE**, same shape in v1 and v2)
+// -----------------------------------------------------------------------------
+
+/** Whether a quota pool can be used now. Treat unknown values as `"unavailable"`. */
+export type QuotaPoolState = "available" | "exhausted" | "unavailable" | string;
+
+/** How close a quota meter is to its limit. */
+export type QuotaMeterStatus = "ok" | "warning" | "exceeded" | string;
+
+/** One measurement of a quota pool (a 5-hour window, a weekly window, a balance, a spend cap). */
+export interface QuotaMeter {
+  meterId: string;
+  label?: string | null;
+  /** 0 to 100; can be above 100 when the provider reports usage over the limit. */
+  usedPercent?: number | null;
+  used?: number | null;
+  limit?: number | null;
+  remaining?: number | null;
+  unit?: string | null;
+  /** ISO 8601 duration of the window, e.g. `PT5H`. */
+  window?: string | null;
+  /** RFC 3339 timestamp of the next reset. */
+  resetsAt?: string | null;
+  status?: QuotaMeterStatus | null;
+  _meta?: Meta | null;
+}
+
+/** An allowance usage counts against (a plan allowance, a per-model allowance, credits). */
+export interface QuotaPool {
+  poolId: string;
+  label?: string | null;
+  description?: string | null;
+  state?: QuotaPoolState | null;
+  meters: QuotaMeter[];
+  _meta?: Meta | null;
+}
+
+/** Parameters of `quota/status` (agent method; needs `capabilities.quota`). */
+export interface QuotaStatusRequest {
+  _meta?: Meta | null;
+}
+
+/** Result of `quota/status`: a full snapshot replacing the one the client holds. */
+export interface QuotaStatusResponse {
+  pools: QuotaPool[];
+  _meta?: Meta | null;
+}
+
+/** Parameters of the `quota/status_update` notification: a full snapshot, like the response. */
+export interface QuotaStatusUpdateNotification {
+  pools: QuotaPool[];
+  _meta?: Meta | null;
+}
+
+/** `data` of a `QUOTA_EXCEEDED` (-32003) error; every field is optional. */
+export interface QuotaExceededErrorData {
+  poolId?: string | null;
+  meterId?: string | null;
+  resetsAt?: string | null;
+  _meta?: Meta | null;
+}
+
+// -----------------------------------------------------------------------------
 // Transport & Client-side Tool / MCP Abstractions
 // -----------------------------------------------------------------------------
 
@@ -892,6 +957,13 @@ export interface McpHandlerLike {
  */
 export const REQUEST_CANCELLED = -32800;
 
+/** **UNSTABLE**: a quota limit was reached; `data` is a `QuotaExceededErrorData`. */
+export const QUOTA_EXCEEDED = -32003;
+
+/** **UNSTABLE**: the receiver (or a service it depends on) is at capacity; a later try can work. */
+export const OVERLOADED = -32004;
+
+/** Structured ACP protocol error thrown by `AcpClient`. */
 export class AcpError extends Error {
   readonly code: number;
   readonly data?: unknown;

@@ -184,8 +184,15 @@ function normalizeInitializeResult(
     ...(systemPromptCap ? { systemPrompt: systemPromptCap } : {}),
   };
 
+  // `auth.status` and `quota` have the same shape in v1 and v2 (`auth/status` and `quota/status`
+  // pass through unchanged); v1's `auth.logout` has no v2 counterpart (v2 advertises logout
+  // with `authMethods`).
+  const authStatus = isRecord(caps.auth) && isRecord(caps.auth.status) ? caps.auth.status : undefined;
+
   const capabilities: JsonRecord = {
     session,
+    ...(authStatus ? { auth: { status: authStatus } } : {}),
+    ...(isRecord(caps.quota) ? { quota: caps.quota } : {}),
     ...(isRecord(caps._meta) ? { _meta: caps._meta } : {}),
   };
 
