@@ -14,5 +14,6 @@ export * from "./client.js";
 export * from "./transports.js";
 export * from "./byok-agent.js";
 export * from "./models.js";
+export * from "./quota.js";
 export * from "./session-store.js";
 export * from "./version.js";

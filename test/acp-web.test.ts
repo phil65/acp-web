@@ -1885,7 +1885,8 @@ describe("prompt delivery review fixes", () => {
     let calls = 0;
     const mockFetch: FetchLike = (url, init) => (++calls === 1 ? hangingFetch(String(url), init) : Promise.resolve(textReply("fine")));
     using store = new AcpSessionStore({
-      createTransport: () => createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }),
+      createTransport: () =>
+        createByokTransport({ discoverModels: false, quota: false, apiKey: "k", model: "m", fetch: mockFetch }),
     });
     const stale = store.send("hangs");
     await waitFor(() => calls === 1);
@@ -1933,7 +1934,8 @@ describe("prompt delivery review fixes", () => {
       return textReply("ok");
     };
     using store = new AcpSessionStore({
-      createTransport: () => createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }),
+      createTransport: () =>
+        createByokTransport({ discoverModels: false, quota: false, apiKey: "k", model: "m", fetch: mockFetch }),
     });
     const stale = store.send("old");
     store.reset();
@@ -2008,7 +2010,8 @@ describe("prompt delivery review fixes", () => {
       return textReply(`reply ${calls}`);
     };
     using store = new AcpSessionStore({
-      createTransport: () => createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }),
+      createTransport: () =>
+        createByokTransport({ discoverModels: false, quota: false, apiKey: "k", model: "m", fetch: mockFetch }),
     });
     const first = store.send("first");
     expect(store.getSnapshot().status).toBe("connecting");
@@ -2071,6 +2074,7 @@ describe("prompt delivery review fixes", () => {
       createTransport: () =>
         createByokTransport({
           discoverModels: false,
+          quota: false, // counts model calls
           apiKey: "k",
           model: "m",
           fetch: mockFetch,

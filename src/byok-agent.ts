@@ -1,5 +1,6 @@
 import {
   PROTOCOL_VERSION,
+  QUOTA_EXCEEDED,
   REQUEST_CANCELLED,
   type AcpToolDefinition,
   type AcpTransport,
@@ -17,6 +18,8 @@ import {
   type NewSessionResponse,
   type PromptRequest,
   type PromptResponse,
+  type QuotaExceededErrorData,
+  type QuotaStatusResponse,
   type ResumeSessionRequest,
   type ResumeSessionResponse,
   type SessionConfigOption,
@@ -36,6 +39,12 @@ import {
   type ModelInfo,
   type ModelSource,
 } from "./models.js";
+import {
+  fetchOpenRouterQuota,
+  isOpenRouterUrl,
+  openRouterQuotaError,
+  type QuotaSource,
+} from "./quota.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
 
@@ -212,6 +221,15 @@ export interface ByokAcpAgentOptions {
   storage?: ByokSessionStorage;
   /** Storage key prefix when `storage` is provided. Defaults to `"acp-web:byok"`. */
   storageKey?: string;
+  /**
+   * **UNSTABLE** (ACP quota status): where `quota/status` gets the provider's quota. `true`:
+   * OpenRouter's `GET /key` and `GET /credits` at `baseUrl` (see `fetchOpenRouterQuota`).
+   * `false`: no quota (`capabilities.quota` is not advertised). A function: your own source.
+   * Default: `true` for OpenRouter's API, `false` for other providers (none has an endpoint for an
+   * API key's quota). Once the client has asked for a snapshot, the agent reads the quota again
+   * after every turn and sends `quota/status_update` when it changed.
+   */
+  quota?: boolean | QuotaSource;
   /** Custom `fetch` implementation (useful for unit tests or proxies). */
   fetch?: FetchLike;
 }
@@ -296,6 +314,16 @@ export class ByokAcpAgent {
   readonly #storage?: ByokSessionStorage;
   readonly #storageKey: string;
   readonly #fetch: FetchLike;
+  readonly #quotaSource: QuotaSource | null;
+  /** The newest quota snapshot read; answers `quota/status` and feeds `quota/status_update`. */
+  #quota: QuotaStatusResponse | null = null;
+  /** Reads started / the newest one applied: an older read finishing late never replaces a newer one. */
+  #quotaReadSeq = 0;
+  #quotaAppliedSeq = 0;
+  /** The client asked for the quota on this connection (`quota/status`, answered or not). */
+  #quotaWanted = false;
+  /** The last snapshot sent on this connection (JSON); `null` before the first. */
+  #quotaSent: string | null = null;
 
   readonly #sessions = new Map<string, ByokSessionState>();
   #resolvedTools: AcpToolDefinition[] | null = null;
@@ -340,6 +368,9 @@ export class ByokAcpAgent {
     this.#storage = options.storage;
     this.#storageKey = options.storageKey ?? "acp-web:byok";
     this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    const quota = options.quota ?? (this.#provider === "openai" && isOpenRouterUrl(this.#baseUrl));
+    this.#quotaSource =
+      typeof quota === "function" ? quota : quota ? (o) => fetchOpenRouterQuota(o) : null;
 
     this.#restoreSessions();
   }
@@ -353,6 +384,12 @@ export class ByokAcpAgent {
       this.#discoveryGen++;
       this.#modelDiscovery = null;
       this.#ensureModelDiscovery();
+    }
+    // Another account: its quota replaces the old key's (sent once the client asked for the quota).
+    if (this.#quotaSource) {
+      this.#quota = null;
+      this.#quotaAppliedSeq = this.#quotaReadSeq;
+      void this.#pushQuota();
     }
   }
 
@@ -372,6 +409,9 @@ export class ByokAcpAgent {
     this.#unsubMessage?.();
     this.#unsubClose?.();
     this.#transport = transport;
+    // A new connection starts without a snapshot.
+    this.#quotaWanted = false;
+    this.#quotaSent = null;
     this.#unsubMessage = transport.onMessage((msg) => {
       void this.#handleMessage(msg);
     });
@@ -419,6 +459,69 @@ export class ByokAcpAgent {
       method: "session/update",
       params: { sessionId, update },
     });
+  }
+
+  /** Reads the provider's quota; the newest read wins, a read for a replaced key is redone. */
+  async #readQuota(): Promise<QuotaStatusResponse> {
+    const source = this.#quotaSource!;
+    const seq = ++this.#quotaReadSeq;
+    const apiKey = this.#apiKey;
+    const pools = await source({
+      baseUrl: this.#baseUrl,
+      apiKey,
+      headers: this.#headers,
+      fetch: this.#fetch,
+    });
+    if (apiKey !== this.#apiKey) return this.#readQuota();
+    if (seq > this.#quotaAppliedSeq) {
+      this.#quotaAppliedSeq = seq;
+      this.#quota = { pools: Array.isArray(pools) ? pools : [] };
+    }
+    return this.#quota ?? { pools: [] };
+  }
+
+  /**
+   * Reads the quota again and sends `quota/status_update` when the snapshot differs from the last
+   * one sent. Only once the client asked for the quota (`quota/status`) on this connection: a
+   * client that never asked gets no updates and costs no requests. A failed read sends nothing.
+   */
+  async #pushQuota(): Promise<void> {
+    if (!this.#quotaSource || !this.#transport || !this.#quotaWanted) return;
+    if (!this.#apiKey) {
+      this.#quota = { pools: [] }; // the key was removed: no account, no quota data
+    } else {
+      try {
+        await this.#readQuota();
+      } catch {
+        return;
+      }
+    }
+    if (!this.#quota || !this.#quotaWanted) return;
+    const json = JSON.stringify(this.#quota);
+    if (json === this.#quotaSent) return;
+    this.#quotaSent = json;
+    this.#send({ jsonrpc: "2.0", method: "quota/status_update", params: this.#quota });
+  }
+
+  /**
+   * The error's `poolId` / `meterId` as the client's snapshot has them: a pool the snapshot doesn't
+   * list is left out (the RFD), the meter is the pool's exceeded one that resets last.
+   */
+  #quotaErrorData(data: QuotaExceededErrorData | undefined): QuotaExceededErrorData | undefined {
+    if (!data) return undefined;
+    // The snapshot the client holds: the last one sent.
+    const held = this.#quotaSent !== null ? (JSON.parse(this.#quotaSent) as QuotaStatusResponse) : null;
+    const pool = held?.pools.find((p) => p.poolId === data.poolId);
+    const exceeded = (pool?.meters ?? [])
+      .filter((m) => m.status === "exceeded")
+      .sort((a, b) => (a.resetsAt ?? "").localeCompare(b.resetsAt ?? ""));
+    const meter = exceeded[exceeded.length - 1];
+    const resetsAt = data.resetsAt ?? meter?.resetsAt ?? undefined;
+    return {
+      ...(pool ? { poolId: pool.poolId } : {}),
+      ...(meter ? { meterId: meter.meterId } : {}),
+      ...(resetsAt ? { resetsAt } : {}),
+    };
   }
 
   get #modelListCacheKey(): string {
@@ -655,7 +758,12 @@ export class ByokAcpAgent {
     if ("method" in msg && "id" in msg) {
       const req = msg as JsonRpcRequest;
       try {
-        const result = await this.#dispatchRequest(req);
+        let result = await this.#dispatchRequest(req);
+        if (req.method === "quota/status") {
+          // At least as recent as any update sent meanwhile (the RFD's ordering rule).
+          result = this.#quota ?? result;
+          this.#quotaSent = JSON.stringify(result);
+        }
         this.#send({ jsonrpc: "2.0", id: req.id, result });
       } catch (err) {
         const code =
@@ -698,9 +806,23 @@ export class ByokAcpAgent {
                 },
               },
             },
+            ...(this.#quotaSource ? { quota: {} } : {}),
           },
         };
         return res;
+      }
+
+      case "quota/status": {
+        if (!this.#quotaSource) {
+          throw Object.assign(new Error(`Method not found: ${req.method}`), { code: -32601 });
+        }
+        if (!this.#apiKey) {
+          throw Object.assign(new Error("Authentication required: no API key for the quota status."), {
+            code: -32000,
+          });
+        }
+        this.#quotaWanted = true;
+        return await this.#readQuota();
       }
 
       case "session/new": {
@@ -961,6 +1083,7 @@ export class ByokAcpAgent {
     session.activeController = controller;
     const turn = this.#runPromptTurn(session, prompts, controller).finally(() => {
       session.busy = false;
+      void this.#pushQuota();
       if (!this.#sessions.has(session.sessionId)) return;
       // Waiting steers start the next turn together, then each queued prompt gets its own.
       const next = session.steers.length > 0 ? session.steers.splice(0) : session.queued.splice(0, 1);
@@ -1234,11 +1357,17 @@ export class ByokAcpAgent {
             ? (err as { code: number }).code
             : -32603;
         const message = err instanceof Error ? err.message : String(err);
+        let data = (err as { data?: unknown })?.data;
+        if (code === QUOTA_EXCEEDED) {
+          // The RFD: the snapshot showing the spent limit goes out before the error.
+          await this.#pushQuota();
+          data = this.#quotaErrorData(data as QuotaExceededErrorData | undefined);
+        }
         this.#emitUpdate(session.sessionId, {
           sessionUpdate: "state_update",
           state: "idle",
           stopReason: "error",
-          error: { code, message },
+          error: { code, message, ...(data !== undefined ? { data } : {}) },
         });
         return;
       }
@@ -1297,13 +1426,7 @@ export class ByokAcpAgent {
       signal,
     });
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => response.statusText);
-      throw Object.assign(
-        new Error(`Model API error (${response.status}): ${errBody.slice(0, 600)}`),
-        { code: -32000 - response.status },
-      );
-    }
+    if (!response.ok) throw await apiError("Model API error", response);
 
     const contentType = response.headers.get("content-type") ?? "";
 
@@ -1517,13 +1640,7 @@ export class ByokAcpAgent {
       signal,
     });
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => response.statusText);
-      throw Object.assign(
-        new Error(`Anthropic API error (${response.status}): ${errBody.slice(0, 600)}`),
-        { code: -32000 - response.status },
-      );
-    }
+    if (!response.ok) throw await apiError("Anthropic API error", response);
 
     const contentType = response.headers.get("content-type") ?? "";
     if (!contentType.includes("text/event-stream") || !response.body) {
@@ -1753,13 +1870,7 @@ export class ByokAcpAgent {
       },
     );
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => response.statusText);
-      throw Object.assign(
-        new Error(`Gemini API error (${response.status}): ${errBody.slice(0, 600)}`),
-        { code: -32000 - response.status },
-      );
-    }
+    if (!response.ok) throw await apiError("Gemini API error", response);
 
     const contentType = response.headers.get("content-type") ?? "";
     let text = "";
@@ -2015,6 +2126,27 @@ function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMess
     }
   }
   return parts;
+}
+
+/**
+ * The error of a failed model request. A `402` / `403` whose body names a spent quota (OpenRouter's
+ * `error.metadata.limit_source`, see `openRouterQuotaError`) is ACP's `QUOTA_EXCEEDED` (-32003)
+ * with the pool in `data`; any other failure keeps the code `-32000 - status`.
+ */
+async function apiError(label: string, response: Response): Promise<Error> {
+  const errBody = await response.text().catch(() => response.statusText);
+  const message = `${label} (${response.status}): ${errBody.slice(0, 600)}`;
+  if (response.status === 402 || response.status === 403) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(errBody);
+    } catch {
+      parsed = undefined;
+    }
+    const data = openRouterQuotaError(parsed);
+    if (data) return Object.assign(new Error(message), { code: QUOTA_EXCEEDED, data });
+  }
+  return Object.assign(new Error(message), { code: -32000 - response.status });
 }
 
 /** A model call's usage, plus the cost the API reported for it (OpenRouter's `usage.cost`, USD). */

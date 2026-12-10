@@ -14,6 +14,7 @@ import {
   type ContentBlock,
   type Implementation,
   type PromptDelivery,
+  type QuotaStatusResponse,
   type SessionConfigOption,
   type SessionUpdate,
   type StopReason,
@@ -70,6 +71,12 @@ export interface AcpSessionSnapshot {
    * `null` before the first one and after one that clears everything.
    */
   context: UsageState | null;
+  /**
+   * **UNSTABLE** (ACP quota status): the agent's quota snapshot (`pools`, in display order),
+   * fetched after `initialize` and replaced by every `quota/status_update`. `null` when the agent
+   * doesn't advertise `quota`, before the first snapshot, and when it could not be read.
+   */
+  quota: QuotaStatusResponse | null;
   error: string | null;
 }
 
@@ -162,6 +169,7 @@ export class AcpSessionStore {
     pending: [],
     usage: null,
     context: null,
+    quota: null,
     error: null,
   };
 
@@ -210,8 +218,14 @@ export class AcpSessionStore {
         const transport = this.#options.createTransport();
         const client = new AcpClient(transport, this.#options.clientOptions);
         this.#client = client;
+        client.onQuotaStatus((quota) => {
+          if (this.#client === client) this.#setState({ quota });
+        });
 
         const initRes = await client.initialize();
+        // Quota belongs to the connection, not the session: asked for at once, never awaited (a
+        // failure only means the quota is unknown).
+        if (client.supportsQuota) client.quotaStatus().catch(() => {});
         const sessRes = await client.newSession(this.#options.sessionParams);
         if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         client.onUpdate((n) => {
@@ -584,6 +598,16 @@ export class AcpSessionStore {
     return this.#stream!;
   }
 
+  /**
+   * **UNSTABLE**: asks the agent for its quota snapshot again (e.g. when a quota panel opens);
+   * the result lands in `quota`. Does nothing for an agent without `quota`; failures are ignored.
+   */
+  async refreshQuota(): Promise<void> {
+    const client = this.#client;
+    if (!client?.supportsQuota) return;
+    await client.quotaStatus().catch(() => {});
+  }
+
   /** Updates an ACP session config option (e.g. `"model"`). */
   async setConfigOption(configId: string, value: string | boolean): Promise<void> {
     const sid = await this.connect();
@@ -616,6 +640,7 @@ export class AcpSessionStore {
       pending: [],
       usage: null,
       context: null,
+      quota: null,
       error: null,
     });
   }

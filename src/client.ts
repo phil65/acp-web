@@ -27,6 +27,7 @@ import {
   type PermissionOption,
   type PromptDelivery,
   type PromptResponse,
+  type QuotaStatusResponse,
   type ReplayFrom,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
@@ -229,6 +230,9 @@ export class AcpClient {
   readonly #pending = new Map<string | number, PendingRequest>();
   readonly #activeTurnRejecters = new Set<(err: Error) => void>();
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
+  readonly #notificationListeners = new Set<(method: string, params: unknown) => void>();
+  readonly #quotaListeners = new Set<(snapshot: QuotaStatusResponse) => void>();
+  #quota: QuotaStatusResponse | null = null;
   readonly #unsubMessage: () => void;
   readonly #unsubClose?: () => void;
 
@@ -293,6 +297,22 @@ export class AcpClient {
     return (["steer", "queue"] as const).filter((d) => caps[d] != null);
   }
 
+  /**
+   * **UNSTABLE** (ACP quota status): whether the agent advertised `capabilities.quota`, i.e.
+   * answers `quota/status` and may send `quota/status_update`.
+   */
+  get supportsQuota(): boolean {
+    return this.#initializeResponse?.capabilities?.quota != null;
+  }
+
+  /**
+   * **UNSTABLE**: the quota snapshot the client holds: the last `quotaStatus()` result or
+   * `quota/status_update`, whichever arrived last; `null` before the first one.
+   */
+  get quota(): QuotaStatusResponse | null {
+    return this.#quota;
+  }
+
   #rejectAllPending(err: Error): void {
     for (const { reject } of this.#pending.values()) reject(err);
     this.#pending.clear();
@@ -306,6 +326,39 @@ export class AcpClient {
     return () => {
       this.#updateListeners.delete(listener);
     };
+  }
+
+  /**
+   * **UNSTABLE**: called with every new quota snapshot, in the order they arrive: each
+   * `quotaStatus()` result and each `quota/status_update` (a full snapshot replacing the last).
+   */
+  onQuotaStatus(listener: (snapshot: QuotaStatusResponse) => void): () => void {
+    this.#quotaListeners.add(listener);
+    return () => {
+      this.#quotaListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Subscribes to every notification the agent sends (method and raw params, as received), the
+   * ones the client handles itself (`session/update`, `mcp/message`, `quota/status_update`)
+   * included. Meant for methods without their own hook, such as `auth/status_update` or
+   * `_`-prefixed extensions.
+   */
+  onNotification(listener: (method: string, params: unknown) => void): () => void {
+    this.#notificationListeners.add(listener);
+    return () => {
+      this.#notificationListeners.delete(listener);
+    };
+  }
+
+  /** Holds a snapshot (a `quota/status` result or `quota/status_update`) and tells the listeners. */
+  #setQuota(raw: unknown): QuotaStatusResponse | null {
+    if (!raw || typeof raw !== "object" || !Array.isArray((raw as { pools?: unknown }).pools)) return null;
+    const snapshot = raw as QuotaStatusResponse;
+    this.#quota = snapshot;
+    for (const listener of this.#quotaListeners) listener(snapshot);
+    return snapshot;
   }
 
   async #handleIncoming(msg: JsonRpcMessage): Promise<void> {
@@ -327,11 +380,24 @@ export class AcpClient {
     // 2. Notification from agent (`session/update`, `mcp/message`, etc.)
     if ("method" in msg && !("id" in msg)) {
       const notifMsg = msg as JsonRpcNotification;
+      for (const listener of this.#notificationListeners) {
+        try {
+          listener(notifMsg.method, notifMsg.params);
+        } catch {
+          // a throwing observer must not stop the client's own handling
+        }
+      }
       if (notifMsg.method === "session/update" && notifMsg.params && typeof notifMsg.params === "object") {
         const notif = notifMsg.params as SessionUpdateNotification;
         for (const listener of this.#updateListeners) {
           listener(notif);
         }
+        return;
+      }
+
+      // Only from an agent that advertised `quota` (it must not send it otherwise).
+      if (notifMsg.method === "quota/status_update" && this.supportsQuota) {
+        this.#setQuota(notifMsg.params);
         return;
       }
 
@@ -563,6 +629,34 @@ export class AcpClient {
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
       ...(options.configOptions !== undefined ? { configOptions: options.configOptions } : {}),
       ...(options._meta !== undefined ? { _meta: options._meta } : {}),
+    });
+  }
+
+  /**
+   * **UNSTABLE** (ACP quota status): asks the agent for its quota snapshot (`quota/status`; no
+   * session needed). The result becomes `client.quota` and goes to `onQuotaStatus` listeners in
+   * the order it arrived relative to `quota/status_update`s. Rejects locally with `AcpError`
+   * `-32601` when the agent did not advertise `capabilities.quota` (nothing is sent). A failure
+   * means the quota is unknown, nothing else.
+   */
+  quotaStatus(): Promise<QuotaStatusResponse> {
+    if (!this.supportsQuota) {
+      return Promise.reject(new AcpError(-32601, "The agent does not advertise quota status"));
+    }
+    return new Promise<QuotaStatusResponse>((resolve, reject) => {
+      this.#startRequest(
+        "quota/status",
+        {},
+        {
+          // Applied while the response is dispatched, so a later `quota/status_update` replaces it.
+          resolve: (result) => {
+            const snapshot = this.#setQuota(result);
+            if (snapshot) resolve(snapshot);
+            else reject(new AcpError(-32603, "Invalid quota/status result: pools must be an array"));
+          },
+          reject,
+        },
+      ).catch(reject);
     });
   }
 
@@ -842,6 +936,8 @@ export class AcpClient {
     this.#unsubMessage();
     this.#unsubClose?.();
     this.#updateListeners.clear();
+    this.#notificationListeners.clear();
+    this.#quotaListeners.clear();
     this.#rejectAllPending(new AcpError(-32000, "AcpClient disposed"));
     this.#transport.close();
   }

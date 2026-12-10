@@ -24,6 +24,8 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
   cancel: () => Promise<void>;
   setModel: (modelId: string) => Promise<void>;
   setConfigOption: (configId: string, value: string | boolean) => Promise<void>;
+  /** **UNSTABLE**: asks the agent for its quota snapshot again (`quota`). */
+  refreshQuota: () => Promise<void>;
   reset: () => void;
   store: AcpSessionStore;
 }
@@ -85,6 +87,7 @@ export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResul
     cancel: () => store.cancel(),
     setModel: (modelId) => store.setModel(modelId),
     setConfigOption: (configId, value) => store.setConfigOption(configId, value),
+    refreshQuota: () => store.refreshQuota(),
     reset: () => store.reset(),
     store,
   };
