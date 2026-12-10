@@ -8,6 +8,7 @@ import {
 import {
   AcpError,
   REQUEST_CANCELLED,
+  applyUsageUpdate,
   type AcpTransport,
   type AgentCapabilities,
   type ContentBlock,
@@ -16,8 +17,8 @@ import {
   type SessionConfigOption,
   type SessionUpdate,
   type StopReason,
-  type Cost,
   type Usage,
+  type UsageState,
 } from "./protocol.js";
 
 export type AcpSessionStatus = "idle" | "connecting" | "ready" | "streaming" | "error";
@@ -63,8 +64,12 @@ export interface AcpSessionSnapshot {
   /** Sent messages not inserted yet, in send order. */
   pending: readonly AcpPendingMessage[];
   usage: Usage | null;
-  /** The agent's last `usage_update`: tokens in context, the context window, the session's cost so far. */
-  context: { used: number; size: number; cost: Cost | null } | null;
+  /**
+   * The agent's `usage_update`s folded together (each one is a patch): tokens in context, the
+   * context window, the session's cost so far; a value the agent cleared or never sent is `null`.
+   * `null` before the first one and after one that clears everything.
+   */
+  context: UsageState | null;
   error: string | null;
 }
 
@@ -557,7 +562,7 @@ export class AcpSessionStore {
         this.#setState({ configOptions: u.configOptions });
         break;
       case "usage_update":
-        this.#setState({ context: { used: u.used, size: u.size, cost: u.cost ?? null } });
+        this.#setState({ context: applyUsageUpdate(this.#snapshot.context, u) });
         break;
       case "state_update":
         if (u.state === "idle") {

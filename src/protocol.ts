@@ -700,6 +700,61 @@ export type PlanUpdateContent =
   | { type: "items"; planId: string; entries: PlanEntry[]; _meta?: Meta | null }
   | { type: "markdown"; planId: string; content: string; path?: string | null; _meta?: Meta | null };
 
+/**
+ * `usage_update`: context window and cost of a session, as a patch (ACP v2, schema
+ * v2.0.0-beta.6). For `used`, `size` and `cost`: omitted keeps the last reported value, `null`
+ * clears it, a value replaces it. `_meta`: omitted keeps, `null` clears, an object patches the
+ * stored metadata by top-level key (a key set to `null` is removed). ACP v1 agents always send
+ * `used` and `size`, a full update that is also a valid patch. `applyUsageUpdate` folds one in.
+ */
+export interface UsageUpdate {
+  sessionUpdate: "usage_update";
+  /** Tokens currently in context. */
+  used?: number | null;
+  /** The context window in tokens. */
+  size?: number | null;
+  /** The session's cumulative cost. */
+  cost?: Cost | null;
+  _meta?: Meta | null;
+}
+
+/** A session's context usage after folding in `usage_update` patches (see `applyUsageUpdate`). */
+export interface UsageState {
+  used: number | null;
+  size: number | null;
+  cost: Cost | null;
+  /** Present only while the agent has metadata set. */
+  _meta?: Meta;
+}
+
+/**
+ * Applies a `usage_update` patch to the last state (`null` before the first one). Returns
+ * `null` when the patch clears everything.
+ */
+export function applyUsageUpdate(
+  prev: UsageState | null,
+  update: Omit<UsageUpdate, "sessionUpdate">,
+): UsageState | null {
+  const pick = <T>(next: T | null | undefined, old: T | null): T | null =>
+    next === undefined ? old : next;
+  const used = pick(update.used, prev?.used ?? null);
+  const size = pick(update.size, prev?.size ?? null);
+  const cost = pick(update.cost, prev?.cost ?? null);
+  let meta: Meta | undefined = prev?._meta;
+  if (update._meta === null) {
+    meta = undefined;
+  } else if (update._meta !== undefined) {
+    const merged: Meta = { ...meta };
+    for (const [key, value] of Object.entries(update._meta)) {
+      if (value === null) delete merged[key];
+      else merged[key] = value;
+    }
+    meta = Object.keys(merged).length > 0 ? merged : undefined;
+  }
+  if (used === null && size === null && cost === null && meta === undefined) return null;
+  return { used, size, cost, ...(meta ? { _meta: meta } : {}) };
+}
+
 export type SessionUpdate =
   | {
       sessionUpdate: "user_message_chunk";
@@ -771,13 +826,7 @@ export type SessionUpdate =
       updatedAt?: string | null;
       _meta?: Meta | null;
     }
-  | {
-      sessionUpdate: "usage_update";
-      used: number;
-      size: number;
-      cost?: Cost | null;
-      _meta?: Meta | null;
-    }
+  | UsageUpdate
   | {
       sessionUpdate: "replay_complete";
       _meta?: Meta | null;
@@ -837,7 +886,6 @@ export interface McpHandlerLike {
   } | null>;
 }
 
-/** Structured ACP protocol error thrown by `AcpClient`. */
 /**
  * JSON-RPC error code for a request cancelled with `$/cancel_request`. A `session/prompt`
  * withdrawn before the agent inserted it fails with this code.

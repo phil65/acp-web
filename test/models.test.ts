@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AcpClient,
   AcpSessionStore,
+  applyUsageUpdate,
   createByokTransport,
   describeModel,
   fetchModelList,
@@ -632,7 +633,9 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     await client.initialize();
     const session = await client.newSession({});
     await client.prompt(session.sessionId, "hi"); // answered before the list: no window yet
-    expect(updates).toHaveLength(0);
+    expect(updates).toEqual([
+      { sessionUpdate: "usage_update", used: 87, size: null, cost: { amount: 0.5, currency: "USD" } },
+    ]);
     releaseList();
     await new Promise((r) => setTimeout(r, 20));
     expect(updates.at(-1)).toEqual({
@@ -643,18 +646,77 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     });
   });
 
-  test("no usage_update without a known context window (size is required)", async () => {
+  test("without a known context window usage_update has `size: null`", async () => {
     const { client } = setup(false);
     using _ = client;
-    let updates = 0;
+    const updates: SessionUpdate[] = [];
     client.onUpdate(({ update }) => {
-      if (update.sessionUpdate === "usage_update") updates++;
+      if (update.sessionUpdate === "usage_update") updates.push(update);
     });
     await client.initialize();
     const session = await client.newSession({});
     const turn = await client.prompt(session.sessionId, "hi");
     expect(turn.usage?.thoughtTokens).toBe(3);
-    expect(updates).toBe(0);
+    expect(updates).toEqual([
+      { sessionUpdate: "usage_update", used: 87, size: null, cost: { amount: 0.000002214, currency: "USD" } },
+    ]);
+  });
+
+  test("switching to a model without a known window clears `size`", async () => {
+    const { client } = setup();
+    using _ = client;
+    const updates: SessionUpdate[] = [];
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "usage_update") updates.push(update);
+    });
+    await client.initialize();
+    const session = await client.newSession({});
+    await new Promise((r) => setTimeout(r, 20));
+    // No usage yet: a model switch sends nothing.
+    await client.setConfigOption(session.sessionId, "model", "other/unsized");
+    expect(updates).toHaveLength(0);
+    await client.setConfigOption(session.sessionId, "model", MODEL.id);
+    await client.prompt(session.sessionId, "hi");
+    expect(updates.at(-1)).toMatchObject({ used: 87, size: 131072 });
+    await client.setConfigOption(session.sessionId, "model", "other/unsized");
+    expect(updates.at(-1)).toEqual({
+      sessionUpdate: "usage_update",
+      used: 87,
+      size: null,
+      cost: { amount: 0.000002214, currency: "USD" },
+    });
+  });
+});
+
+describe("applyUsageUpdate (usage_update is a patch)", () => {
+  const cost = { amount: 1.5, currency: "USD" };
+
+  test("a full update replaces; omitted fields keep the last value", () => {
+    const first = applyUsageUpdate(null, { used: 10, size: 100 });
+    expect(first).toEqual({ used: 10, size: 100, cost: null });
+    expect(applyUsageUpdate(first, { used: 20 })).toEqual({ used: 20, size: 100, cost: null });
+    expect(applyUsageUpdate(first, { cost })).toEqual({ used: 10, size: 100, cost });
+    expect(applyUsageUpdate(first, {})).toEqual(first);
+  });
+
+  test("null clears a value; clearing everything gives null", () => {
+    const state = applyUsageUpdate(null, { used: 10, size: 100, cost });
+    expect(applyUsageUpdate(state, { size: null })).toEqual({ used: 10, size: null, cost });
+    expect(applyUsageUpdate(state, { used: null, size: null, cost: null })).toBeNull();
+    // A patch without values before the first update leaves nothing.
+    expect(applyUsageUpdate(null, { size: null })).toBeNull();
+  });
+
+  test("_meta patches by top-level key; null removes a key, `_meta: null` clears it", () => {
+    const state = applyUsageUpdate(null, { used: 1, _meta: { a: 1, b: { x: 1 } } });
+    expect(state?._meta).toEqual({ a: 1, b: { x: 1 } });
+    // Nested objects are replaced, not merged.
+    const patched = applyUsageUpdate(state, { _meta: { a: null, b: { y: 2 }, c: 3 } });
+    expect(patched?._meta).toEqual({ b: { y: 2 }, c: 3 });
+    expect(patched?.used).toBe(1);
+    expect(applyUsageUpdate(patched, { used: 2 })?._meta).toEqual({ b: { y: 2 }, c: 3 });
+    expect(applyUsageUpdate(patched, { _meta: null })).toEqual({ used: 1, size: null, cost: null });
+    expect(applyUsageUpdate(patched, { _meta: { b: null, c: null } })).not.toHaveProperty("_meta");
   });
 });
 
@@ -682,4 +744,33 @@ test("AcpSessionStore keeps the last usage_update as `context`", async () => {
   expect(store.getSnapshot().context).toBeNull();
   await store.send("hi");
   expect(store.getSnapshot().context).toEqual({ used: 640, size: 8000, cost: { amount: 0.0125, currency: "USD" } });
+});
+
+test("AcpSessionStore folds usage_update patches: a model without a known window clears `size`", async () => {
+  const fetch: FetchLike = async () =>
+    new Response(
+      [
+        { choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] },
+        { choices: [], usage: { prompt_tokens: 600, completion_tokens: 40, total_tokens: 640, cost: 0.0125 } },
+      ]
+        .map((c) => `data: ${JSON.stringify(c)}\n\n`)
+        .join("") + "data: [DONE]\n\n",
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  using store = new AcpSessionStore({
+    createTransport: () =>
+      createByokTransport({
+        apiKey: "k",
+        model: "m",
+        discoverModels: false,
+        availableModels: [{ id: "m", contextLength: 8000 }, { id: "n" }],
+        fetch,
+      }),
+  });
+  await store.send("hi");
+  expect(store.getSnapshot().context).toEqual({ used: 640, size: 8000, cost: { amount: 0.0125, currency: "USD" } });
+  await store.setModel("n");
+  expect(store.getSnapshot().context).toEqual({ used: 640, size: null, cost: { amount: 0.0125, currency: "USD" } });
+  await store.setModel("m");
+  expect(store.getSnapshot().context?.size).toBe(8000);
 });

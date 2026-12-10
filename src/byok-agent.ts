@@ -543,17 +543,17 @@ export class ByokAcpAgent {
   }
 
   /**
-   * ACP `usage_update` (session state): tokens in context against the model's context window,
-   * and the session's cost so far when the API reports one. `size` is required, so nothing is
-   * sent while the context window is unknown (it comes from the model list).
+   * ACP `usage_update` (session state, a patch in ACP v2): tokens in context, the model's context
+   * window and the session's cost so far when the API reports one. Sent once there is usage to
+   * report; `size` is `null` while the window is unknown (no model list yet, or a model the list
+   * doesn't size), which clears a window shown for an earlier model.
    */
   #emitUsageUpdate(session: ByokSessionState): void {
-    const size = this.#modelInfo(session.model)?.contextLength;
-    if (!size || session.contextUsed === undefined) return;
+    if (session.contextUsed === undefined && session.costUsd === undefined) return;
     this.#emitUpdate(session.sessionId, {
       sessionUpdate: "usage_update",
-      used: session.contextUsed,
-      size,
+      ...(session.contextUsed !== undefined ? { used: session.contextUsed } : {}),
+      size: this.#modelInfo(session.model)?.contextLength || null,
       ...(session.costUsd !== undefined
         ? { cost: { amount: roundCost(session.costUsd), currency: "USD" } }
         : {}),
