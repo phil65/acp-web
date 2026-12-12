@@ -41,6 +41,7 @@ import {
 } from "./page-tools.js";
 import { renderDiffView, type DiffRenderer } from "./diff.js";
 import { createLazyHighlighter, type HighlightOptions } from "./highlight.js";
+import type { GhostByokConnection, GhostChatText, GhostOptions } from "./ghost.js";
 import {
   DEFAULT_PROVIDERS,
   bridgeSessionCwd,
@@ -179,6 +180,13 @@ export interface AcpChatOptions {
   allowRemoteImages?: boolean;
   /** Custom rendering for tool calls, by tool name (`"*"`: any tool). */
   toolRenderers?: Record<string, ToolRenderer>;
+  /**
+   * Ghost-text autocomplete in the composer (grey text continuing what the user types; Tab
+   * accepts): `{ source: "byok" | "builtin" | fn, debounceMs?, minChars?, maxTokens?, model? }`.
+   * Default off: `acp-web/ui/ghost` is loaded only when this is set. The user turns it off in the
+   * settings ("Suggest completions").
+   */
+  ghost?: GhostOptions;
 }
 
 /** Events the chat dispatches on its element (`bubbles`, `composed`). */
@@ -208,6 +216,10 @@ export interface AcpChatEventMap {
   }>;
   "acp-open": CustomEvent<void>;
   "acp-close": CustomEvent<void>;
+  /** A ghost-text suggestion is shown (`ghost` option). */
+  "acp-ghost-suggestion": CustomEvent<{ text: string; source: string }>;
+  /** The user accepted a suggestion (Tab: all of it; Ctrl/Cmd+→: its next word, `partial`). */
+  "acp-ghost-accepted": CustomEvent<{ text: string; source: string; partial: boolean }>;
 }
 
 /** The mounted chat. */
@@ -439,6 +451,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const endedTurns = new Set<string>();
   const announced = new Set<string>();
   let lastError: string | null = null;
+  /** Ghost-text autocomplete (`ghost` option), once `acp-web/ui/ghost` has loaded. */
+  let ghost: GhostChatText | null = null;
 
   // ----- DOM -------------------------------------------------------------------------------
   const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
@@ -510,6 +524,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   );
   const httpGroup = h("div", { class: "settings-group" }, field("ACP endpoint", httpUrlInput), field("X-API-Key", httpKeyInput));
   const saveBtn = h("button", { type: "submit", class: "primary", text: "Save & connect" });
+  /** "Suggest completions", filled in when `acp-web/ui/ghost` loads. */
+  const ghostSlot = options.ghost ? h("div", { class: "ghost-setting" }) : null;
   const settingsForm = h(
     "form",
     { class: "settings", part: "settings" },
@@ -517,6 +533,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     byokGroup,
     bridgeGroup,
     httpGroup,
+    ghostSlot,
     h("div", { class: "settings-footer" }, saveBtn),
   );
   for (const group of [byokGroup, bridgeGroup, httpGroup]) group.style.cssText = "display:flex;flex-direction:column;gap:10px";
@@ -655,6 +672,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const origin = typeof location === "object" && location.origin && location.origin !== "null" ? location.origin : "https://your.site";
     bridgeCmd.textContent = (options.bridgeCommand ?? defaultBridgeCommand)(origin);
     settingsForm.hidden = !settingsOpen;
+    ghost?.syncSetting();
     renderConnection();
   }
 
@@ -766,6 +784,20 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     return pageServerUsed() ? { [options.toolServerName ?? "page"]: pageTools, ...extra } : { ...extra };
   }
 
+  /** The BYOK provider, key and model of the settings. */
+  function byokConnection(s: AcpChatSettings): Required<Pick<GhostByokConnection, "api" | "baseUrl" | "apiKey" | "model">> & {
+    headers?: Record<string, string>;
+  } {
+    const p = findPreset(providers, s.provider);
+    return {
+      api: p?.api ?? "openai",
+      apiKey: s.apiKey.trim() || "no-key",
+      model: s.model.trim() || p?.defaultModel || "",
+      baseUrl: p?.custom ? s.baseUrl.trim() : p?.baseUrl || s.baseUrl.trim(),
+      ...(p?.headers ? { headers: p.headers({ appName: options.appName ?? title }) } : {}),
+    };
+  }
+
   function makeTransport(s: AcpChatSettings, servers: Record<string, McpHandlerLike>): { transport: AcpTransport; inProcess: boolean } {
     const custom = options.createTransport?.({ ...s });
     if (custom) return { transport: custom, inProcess: false };
@@ -781,14 +813,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       };
     }
     const p = preset();
-    const baseUrl = p?.custom ? s.baseUrl.trim() : p?.baseUrl || s.baseUrl.trim();
+    const conn = byokConnection(s);
     return {
       transport: createByokTransport({
-        provider: p?.api ?? "openai",
-        apiKey: s.apiKey.trim() || "no-key",
-        model: s.model.trim() || p?.defaultModel || "",
-        baseUrl,
-        ...(p?.headers ? { headers: p.headers({ appName: options.appName ?? title }) } : {}),
+        provider: conn.api,
+        apiKey: conn.apiKey,
+        model: conn.model,
+        baseUrl: conn.baseUrl,
+        ...(conn.headers ? { headers: conn.headers } : {}),
         mcpHandlers: Object.values(servers),
         availableModels: p?.models ?? [],
         discoverModels: true,
@@ -1672,6 +1704,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const autosize = () => {
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight + 2, 200)}px`;
+    ghost?.sync();
   };
   input.addEventListener("input", () => {
     autosize();
@@ -1702,6 +1735,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         return;
       }
     }
+    if (ghost?.handleKey(e)) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       composer.requestSubmit();
@@ -1833,6 +1867,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       disposeStore();
       destroyed = true;
       offHighlight?.();
+      ghost?.dispose();
+      ghost = null;
       if (typeof document === "object") document.removeEventListener("keydown", onKey);
       root.replaceChildren();
     },
@@ -1849,6 +1885,36 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
     }
   });
+
+  // ----- ghost text (optional: loaded only with the `ghost` option) -------------------------
+  if (options.ghost) {
+    const opts = options.ghost;
+    import("./ghost.js")
+      .then((m) => {
+        if (destroyed) return;
+        ghost = m.attachGhostText(opts, {
+          input,
+          settingsSlot: ghostSlot,
+          // Not while a turn runs (a parallel paid request, rate limits), nor with a menu open.
+          idle: () => !menu && !argsState && !preparing && snapshot?.status !== "streaming" && snapshot?.status !== "connecting",
+          messages: () => (snapshot?.messages ?? []).map((msg) => ({ role: msg.role, text: msg.text })),
+          emit,
+          // The user's BYOK provider, in BYOK mode only (other modes have no key to use).
+          byok: () =>
+            settings.mode === "byok" && ready()
+              ? { ...byokConnection(settings), preset: preset(), ...(fetchImpl ? { fetch: fetchImpl } : {}) }
+              : null,
+          setting: {
+            get: () => settings.ghostText,
+            set: (on) => {
+              settings.ghostText = on;
+              saveSettings(storage, storageKey, settings);
+            },
+          },
+        });
+      })
+      .catch((err) => console.debug("acp-web: ghost text could not load", err));
+  }
 
   syncSettingsForm();
   render();

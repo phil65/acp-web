@@ -4,7 +4,8 @@
  * tool calls, permission prompts, the agent's options and usage. Page functions become MCP tools,
  * page prompt templates MCP prompts (the `/` menu) and page resources MCP resources (`@`).
  *
- * This is the only entry point that imports `@pierre/words`; it loads on first use.
+ * This is the only entry point that imports `@pierre/words`; it loads on first use. Ghost-text
+ * autocomplete (`ghost` option) is `acp-web/ui/ghost`, loaded only when that option is set.
  */
 
 export {
@@ -17,6 +18,8 @@ export {
   type ToolRenderer,
 } from "./chat.js";
 export { renderDiffView, type DiffRenderer, type DiffViewOptions, type V1Diff } from "./diff.js";
+// Types only: the ghost-text module itself loads on demand (`ghost` option, or `acp-web/ui/ghost`).
+export type { GhostContext, GhostMessage, GhostOptions, GhostSource } from "./ghost.js";
 export {
   DEFAULT_HIGHLIGHT_LANGS,
   createLazyHighlighter,
