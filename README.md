@@ -40,7 +40,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Model lists without provider upkeep** — the BYOK agent's Model option fills itself from the provider's `GET /models` (OpenAI's shape; OpenRouter's fields, plus the other spellings of Vercel AI Gateway, Anthropic and Gemini), with context size and prices where the list has them. `fetchModelList` / `parseModelList` / `isChatModel` are exported for your own pickers.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
-- **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), tool calls, permission prompts, model options and usage; page functions as MCP tools in a few lines.
+- **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), optional code highlighting (`@pierre/highlights`), tool calls with diffs, permission prompts, model options and usage; page functions as MCP tools in a few lines.
 - **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency, React StrictMode-safe).
 - **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic MCP server injection for both v2 (`session/new`, `session/resume`, `session/fork` with `type: "stdio"`) and v1 (`session/new`, `session/load` untagged), `--unset-env`, `/health` endpoint, and explicit `Origin` allow-listing.
 
@@ -301,6 +301,10 @@ export function ChatPanel({ apiKey }: { apiKey: string }) {
 }
 ```
 
+A tool call (`CollectedToolCall`, in `turn.toolCalls` and the store's messages) carries its
+content blocks as `content` and its ACP `diff` content (changed files and an optional patch) as
+`diffs`.
+
 `AcpSessionStore` / `useAcpSession` also hold the agent's quota snapshot as `quota` (`null` without
 the `quota` capability; fetched after `initialize`, replaced by each `quota/status_update`;
 `refreshQuota()` asks again, e.g. when a quota panel opens).
@@ -431,7 +435,9 @@ chat.open();
 | `getContext` | text added to each message, shown in the message too |
 | `attachments` | composer toggles that attach an image (a data URL) to the next message |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
-| `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or add code highlighting (returns escaped HTML) |
+| `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }`; off by default |
+| `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or your own code highlighting (returns escaped HTML) |
+| `renderDiff` | replace the view of a tool call's `diff` content |
 | `modes`, `providers`, `defaultSettings`, `storage`, `storageKey` | which connections and BYOK providers are offered, and where settings are kept |
 | `byokOptions`, `sessionMeta`, `clientInfo`, `prepare`, `createTransport`, `fetch` | connection details (e.g. `maxSteps`, Claude Code `_meta`, an async setup step) |
 | `onPermissionRequest` | answer permission requests yourself (default: a prompt in the chat) |
@@ -452,6 +458,26 @@ leak in; restyle it with CSS custom properties on the element (`--acp-chat-bg`, 
 (`header`, `messages`, `composer`, `settings`, `tool-call`, `markdown`, …) or the `styles` option.
 Unset properties follow `prefers-color-scheme` (or `theme`). Slots take your own elements:
 `header`, `empty`, `composer`, `footer` (`<button slot="header">`).
+
+**Code highlighting** is off by default: nothing is loaded. With `highlight: true`,
+[`@pierre/highlights`](https://github.com/pierrecomputer/pierre/tree/main/packages/highlights)
+(WebAssembly lexers, no dependencies; install it next to `acp-web`, it is an optional peer
+dependency) is loaded the first time a code block appears: its `/core` entry, a light and a dark
+theme (they follow the chat's theme through CSS `light-dark()`), and that block's language, each
+language on its own. About 25 KB gzip for core and themes, 2-11 KB per language. The default languages are
+`DEFAULT_HIGHLIGHT_LANGS` (typescript for js/ts/jsx/tsx, python, rust, json, shellscript, html,
+css, yaml, diff); `highlight: { langs: ["typescript", "toml"] }` picks others. Unknown languages
+and failed loads stay plain. Without a bundler, map one more name:
+`"@pierre/highlights/core": "https://cdn.jsdelivr.net/npm/@pierre/highlights@0.7.0/dist/core.js"`
+(languages and themes load next to it). A bundler that can't follow that gets
+`highlight: { load: (path) => import(\`@pierre/highlights/${path}\`) }`.
+
+**Diffs.** A tool call's ACP `diff` content shows as the list of changed files (operation, path,
+`from → to` for renames) and, when the agent sends a `patch`, a unified view per file: hunks,
+added and removed lines, files folded when the patch is long, highlighted when `highlight` is on.
+The chat computes no diffs itself; patch text is only ever set as text. For a richer view, pass
+`renderDiff(diff, element)`, for example with [`@pierre/diffs`](https://diffs.com) (heavier: it
+brings Shiki and more, so it is not a dependency here).
 
 **Markdown and safety.** Agent output is untrusted (the page keeps API keys in `localStorage`).
 Markdown is rendered by [`@pierre/words`](https://github.com/pierrecomputer/pierre/tree/main/packages/words)
@@ -485,7 +511,7 @@ export function Chat() {
 | `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toolsFromMcpHandler`, `applyUsageUpdate`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `openRouterQuotaError`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
-| `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `createMarkdownView`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`) |
+| `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
 | `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 | `acp-web/stdio` | Node.js 20+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
 

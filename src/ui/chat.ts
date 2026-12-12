@@ -22,6 +22,8 @@ import {
   type MarkdownView,
 } from "./markdown.js";
 import { createPageToolServer, type PageTool } from "./page-tools.js";
+import { renderDiffView, type DiffRenderer } from "./diff.js";
+import { createLazyHighlighter, type HighlightOptions } from "./highlight.js";
 import {
   DEFAULT_PROVIDERS,
   bridgeSessionCwd,
@@ -118,8 +120,16 @@ export interface AcpChatOptions {
   styles?: string;
   /** Replaces the Markdown renderer (see `MarkdownRendererFactory`). */
   renderMarkdown?: MarkdownRendererFactory;
-  /** Code highlighting for Markdown code blocks (trusted: returns escaped HTML). */
+  /**
+   * Code highlighting with `@pierre/highlights` (optional peer dependency): `true` or options.
+   * Default off: nothing is loaded. Its core, themes and each language load when a code block in
+   * that language first appears; until then, and for other languages, code is plain.
+   */
+  highlight?: boolean | HighlightOptions;
+  /** Your own code highlighting for Markdown code blocks (trusted: returns escaped HTML); wins over `highlight`. */
   highlightCode?: HighlightCode;
+  /** Replaces the built-in view of a tool call's `diff` content (file list and patch). */
+  renderDiff?: DiffRenderer;
   /** Load images linked in the agent's Markdown. Default `false`. */
   allowRemoteImages?: boolean;
   /** Custom rendering for tool calls, by tool name (`"*"`: any tool). */
@@ -223,6 +233,9 @@ const STOP_NOTES: Record<string, string> = {
 
 interface ToolView {
   el: HTMLElement;
+  diffs: HTMLElement;
+  /** The `diffs` array the diff view shows. */
+  diffSrc?: CollectedToolCall["diffs"] | null;
   status: HTMLElement;
   name: HTMLElement;
   body: HTMLElement;
@@ -269,7 +282,16 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     Object.assign(settings, { provider: providers[0]!.id, baseUrl: providers[0]!.baseUrl, model: providers[0]!.defaultModel });
   }
   const renderMarkdown = options.renderMarkdown ?? createMarkdownView;
-  const markdownOptions = { highlightCode: options.highlightCode, allowRemoteImages: options.allowRemoteImages };
+  const highlighter = options.highlight ? createLazyHighlighter(options.highlight === true ? {} : options.highlight) : null;
+  const highlightCode: HighlightCode | undefined =
+    options.highlightCode ??
+    (highlighter ? (code, language) => (highlighter.want(language) ? highlighter.html(code, language) : null) : undefined);
+  const markdownOptions = { highlightCode, allowRemoteImages: options.allowRemoteImages };
+  const diffOptions = {
+    tokens: highlighter
+      ? (code: string, language: string) => (highlighter.want(language) ? highlighter.tokens(code, language) : null)
+      : undefined,
+  };
   const pageTools = createPageToolServer(options.toolServerName ?? "page");
   for (const tool of options.tools ?? []) pageTools.tools.set(tool.name, tool);
 
@@ -839,6 +861,23 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     };
   }
 
+  function renderDiffs(tv: ToolView, tc: CollectedToolCall): void {
+    if (tv.diffSrc === tc.diffs) return;
+    tv.diffSrc = tc.diffs;
+    const diffs = tc.diffs ?? [];
+    tv.diffs.replaceChildren();
+    for (const diff of diffs) {
+      const box = h("div", { part: "diff" });
+      try {
+        if (options.renderDiff) options.renderDiff(diff, box);
+        else renderDiffView(diff, box, diffOptions);
+      } catch (err) {
+        box.textContent = `Diff view failed: ${errorText(err)}`;
+      }
+      tv.diffs.append(box);
+    }
+  }
+
   function updateTool(view: MessageView, tc: CollectedToolCall): void {
     let tv = view.toolViews!.get(tc.toolCallId);
     if (!tv) {
@@ -847,9 +886,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       const body = h("div", { class: "tool-body" });
       const details = h("details", { class: "tool-details" }, h("summary", {}, status, name), body);
       const custom = h("div", { class: "tool-custom" });
+      const diffs = h("div", { class: "tool-diffs" });
       const gallery = h("div", { class: "gallery" });
-      const el = h("div", { class: "tool", part: "tool-call" }, details, custom, gallery);
-      tv = { el, status, name, body, custom, gallery, imageCount: 0, last: null };
+      const el = h("div", { class: "tool", part: "tool-call" }, details, diffs, custom, gallery);
+      tv = { el, diffs, diffSrc: undefined, status, name, body, custom, gallery, imageCount: 0, last: null };
       view.toolViews!.set(tc.toolCallId, tv);
       view.tools!.append(el);
     }
@@ -875,6 +915,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       tv.gallery.append(imageEl(`data:${img.mimeType};base64,${img.data}`, `${tc.title || "Tool"} image`));
     }
     tv.imageCount = imgs.length;
+    renderDiffs(tv, tc);
     const renderer = options.toolRenderers?.[tc.name ?? ""] ?? options.toolRenderers?.[tc.title] ?? options.toolRenderers?.["*"];
     if (renderer) {
       try {
@@ -1210,10 +1251,23 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       if (destroyed) return;
       disposeStore();
       destroyed = true;
+      offHighlight?.();
       if (typeof document === "object") document.removeEventListener("keydown", onKey);
       root.replaceChildren();
     },
   };
+
+  const offHighlight = highlighter?.onLoad(() => {
+    for (const view of views.values()) {
+      view.md?.refresh?.();
+      for (const tv of view.toolViews?.values() ?? []) {
+        if (tv.last?.diffs?.length) {
+          tv.diffSrc = null;
+          renderDiffs(tv, tv.last);
+        }
+      }
+    }
+  });
 
   syncSettingsForm();
   render();

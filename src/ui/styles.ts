@@ -277,6 +277,41 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 }
 .lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; background: #fff; box-shadow: 0 10px 40px rgb(0 0 0 / 45%); }
 
+/* Diffs (tool call \`diff\` content). */
+.tool-diffs { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 8px; }
+.tool-diffs:empty { display: none; }
+.diff { display: flex; flex-direction: column; gap: 4px; }
+.diff-files { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; font: 11.5px/1.5 var(--_mono); }
+.diff-files li, div.diff-files { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.diff-op {
+  flex-shrink: 0; width: 16px; text-align: center; border-radius: 4px; font-weight: 600; font-size: 10.5px;
+  color: var(--_muted); background: var(--_code-bg);
+}
+.diff-op.add { color: var(--_ok); }
+.diff-op.delete { color: var(--_danger); }
+.diff-op.modify, .diff-op.rename, .diff-op.copy { color: var(--_warn); }
+.diff-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.diff-type { color: var(--_muted); }
+.diff-file { border: 1px solid var(--_border); border-radius: 6px; overflow: hidden; background: var(--_code-bg); }
+.diff-file > summary {
+  display: flex; align-items: center; gap: 8px; padding: 3px 8px; cursor: pointer;
+  font: 11.5px/1.6 var(--_mono); background: var(--_surface);
+}
+.diff-file > summary .diff-path { flex: 1; }
+.diff-stat { font-size: 10.5px; }
+.diff-stat.add { color: var(--_ok); }
+.diff-stat.del { color: var(--_danger); }
+.diff-body { overflow: auto; max-height: 360px; font: 11.5px/1.5 var(--_mono); }
+.diff-line { white-space: pre; padding: 0 8px; min-width: max-content; }
+.diff-line.add { background: color-mix(in srgb, var(--_ok) 14%, transparent); }
+.diff-line.del { background: color-mix(in srgb, var(--_danger) 14%, transparent); }
+.diff-line.hunk { color: var(--_muted); background: color-mix(in srgb, var(--_accent) 9%, transparent); }
+.diff-line.note { color: var(--_muted); font-style: italic; }
+.diff-sign { display: inline-block; width: 1.2em; color: var(--_muted); user-select: none; }
+.diff-line.add .diff-sign { color: var(--_ok); }
+.diff-line.del .diff-sign { color: var(--_danger); }
+.diff-text { margin: 0; padding: 6px 8px; max-height: 300px; overflow: auto; font: 11.5px/1.5 var(--_mono); white-space: pre; }
+
 /* Markdown (words' DOM renderer: data-markdown="…" elements). */
 .md { overflow-wrap: anywhere; }
 .md[data-markdown-fallback] { white-space: pre-wrap; }

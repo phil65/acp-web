@@ -30,6 +30,8 @@ export interface MarkdownView {
   update(text: string, streaming: boolean): void;
   /** Renders a scheduled update now (updates during a stream are coalesced to one per frame). */
   flush?(): void;
+  /** Renders everything again (e.g. once code highlighting for a language has loaded). */
+  refresh?(): void;
   dispose(): void;
 }
 
@@ -184,6 +186,14 @@ export function createMarkdownView(target: HTMLElement, options: MarkdownViewOpt
     },
     flush() {
       if (scheduled) render();
+    },
+    refresh() {
+      // words reuses the output of finished blocks: a fresh renderer formats them again.
+      if (!renderer || disposed) return;
+      const create = wordsLoaded;
+      renderer.disconnect();
+      renderer = null;
+      if (create) attach(create);
     },
     dispose() {
       disposed = true;

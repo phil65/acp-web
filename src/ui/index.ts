@@ -14,6 +14,14 @@ export {
   type ChatAttachment,
   type ToolRenderer,
 } from "./chat.js";
+export { renderDiffView, type DiffRenderer, type DiffViewOptions, type V1Diff } from "./diff.js";
+export {
+  DEFAULT_HIGHLIGHT_LANGS,
+  createLazyHighlighter,
+  type CodeToken,
+  type HighlightOptions,
+  type LazyHighlighter,
+} from "./highlight.js";
 export { defineAcpChatElement, type AcpChatElement } from "./element.js";
 export { createPageToolServer, type PageTool, type PageToolResult } from "./page-tools.js";
 export {

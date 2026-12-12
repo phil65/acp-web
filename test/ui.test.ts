@@ -1,5 +1,6 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import type { FetchLike, JsonRpcMessage } from "../src/index.js";
 
 // happy-dom replaces fetch, Response, WebSocket, …: keep Bun's for the mocked network.
@@ -8,10 +9,22 @@ const NativeReadableStream = ReadableStream;
 GlobalRegistrator.register({ url: "https://demo.example/" });
 afterAll(() => GlobalRegistrator.unregister());
 
+// Counts imports of @pierre/highlights/core. The mock builds the real module from the two files
+// core.js re-exports, only when something imports it.
+const highlightsCoreUrl = import.meta.resolve("@pierre/highlights/core");
+let highlightsImports = 0;
+mock.module(fileURLToPath(highlightsCoreUrl), () => {
+  highlightsImports++;
+  return {
+    ...require(fileURLToPath(new URL("./highlighter.js", highlightsCoreUrl))),
+    ...require(fileURLToPath(new URL("./live.js", highlightsCoreUrl))),
+  };
+});
+
 const { createMemoryTransportPair } = await import("../src/index.js");
 const ui = await import("../src/ui/index.js");
 const md = await import("../src/ui/markdown.js");
-const { mountAcpChat, defineAcpChatElement, createMarkdownView, safeMarkdownUrl, loadSettings, saveSettings, defaultSettings } = ui;
+const { mountAcpChat, defineAcpChatElement, createMarkdownView, safeMarkdownUrl, loadSettings, saveSettings, defaultSettings, renderDiffView } = ui;
 
 function sse(chunks: (object | "[DONE]")[]): Response {
   const encoder = new TextEncoder();
@@ -467,5 +480,178 @@ describe("mountAcpChat", () => {
     expect(custom.chat).not.toBeNull();
     expect(custom.shadowRoot?.querySelector(".title-text")?.textContent).toBe("Demo");
     custom.remove();
+  });
+});
+
+describe("code highlighting (@pierre/highlights, optional)", () => {
+  const codeAnswer = (lang: string, code: string) =>
+    byokFetch([[{ choices: [{ delta: { content: "```" + lang + "\n" + code + "\n```\n" }, finish_reason: "stop" }] }, "[DONE]"]]);
+  const keyStorage = () => memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-test" }) });
+  const code = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector(".msg-assistant pre code");
+
+  test("off by default: code stays plain and @pierre/highlights is never imported", async () => {
+    const chat = mountAcpChat(host(), { storage: keyStorage(), fetch: codeAnswer("ts", "const x = 1;") });
+    await chat.send("code please");
+    await until(() => code(chat));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(code(chat)!.querySelector("span[style]")).toBeNull();
+    expect(highlightsImports).toBe(0);
+    chat.destroy();
+  });
+
+  test("highlight: true loads core and the language on first use; output stays safe", async () => {
+    const source = 'const x = "<img src=x onerror=alert(1)>"; // <script>alert(2)</script>';
+    const chat = mountAcpChat(host(), { storage: keyStorage(), highlight: true, fetch: codeAnswer("ts", source) });
+    expect(highlightsImports).toBe(0); // nothing before a code block
+    await chat.send("code please");
+    await until(() => code(chat)?.querySelector("span[style]"), 5000);
+    expect(highlightsImports).toBe(1);
+    const el = code(chat)!;
+    expect(el.textContent).toBe(`${source}\n`);
+    assertInert(chat.shadowRoot.querySelector(".msg-assistant")!);
+    expect(el.querySelector("img, script")).toBeNull();
+    expect(el.querySelector("span[style]")!.getAttribute("style")).toContain("light-dark(");
+    chat.destroy();
+  });
+
+  test("an unknown language and a failing load leave the code plain", async () => {
+    const unknown = mountAcpChat(host(), { storage: keyStorage(), highlight: true, fetch: codeAnswer("brainfuck", "+++[>++<-]") });
+    await unknown.send("code");
+    await until(() => code(unknown));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(code(unknown)!.querySelector("span[style]")).toBeNull();
+    expect(code(unknown)!.textContent).toBe("+++[>++<-]\n");
+    unknown.destroy();
+
+    let loads = 0;
+    const failing = mountAcpChat(host(), {
+      storage: keyStorage(),
+      highlight: { langs: ["python"], load: async () => { loads++; throw new Error("offline"); } },
+      fetch: codeAnswer("py", "print('hi')"),
+    });
+    await failing.send("code");
+    await until(() => code(failing));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(loads).toBeGreaterThan(0);
+    expect(code(failing)!.textContent).toBe("print('hi')\n");
+    failing.destroy();
+  });
+});
+
+describe("diff view", () => {
+  const patch = [
+    "diff --git a/src/app.ts b/src/app.ts",
+    "index 1111111..2222222 100644",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -1,3 +1,3 @@",
+    " const a = 1;",
+    "-const b = '<img src=x onerror=alert(1)>';",
+    "+const b = '<script>alert(2)</script>';",
+    "-- a removed line that looks like a header",
+    "diff --git a/README.md b/README.md",
+    "--- a/README.md",
+    "+++ b/README.md",
+    "@@ -1 +1 @@",
+    "-old",
+    "+new",
+  ].join("\n");
+
+  test("file list, patch per file, hunks and +/- lines, all as text", () => {
+    const el = document.createElement("div");
+    renderDiffView(
+      {
+        type: "diff",
+        changes: [
+          { operation: "modify", path: "src/app.ts" },
+          { operation: "rename", fromPath: "old.md", toPath: "README.md" },
+          { operation: "add", path: "logo.png", fileType: "binary" },
+        ],
+        patch: { format: "git_patch", content: patch },
+      },
+      el,
+    );
+    assertInert(el);
+    expect(el.querySelector("img, script")).toBeNull();
+    const files = Array.from(el.querySelectorAll(".diff-files li")).map((li) => li.textContent);
+    expect(files).toEqual(["Msrc/app.ts", "Rold.md → README.md", "Alogo.pngbinary"]);
+    const sections = Array.from(el.querySelectorAll(".diff-file"));
+    expect(sections.map((d) => d.querySelector(".diff-path")!.textContent)).toEqual(["src/app.ts", "README.md"]);
+    const first = sections[0]!;
+    expect(first.querySelector(".diff-line.hunk")!.textContent).toBe("@@ -1,3 +1,3 @@");
+    expect(Array.from(first.querySelectorAll(".diff-line.del .diff-code")).map((l) => l.textContent)).toEqual([
+      "const b = '<img src=x onerror=alert(1)>';",
+      "- a removed line that looks like a header",
+    ]);
+    expect(first.querySelector(".diff-line.add .diff-code")!.textContent).toBe("const b = '<script>alert(2)</script>';");
+    expect((first as HTMLDetailsElement).open).toBe(true);
+  });
+
+  test("ACP v1 old/new text, and long patches start folded", () => {
+    const el = document.createElement("div");
+    renderDiffView({ type: "diff", path: "a.txt", oldText: "<b>old</b>", newText: "new" }, el);
+    expect(Array.from(el.querySelectorAll(".diff-text")).map((p) => p.textContent)).toEqual(["<b>old</b>", "new"]);
+    expect(el.querySelector("b")).toBeNull();
+    const long = document.createElement("div");
+    const lines = Array.from({ length: 200 }, (_, i) => `+line ${i}`);
+    renderDiffView({ type: "diff", changes: [], patch: { format: "git_patch", content: `--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,200 @@\n${lines.join("\n")}` } }, long);
+    expect((long.querySelector(".diff-file") as HTMLDetailsElement).open).toBe(false);
+    // Wrong hunk counts: the next file header still starts a new file.
+    const wrong = document.createElement("div");
+    renderDiffView({ type: "diff", changes: [], patch: { format: "git_patch", content: "diff --git a/a b/a\n@@ -1,9 +1,9 @@\n-a\n+b\ndiff --git a/c b/c\n@@ -1 +1 @@\n-c\n+d" } }, wrong);
+    expect(Array.from(wrong.querySelectorAll(".diff-file .diff-path")).map((p) => p.textContent)).toEqual(["a", "c"]);
+    expect(long.querySelectorAll(".diff-line.add").length).toBe(200);
+  });
+
+  test("diff content of a tool call shows in its card; renderDiff replaces the view", async () => {
+    const diff = { type: "diff", changes: [{ operation: "modify", path: "a.ts" }], patch: { format: "git_patch", content: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" } };
+    const [client, agent] = createMemoryTransportPair();
+    agent.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      const send = (m: JsonRpcMessage) => void agent.send(m);
+      const update = (u: unknown) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
+      if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} } });
+      else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
+      else if (msg.method === "session/prompt") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { messageId: "u1" } });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "t1", title: "Edit a.ts", kind: "edit", status: "completed", content: [diff] });
+        update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+      }
+    });
+    const seen: unknown[] = [];
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => client,
+    });
+    await chat.send("edit");
+    await until(() => chat.shadowRoot.querySelector(".tool-diffs .diff-file"));
+    expect(chat.shadowRoot.querySelector(".tool-diffs .diff-line.add")!.textContent).toBe("+b");
+    expect(chat.store!.getSnapshot().messages.at(-1)!.toolCalls[0]!.diffs).toEqual([diff] as never);
+    chat.destroy();
+
+    const [client2, agent2] = createMemoryTransportPair();
+    agent2.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      const send = (m: JsonRpcMessage) => void agent2.send(m);
+      if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} } });
+      else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
+      else if (msg.method === "session/prompt") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { messageId: "u1" } });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "tool_call_update", toolCallId: "t1", title: "Edit", status: "completed", content: [diff] } } });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } } });
+      }
+    });
+    const custom = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => client2,
+      renderDiff: (d, el) => {
+        seen.push(d);
+        el.textContent = "custom diff";
+      },
+    });
+    await custom.send("edit");
+    await until(() => seen.length > 0);
+    expect(custom.shadowRoot.querySelector(".tool-diffs")!.textContent).toBe("custom diff");
+    custom.destroy();
   });
 });

@@ -48,10 +48,14 @@
     }
   },
   "peerDependencies": {
-    "react": ">=18"
+    "react": ">=18",
+    "@pierre/highlights": ">=0.7.0"
   },
   "peerDependenciesMeta": {
     "react": {
+      "optional": true
+    },
+    "@pierre/highlights": {
       "optional": true
     }
   },
@@ -70,6 +74,7 @@
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "^21.0.4",
+    "@pierre/highlights": "0.7.0",
     "@types/bun": "^1.4.5",
     "@types/node": "^22.20.7",
     "@types/react": "^19.3.3",
