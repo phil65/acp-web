@@ -1,0 +1,220 @@
+import type { ByokProvider } from "../byok-agent.js";
+import type { ModelInfo } from "../models.js";
+import type { FetchLike } from "../protocol.js";
+
+/** How the chat reaches an agent. */
+export type AcpChatMode = "byok" | "bridge" | "http";
+
+/** The connection settings the settings panel edits (saved as JSON under `storageKey`). */
+export interface AcpChatSettings {
+  mode: AcpChatMode;
+  /** Id of the `ProviderPreset` used in BYOK mode. */
+  provider: string;
+  /** BYOK base URL (only edited for a `custom` preset). */
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  /** WebSocket URL of `npx acp-web bridge`. */
+  bridgeUrl: string;
+  /** Remote ACP Streamable HTTP endpoint. */
+  httpUrl: string;
+  /** Sent as `X-API-Key` to the remote endpoint when set. */
+  httpApiKey: string;
+}
+
+/** A BYOK provider in the settings panel. */
+export interface ProviderPreset {
+  id: string;
+  label: string;
+  /** Wire protocol of `createByokTransport` (default `"openai"`: OpenRouter, OpenAI, Ollama, …). */
+  api?: ByokProvider;
+  /** Empty for a `custom` preset (the user enters it). */
+  baseUrl: string;
+  defaultModel: string;
+  /** Shown in the Model option until the provider's own list (`/models`) arrives. */
+  models?: ModelInfo[];
+  /** Default `true`; local servers usually run without a key. */
+  keyRequired?: boolean;
+  keyPlaceholder?: string;
+  /** The user enters the base URL and model id. */
+  custom?: boolean;
+  /** Extra request headers (OpenRouter's app attribution). */
+  headers?: (ctx: { appName: string }) => Record<string, string>;
+}
+
+export const DEFAULT_PROVIDERS: ProviderPreset[] = [
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "anthropic/claude-sonnet-4",
+    models: [
+      { id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" },
+      { id: "google/gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      { id: "openai/gpt-4.1", name: "GPT-4.1" },
+      { id: "deepseek/deepseek-r1", name: "DeepSeek R1" },
+    ],
+    keyPlaceholder: "sk-or-v1-…",
+    headers: ({ appName }) => ({
+      ...(typeof location === "object" ? { "HTTP-Referer": location.href } : {}),
+      "X-Title": appName,
+    }),
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-4.1",
+    models: [
+      { id: "gpt-4.1", name: "GPT-4.1" },
+      { id: "gpt-4.1-mini", name: "GPT-4.1 Mini" },
+      { id: "o4-mini", name: "o4-mini" },
+    ],
+    keyPlaceholder: "sk-…",
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic",
+    api: "anthropic",
+    baseUrl: "https://api.anthropic.com/v1",
+    defaultModel: "claude-sonnet-4-20250514",
+    models: [{ id: "claude-sonnet-4-20250514", name: "Claude Sonnet 4" }],
+    keyPlaceholder: "sk-ant-…",
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini",
+    api: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    defaultModel: "gemini-2.5-pro",
+    models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+    keyPlaceholder: "AIza…",
+  },
+  {
+    id: "ollama",
+    label: "Local Ollama",
+    baseUrl: "http://localhost:11434/v1",
+    defaultModel: "qwen2.5-coder:14b",
+    models: [
+      { id: "qwen2.5-coder:14b", name: "Qwen 2.5 Coder 14B" },
+      { id: "llama3.3", name: "Llama 3.3" },
+    ],
+    keyRequired: false,
+  },
+  {
+    id: "custom",
+    label: "Custom OpenAI-compatible URL",
+    baseUrl: "",
+    defaultModel: "",
+    keyRequired: false,
+    custom: true,
+  },
+];
+
+export const DEFAULT_BRIDGE_URL = "ws://127.0.0.1:4174";
+
+/** The settings of a first visit. */
+export function defaultSettings(
+  providers: readonly ProviderPreset[] = DEFAULT_PROVIDERS,
+  modes: readonly AcpChatMode[] = ["byok", "bridge", "http"],
+): AcpChatSettings {
+  const first = providers[0];
+  return {
+    mode: modes[0] ?? "byok",
+    provider: first?.id ?? "custom",
+    baseUrl: first?.baseUrl ?? "",
+    apiKey: "",
+    model: first?.defaultModel ?? "",
+    bridgeUrl: DEFAULT_BRIDGE_URL,
+    httpUrl: "",
+    httpApiKey: "",
+  };
+}
+
+/** What `storage` must offer (`localStorage` does). */
+export type SettingsStorage = Pick<Storage, "getItem" | "setItem">;
+
+/** Reads saved settings over `defaults`; unreadable or missing storage gives `defaults`. */
+export function loadSettings(
+  storage: SettingsStorage | null | undefined,
+  key: string,
+  defaults: AcpChatSettings,
+): AcpChatSettings {
+  try {
+    const raw = storage?.getItem(key);
+    if (!raw) return { ...defaults };
+    const saved = JSON.parse(raw) as Partial<AcpChatSettings>;
+    if (!saved || typeof saved !== "object") return { ...defaults };
+    const merged = { ...defaults };
+    for (const k of Object.keys(defaults) as (keyof AcpChatSettings)[]) {
+      if (typeof saved[k] === "string") (merged as Record<string, string>)[k] = saved[k] as string;
+    }
+    return merged;
+  } catch {
+    return { ...defaults };
+  }
+}
+
+export function saveSettings(storage: SettingsStorage | null | undefined, key: string, settings: AcpChatSettings): void {
+  try {
+    storage?.setItem(key, JSON.stringify(settings));
+  } catch {
+    // storage full or blocked: the settings still apply to this page
+  }
+}
+
+export function findPreset(providers: readonly ProviderPreset[], id: string): ProviderPreset | undefined {
+  return providers.find((p) => p.id === id);
+}
+
+export function keyRequired(preset: ProviderPreset | undefined): boolean {
+  return preset?.keyRequired !== false;
+}
+
+/** Whether the settings can connect without asking for more (a BYOK key, a remote URL). */
+export function settingsReady(settings: AcpChatSettings, providers: readonly ProviderPreset[]): boolean {
+  if (settings.mode === "byok") {
+    const preset = findPreset(providers, settings.provider);
+    if (preset?.custom && !settings.baseUrl.trim()) return false;
+    return Boolean(settings.apiKey.trim()) || !keyRequired(preset);
+  }
+  if (settings.mode === "http") return Boolean(settings.httpUrl.trim());
+  return true;
+}
+
+/** The bridge's `/health` URL for its WebSocket URL (`ws://host:port` -> `http://host:port/health`). */
+export function bridgeHealthUrl(wsUrl: string): string {
+  return `${wsUrl.replace(/^ws(s?):\/\//, "http$1://").replace(/\/+$/, "")}/health`;
+}
+
+export interface BridgeHealth {
+  ok: boolean;
+  agent?: string;
+  cwd?: string;
+}
+
+/** Asks a running `acp-web bridge` for its health; `null` when it can't be reached. */
+export async function probeBridge(wsUrl: string, fetchImpl: FetchLike = fetch): Promise<BridgeHealth | null> {
+  try {
+    const res = await fetchImpl(bridgeHealthUrl(wsUrl));
+    const data = (await res.json()) as BridgeHealth;
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The bridge agent's working directory (reported on `/health`), used as the ACP session `cwd`: a
+ * web page can't know paths on the user's machine. Falls back to `/`.
+ */
+export async function bridgeSessionCwd(wsUrl: string, fetchImpl?: FetchLike): Promise<string> {
+  const health = await probeBridge(wsUrl, fetchImpl);
+  const cwd = health?.cwd;
+  return typeof cwd === "string" && /^(\/|[A-Za-z]:[\\/])/.test(cwd) ? cwd : "/";
+}
+
+/** The command shown in the bridge settings, allowing this page's origin. */
+export function defaultBridgeCommand(origin: string): string {
+  return `npx acp-web bridge --agent claude-agent-acp --unset-env ANTHROPIC_API_KEY --allow-origin ${origin}`;
+}

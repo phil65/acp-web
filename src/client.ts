@@ -37,6 +37,7 @@ import {
   type SetSessionConfigOptionResponse,
   type StopReason,
   type SystemPrompt,
+  type ToolCallContent,
   type ToolCallStatus,
   type ToolKind,
   type Usage,
@@ -161,7 +162,12 @@ export interface CollectedToolCall {
   rawInput?: unknown;
   rawOutput?: unknown;
   content: ContentBlock[];
+  /** The tool call's `diff` content (files it changes, and a patch when the agent sends one). */
+  diffs?: ToolCallDiff[];
 }
+
+/** A tool call's `diff` content item. */
+export type ToolCallDiff = Extract<ToolCallContent, { type: "diff" }>;
 
 /**
  * Result of `AcpClient.prompt()`: everything the agent did from the insertion of the user message
@@ -781,12 +787,16 @@ export class AcpClient {
           if (u.rawOutput !== undefined) existing.rawOutput = u.rawOutput;
           if (u.content !== undefined) {
             const replaced: ContentBlock[] = [];
+            const diffs: ToolCallDiff[] = [];
             if (Array.isArray(u.content)) {
               for (const item of u.content) {
                 if (item.type === "content") replaced.push(item.content);
+                else if (item.type === "diff") diffs.push(item);
               }
             }
             existing.content = replaced;
+            if (diffs.length > 0) existing.diffs = diffs;
+            else delete existing.diffs;
           }
           toolMap.set(u.toolCallId, existing);
           break;
@@ -800,6 +810,8 @@ export class AcpClient {
           };
           if (u.content.type === "content") {
             existing.content.push(u.content.content);
+          } else if (u.content.type === "diff") {
+            existing.diffs = [...(existing.diffs ?? []), u.content];
           }
           toolMap.set(u.toolCallId, existing);
           break;

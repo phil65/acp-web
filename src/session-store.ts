@@ -4,6 +4,7 @@ import {
   type AcpClientOptions,
   type CollectedToolCall,
   type NewSessionOptions,
+  type ToolCallDiff,
 } from "./client.js";
 import {
   AcpError,
@@ -510,6 +511,10 @@ export class AcpSessionStore {
                   )
                   .map((item) => item.content)
               : undefined;
+          const replacedDiffs =
+            u.content !== undefined
+              ? (u.content ?? []).filter((item): item is ToolCallDiff => item.type === "diff")
+              : undefined;
           if (idx >= 0) {
             const prev = updatedTools[idx]!;
             const nextName = u.name !== undefined ? u.name : prev.name;
@@ -525,6 +530,13 @@ export class AcpSessionStore {
               rawInput: u.rawInput !== undefined ? u.rawInput : prev.rawInput,
               rawOutput: u.rawOutput !== undefined ? u.rawOutput : prev.rawOutput,
               content: replacedContent !== undefined ? replacedContent : prev.content,
+              ...(replacedDiffs !== undefined
+                ? replacedDiffs.length > 0
+                  ? { diffs: replacedDiffs }
+                  : {}
+                : prev.diffs
+                  ? { diffs: prev.diffs }
+                  : {}),
             };
           } else {
             updatedTools.push({
@@ -536,6 +548,7 @@ export class AcpSessionStore {
               rawInput: u.rawInput,
               rawOutput: u.rawOutput,
               content: replacedContent ?? [],
+              ...(replacedDiffs?.length ? { diffs: replacedDiffs } : {}),
             });
           }
           return {
@@ -547,7 +560,20 @@ export class AcpSessionStore {
         break;
       }
       case "tool_call_content_chunk":
-        if (u.content.type === "content") {
+        if (u.content.type === "diff") {
+          const diff = u.content;
+          this.#patchAssistant((m) => {
+            const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
+            const updatedTools = [...m.toolCalls];
+            if (idx >= 0) {
+              const prev = updatedTools[idx]!;
+              updatedTools[idx] = { ...prev, diffs: [...(prev.diffs ?? []), diff] };
+            } else {
+              updatedTools.push({ toolCallId: u.toolCallId, title: u.toolCallId, status: "in_progress", content: [], diffs: [diff] });
+            }
+            return { ...m, toolCalls: updatedTools };
+          });
+        } else if (u.content.type === "content") {
           const stream = this.#currentStream();
           const block = u.content.content;
           this.#patchAssistant((m) => {
