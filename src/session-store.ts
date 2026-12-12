@@ -12,6 +12,7 @@ import {
   applyUsageUpdate,
   type AcpTransport,
   type AgentCapabilities,
+  type AvailableCommand,
   type ContentBlock,
   type Implementation,
   type PromptDelivery,
@@ -25,6 +26,20 @@ import {
 
 export type AcpSessionStatus = "idle" | "connecting" | "ready" | "streaming" | "error";
 
+/** A resource a user message carries (an ACP `resource` or `resource_link` block, or its text form). */
+export interface AcpUiResource {
+  uri: string;
+  name?: string;
+  mimeType?: string;
+}
+
+/**
+ * `_meta` key of a content block that stands for a resource: `{ uri, name? }`. A `text` block
+ * with it is a resource sent as text (to an agent without `embeddedContext`): the UI lists it as
+ * that resource instead of showing its text. On a `resource` block it names the resource.
+ */
+export const RESOURCE_META_KEY = "acp-web/resource";
+
 export interface AcpUiMessage {
   id: string;
   role: "user" | "assistant";
@@ -32,6 +47,8 @@ export interface AcpUiMessage {
   thoughts: string;
   toolCalls: CollectedToolCall[];
   images: { data: string; mimeType: string }[];
+  /** Resources a user message carries (embedded, linked or sent as text). */
+  resources?: AcpUiResource[];
   stopReason?: StopReason;
   usage?: Usage;
   createdAt: number;
@@ -43,6 +60,7 @@ export interface AcpPendingMessage {
   id: string;
   text: string;
   images: { data: string; mimeType: string }[];
+  resources?: AcpUiResource[];
   /** The delivery it was sent with; `null` for a message that starts a turn. */
   delivery: PromptDelivery | null;
   createdAt: number;
@@ -61,6 +79,8 @@ export interface AcpSessionSnapshot {
   /** The `delivery` values the agent supports (`[]` when it supports none). */
   promptDelivery: readonly PromptDelivery[];
   configOptions: SessionConfigOption[];
+  /** The agent's slash commands (`session/new` and `available_commands_update`). */
+  availableCommands: AvailableCommand[];
   /** The conversation: inserted user messages and the assistant's replies. */
   messages: readonly AcpUiMessage[];
   /** Sent messages not inserted yet, in send order. */
@@ -107,19 +127,36 @@ interface AssistantStream {
   images: { data: string; mimeType: string }[];
 }
 
+function resourceMeta(block: ContentBlock): { uri?: unknown; name?: unknown } | null {
+  const meta = block._meta?.[RESOURCE_META_KEY];
+  return meta && typeof meta === "object" ? (meta as { uri?: unknown; name?: unknown }) : null;
+}
+
 function userParts(blocks: readonly ContentBlock[]): {
   text: string;
   images: { data: string; mimeType: string }[];
+  resources?: AcpUiResource[];
 } {
-  return {
-    text: blocks
-      .filter((b): b is { type: "text"; text: string } => b.type === "text")
-      .map((b) => b.text)
-      .join("\n"),
-    images: blocks
-      .filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image")
-      .map((b) => ({ data: b.data, mimeType: b.mimeType })),
-  };
+  const texts: string[] = [];
+  const images: { data: string; mimeType: string }[] = [];
+  const resources: AcpUiResource[] = [];
+  for (const b of blocks) {
+    const meta = resourceMeta(b);
+    const name = typeof meta?.name === "string" ? meta.name : undefined;
+    if (b.type === "text") {
+      if (meta && typeof meta.uri === "string") resources.push({ uri: meta.uri, ...(name ? { name } : {}) });
+      else texts.push(b.text);
+    } else if (b.type === "image") {
+      images.push({ data: b.data, mimeType: b.mimeType });
+      if (meta && typeof meta.uri === "string") resources.push({ uri: meta.uri, ...(name ? { name } : {}), mimeType: b.mimeType });
+    } else if (b.type === "resource") {
+      const mimeType = b.resource.mimeType ?? undefined;
+      resources.push({ uri: b.resource.uri, ...(name ? { name } : {}), ...(mimeType ? { mimeType } : {}) });
+    } else if (b.type === "resource_link") {
+      resources.push({ uri: b.uri, name: b.title ?? b.name, ...(b.mimeType ? { mimeType: b.mimeType } : {}) });
+    }
+  }
+  return { text: texts.join("\n"), images, ...(resources.length ? { resources } : {}) };
 }
 
 function collectToolImages(toolCalls: readonly CollectedToolCall[]): { data: string; mimeType: string }[] {
@@ -166,6 +203,7 @@ export class AcpSessionStore {
     agentCapabilities: null,
     promptDelivery: [],
     configOptions: [],
+    availableCommands: [],
     messages: [],
     pending: [],
     usage: null,
@@ -223,11 +261,16 @@ export class AcpSessionStore {
           if (this.#client === client) this.#setState({ quota });
         });
 
+        // Commands an agent announces right after `session/new`, before the store listens.
+        let earlyCommands: AvailableCommand[] | undefined;
+        const offEarly = client.onUpdate((n) => {
+          if (n.update.sessionUpdate === "available_commands_update") earlyCommands = n.update.availableCommands;
+        });
         const initRes = await client.initialize();
         // Quota belongs to the connection, not the session: asked for at once, never awaited (a
         // failure only means the quota is unknown).
         if (client.supportsQuota) client.quotaStatus().catch(() => {});
-        const sessRes = await client.newSession(this.#options.sessionParams);
+        const sessRes = await client.newSession(this.#options.sessionParams).finally(offEarly);
         if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         client.onUpdate((n) => {
           if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
@@ -240,6 +283,7 @@ export class AcpSessionStore {
           agentCapabilities: initRes.capabilities ?? null,
           promptDelivery: client.promptDelivery,
           configOptions: sessRes.configOptions ?? [],
+          availableCommands: earlyCommands ?? sessRes.availableCommands ?? [],
           error: null,
         });
         return sessRes.sessionId;
@@ -601,6 +645,9 @@ export class AcpSessionStore {
       case "config_option_update":
         this.#setState({ configOptions: u.configOptions });
         break;
+      case "available_commands_update":
+        this.#setState({ availableCommands: u.availableCommands ?? [] });
+        break;
       case "usage_update":
         this.#setState({ context: applyUsageUpdate(this.#snapshot.context, u) });
         break;
@@ -662,6 +709,7 @@ export class AcpSessionStore {
       agentCapabilities: null,
       promptDelivery: [],
       configOptions: [],
+      availableCommands: [],
       messages: [],
       pending: [],
       usage: null,
