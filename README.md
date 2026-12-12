@@ -374,7 +374,7 @@ The one-liner (from a CDN, no build step):
 <script type="importmap">
   {
     "imports": {
-      "acp-web/ui": "https://cdn.jsdelivr.net/npm/acp-web@0.11.0/dist/ui/index.js",
+      "acp-web/ui": "https://cdn.jsdelivr.net/npm/acp-web@0.12.0/dist/ui/index.js",
       "@pierre/words": "https://cdn.jsdelivr.net/npm/@pierre/words@0.3.0/dist/index.js",
       "@pierre/words/html": "https://cdn.jsdelivr.net/npm/@pierre/words@0.3.0/dist/html.js"
     }
