@@ -1,4 +1,4 @@
-import type { ContentBlock, McpHandlerLike } from "../protocol.js";
+import type { ContentBlock, EmbeddedResourceContents, McpHandlerLike } from "../protocol.js";
 
 /** What a page tool's handler may return. */
 export type PageToolResult =
@@ -45,28 +45,120 @@ function toCallResult(value: PageToolResult): { content: ContentBlock[]; isError
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
 }
 
+/** An argument of a page prompt (MCP `PromptArgument`). */
+export interface PagePromptArgument {
+  name: string;
+  description?: string;
+  /** The prompt can't run without it. Default `false` (as in MCP). */
+  required?: boolean;
+}
+
 /**
- * A small in-browser MCP server over a mutable list of page tools: `tools/list` and `tools/call`
+ * A prompt template of the page (an MCP prompt): offered in the chat's `/` menu, filled in
+ * client-side and sent as the user's message; agents that read MCP prompts get it from the page's
+ * MCP server too (`prompts/list`, `prompts/get`).
+ */
+export interface PagePrompt {
+  name: string;
+  title?: string;
+  description?: string;
+  arguments?: PagePromptArgument[];
+  /**
+   * The message: a string with `{arg}` placeholders (replaced by the arguments' values, a missing
+   * optional one by nothing), or a function of the arguments giving text or ACP content blocks.
+   */
+  template: string | ((args: Record<string, string>) => string | ContentBlock[] | Promise<string | ContentBlock[]>);
+}
+
+/**
+ * A resource of the page (an MCP resource): attached to a message with the chat's `@` picker,
+ * and listed and read by agents through the page's MCP server (`resources/list`, `resources/read`).
+ */
+export interface PageResource {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  /** Default: `text/plain` for text, `application/octet-stream` for bytes. */
+  mimeType?: string;
+  /** The current content: text, or bytes (sent base64-encoded as a `blob`). */
+  read(): string | Uint8Array | Promise<string | Uint8Array>;
+}
+
+/** Replaces `{name}` placeholders with `args[name]`; declared arguments without a value become `""`. */
+export function fillPromptTemplate(
+  template: string,
+  args: Record<string, string>,
+  declared: readonly PagePromptArgument[] = [],
+): string {
+  const names = new Set(declared.map((a) => a.name));
+  return template.replace(/\{([A-Za-z_][\w-]*)\}/g, (match, name: string) =>
+    Object.hasOwn(args, name) ? String(args[name]) : names.has(name) ? "" : match,
+  );
+}
+
+/** The required arguments of `prompt` that `args` leaves empty. */
+export function missingPromptArguments(prompt: PagePrompt, args: Record<string, string>): string[] {
+  return (prompt.arguments ?? []).filter((a) => a.required && !args[a.name]?.trim()).map((a) => a.name);
+}
+
+/** Fills in a page prompt: its message as ACP content blocks. */
+export async function renderPagePrompt(prompt: PagePrompt, args: Record<string, string>): Promise<ContentBlock[]> {
+  const out = typeof prompt.template === "function" ? await prompt.template(args) : fillPromptTemplate(prompt.template, args, prompt.arguments);
+  if (typeof out === "string") return [{ type: "text", text: out }];
+  if (!isContentBlocks(out)) throw new Error(`Prompt ${prompt.name} returned neither text nor content blocks`);
+  return out;
+}
+
+function base64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/** Reads a page resource as MCP / ACP resource contents (`text`, or `blob` in base64). */
+export async function readPageResource(resource: PageResource): Promise<EmbeddedResourceContents> {
+  const value = await resource.read();
+  if (typeof value === "string") return { uri: resource.uri, mimeType: resource.mimeType ?? "text/plain", text: value };
+  if (value instanceof Uint8Array) {
+    return { uri: resource.uri, mimeType: resource.mimeType ?? "application/octet-stream", blob: base64(value) };
+  }
+  throw new Error(`Resource ${resource.uri} returned neither text nor bytes`);
+}
+
+/** MCP prompt message content: ACP content blocks are MCP's, but MCP has no `skill` block. */
+const MCP_CONTENT = new Set(["text", "image", "audio", "resource", "resource_link"]);
+
+/**
+ * A small in-browser MCP server over mutable lists of page tools, prompts and resources:
+ * `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`
  * (plus `initialize` and `ping`), for the BYOK agent and, over ACP (`mcp/message`), any agent.
  */
 export function createPageToolServer(name = "page"): McpHandlerLike & {
   tools: Map<string, PageTool>;
+  prompts: Map<string, PagePrompt>;
+  resources: Map<string, PageResource>;
 } {
   const tools = new Map<string, PageTool>();
+  const prompts = new Map<string, PagePrompt>();
+  const resources = new Map<string, PageResource>();
   const reply = (id: string | number | null | undefined, result: unknown): McpResponse => ({
     jsonrpc: "2.0",
     id: id ?? null,
     result,
   });
+  const fail = (id: string | number, code: number, message: string): McpResponse => ({ jsonrpc: "2.0", id, error: { code, message } });
   return {
     tools,
+    prompts,
+    resources,
     async handleRequest(req) {
       if (req.id === undefined || req.id === null) return null; // a notification
       switch (req.method) {
         case "initialize":
           return reply(req.id, {
             protocolVersion: (req.params?.protocolVersion as string | undefined) ?? "2025-06-18",
-            capabilities: { tools: {} },
+            capabilities: { tools: {}, prompts: {}, resources: {} },
             serverInfo: { name, version: "1.0.0" },
           });
         case "ping":
@@ -82,9 +174,7 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
         case "tools/call": {
           const toolName = String(req.params?.name ?? "");
           const tool = tools.get(toolName);
-          if (!tool) {
-            return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: `Unknown tool: ${toolName}` } };
-          }
+          if (!tool) return fail(req.id, -32602, `Unknown tool: ${toolName}`);
           const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
           try {
             return reply(req.id, toCallResult(await tool.handler(args)));
@@ -93,8 +183,66 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
             return reply(req.id, { content: [{ type: "text", text: message }], isError: true });
           }
         }
+        case "prompts/list":
+          return reply(req.id, {
+            prompts: [...prompts.values()].map((p) => ({
+              name: p.name,
+              ...(p.title ? { title: p.title } : {}),
+              ...(p.description ? { description: p.description } : {}),
+              ...(p.arguments?.length
+                ? {
+                    arguments: p.arguments.map((a) => ({
+                      name: a.name,
+                      ...(a.description ? { description: a.description } : {}),
+                      ...(a.required ? { required: true } : {}),
+                    })),
+                  }
+                : {}),
+            })),
+          });
+        case "prompts/get": {
+          const promptName = String(req.params?.name ?? "");
+          const prompt = prompts.get(promptName);
+          if (!prompt) return fail(req.id, -32602, `Unknown prompt: ${promptName}`);
+          const raw = (req.params?.arguments ?? {}) as Record<string, unknown>;
+          const args = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, String(v ?? "")]));
+          const missing = missingPromptArguments(prompt, args);
+          if (missing.length) return fail(req.id, -32602, `Missing required argument: ${missing.join(", ")}`);
+          try {
+            const blocks = await renderPagePrompt(prompt, args);
+            return reply(req.id, {
+              ...(prompt.description ? { description: prompt.description } : {}),
+              messages: blocks.filter((b) => MCP_CONTENT.has(b.type)).map((content) => ({ role: "user", content })),
+            });
+          } catch (err) {
+            return fail(req.id, -32603, err instanceof Error ? err.message : String(err));
+          }
+        }
+        case "resources/list":
+          return reply(req.id, {
+            resources: [...resources.values()].map((r) => ({
+              uri: r.uri,
+              name: r.name,
+              ...(r.title ? { title: r.title } : {}),
+              ...(r.description ? { description: r.description } : {}),
+              ...(r.mimeType ? { mimeType: r.mimeType } : {}),
+            })),
+          });
+        case "resources/templates/list":
+          return reply(req.id, { resourceTemplates: [] });
+        case "resources/read": {
+          const uri = String(req.params?.uri ?? "");
+          const resource = resources.get(uri);
+          // MCP's "resource not found" error code.
+          if (!resource) return fail(req.id, -32002, `Resource not found: ${uri}`);
+          try {
+            return reply(req.id, { contents: [await readPageResource(resource)] });
+          } catch (err) {
+            return fail(req.id, -32603, err instanceof Error ? err.message : String(err));
+          }
+        }
         default:
-          return { jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `Method not found: ${req.method}` } };
+          return fail(req.id, -32601, `Method not found: ${req.method}`);
       }
     },
   };

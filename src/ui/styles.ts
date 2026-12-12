@@ -257,7 +257,55 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
   border-top: 1px solid var(--_border); background: var(--_surface);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.composer { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 12px; border-top: 1px solid var(--_border); }
+.composer { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 12px; border-top: 1px solid var(--_border); }
+
+/* The composer's "/" (prompts, commands) and "@" (resources) menu, above the input. */
+.menu {
+  position: absolute; left: 12px; right: 12px; bottom: calc(100% - 6px); z-index: 5;
+  max-height: min(280px, 60vh); overflow-y: auto; padding: 4px;
+  background: var(--_bg); border: 1px solid var(--_border); border-radius: var(--_radius);
+  box-shadow: 0 8px 24px rgb(16 24 40 / 14%);
+}
+.menu-item {
+  display: grid; grid-template-columns: auto 1fr auto; column-gap: 8px; align-items: baseline;
+  padding: 6px 8px; border-radius: 7px; cursor: pointer;
+}
+.menu-item.active { background: color-mix(in srgb, var(--_accent) 12%, var(--_bg)); }
+.menu-name { font-family: var(--_mono); font-size: 0.95em; font-weight: 600; white-space: nowrap; }
+.menu-hint {
+  font-family: var(--_mono); font-size: 0.85em; color: var(--_muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.menu-tag {
+  grid-column: 3; font-size: 0.75em; padding: 0 6px; border-radius: 999px; white-space: nowrap;
+  color: var(--_muted); border: 1px solid var(--_border);
+}
+.menu-tag.page, .menu-tag.resource { color: var(--_accent); border-color: color-mix(in srgb, var(--_accent) 40%, transparent); }
+.menu-desc { grid-column: 1 / -1; font-size: 0.86em; color: var(--_muted); overflow-wrap: anywhere; }
+
+/* Arguments of a page prompt, asked for in the composer. */
+.prompt-args {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px;
+  border: 1px solid var(--_border); border-radius: var(--_radius); background: var(--_surface);
+}
+.prompt-args-head { display: flex; flex-direction: column; gap: 2px; }
+.prompt-args .row { display: flex; gap: 6px; justify-content: flex-end; }
+.prompt-args input[aria-invalid] { border-color: var(--_danger); }
+
+/* Resources attached to the next message, and the ones a sent message carries. */
+.res-chips, .res-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.res-chip {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  font-size: 0.85em; padding: 1px 4px 1px 9px; border-radius: 999px;
+  color: var(--_text); background: var(--_bg);
+  border: 1px solid color-mix(in srgb, var(--_accent) 35%, var(--_border));
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.res-list .res-chip { padding-right: 9px; }
+.res-chip::before { content: "@"; color: var(--_accent); font-family: var(--_mono); }
+.res-name { overflow: hidden; text-overflow: ellipsis; }
+.res-remove { border: none; background: none; padding: 0 4px; font-size: 0.9em; line-height: 1.3; color: var(--_muted); border-radius: 999px; }
+.res-remove:hover:not(:disabled) { color: var(--_danger); }
 .composer textarea {
   width: 100%; resize: none; min-height: 44px; max-height: 200px; padding: 8px 10px;
   border-radius: var(--_radius); border: 1px solid var(--_border); background: var(--_field); color: var(--_text);

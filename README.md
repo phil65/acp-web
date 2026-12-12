@@ -307,7 +307,9 @@ content blocks as `content` and its ACP `diff` content (changed files and an opt
 
 `AcpSessionStore` / `useAcpSession` also hold the agent's quota snapshot as `quota` (`null` without
 the `quota` capability; fetched after `initialize`, replaced by each `quota/status_update`;
-`refreshQuota()` asks again, e.g. when a quota panel opens).
+`refreshQuota()` asks again, e.g. when a quota panel opens), and the agent's slash commands as
+`availableCommands` (from `session/new` and `available_commands_update`). A user message lists
+the resources it carries (`resource` and `resource_link` blocks) as `resources`.
 
 ### 6. Steer and Queue: Messages Sent While the Agent Works
 
@@ -400,6 +402,7 @@ The one-liner (from a CDN, no build step):
 
 That is the whole demo ([`examples/quick-demo.html`](examples/quick-demo.html)). A page tool's
 `handler` returns a string, an object (sent as JSON), or ACP content blocks (text, images).
+Prompt templates and resources work the same way (see *Prompts and resources* below).
 Page tools become one in-browser MCP server, served like any `McpHandlerLike` you pass in
 `mcpServers` (e.g. formcad's `createMcpHandler()`): to the BYOK agent directly, to bridge and remote
 agents over ACP (`mcp/message`). An agent without MCP over ACP can't receive them: the chat says so
@@ -417,6 +420,8 @@ const chat = mountAcpChat(document.getElementById("chat")!, {
   tools: [{ name: "get_selection", description: "The selected face", handler: () => viewer.selection() }],
   mcpServers: () => ({ formcad: createMcpHandler() }), // full MCP servers, by name
   getContext: () => (viewer.selection() ? `Selected: ${viewer.selection()}` : null), // added to each message
+  prompts: [{ name: "fillet", arguments: [{ name: "radius", required: true }], template: "Fillet the selected edges, r = {radius} mm." }],
+  resources: [{ uri: "cad://recipe", name: "Current recipe", mimeType: "application/json", read: () => JSON.stringify(recipe) }],
   attachments: [{ label: "Send view", capture: () => canvas.toDataURL("image/png") }],
   starterPrompts: [{ label: "Add a hole", prompt: "Add a 5 mm hole in the middle." }],
   toolRenderers: { render_preview: ({ toolCall, element }) => showPreview(element, toolCall) },
@@ -432,7 +437,9 @@ chat.open();
 | `systemPrompt` | string or function; sent as ACP `systemPrompt` (BYOK included) |
 | `tools`, `chat.addTool(tool)` | page tools (MCP tools): `{ name, description?, inputSchema?, handler(args) }` |
 | `mcpServers` | full MCP servers by name, or a function giving them before each connect |
-| `getContext` | text added to each message, shown in the message too |
+| `prompts`, `chat.addPrompt(prompt)` | prompt templates (MCP prompts) in the `/` menu: `{ name, title?, description?, arguments?, template }` |
+| `resources`, `chat.addResource(resource)` | resources (MCP resources) for the `@` picker: `{ uri, name, title?, description?, mimeType?, read() }` |
+| `getContext` | page context for each message: a string (added as text, shown in the message) or `{ uri, name?, mimeType?, text \| blob }` (sent as a resource) |
 | `attachments` | composer toggles that attach an image (a data URL) to the next message |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
 | `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }`; off by default |
@@ -445,10 +452,60 @@ chat.open();
 | `closable`, `open`, `theme`, `styles`, `allowRemoteImages` | layout and look |
 
 Methods: `send(text)`, `cancel()`, `newSession()`, `connect()`, `open()`, `close()`, `toggle()`,
-`setSystemPrompt()`, `addTool()`, `updateSettings()`, `showSettings()`, `setFetch()`, `focus()`,
-`destroy()`; `store` is the current `AcpSessionStore`. Events on the element (bubbling, composed):
-`acp-message`, `acp-tool-call`, `acp-tool-result`, `acp-turn-end`, `acp-error`, `acp-connect`,
-`acp-tools-unavailable`, `acp-open`, `acp-close`.
+`setSystemPrompt()`, `addTool()`, `addPrompt()`, `addResource()`, `updateSettings()`,
+`showSettings()`, `setFetch()`, `focus()`, `destroy()`; `store` is the current `AcpSessionStore`.
+Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp-tool-result`,
+`acp-turn-end`, `acp-error`, `acp-connect`, `acp-tools-unavailable`, `acp-prompt-run`,
+`acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`.
+
+**Prompts and resources.** Page prompts and resources are MCP prompts and resources of the same
+in-browser MCP server as the page tools, and the composer offers them:
+
+- Typing `/` opens a menu of the page's prompts and the agent's own slash commands (ACP
+  `available_commands_update`); typing filters it, arrows move, Enter or Tab picks, Esc closes.
+  A page prompt is filled in here and sent as the user's message, so it works with every agent; one
+  with arguments asks for them first, in the composer (`/explain fillets` fills a prompt's first
+  argument directly). An agent command is inserted as `/name ` and sent as text, the way ACP agents
+  read commands. A page prompt wins over an agent command of the same name typed in full.
+- Typing `@` opens a picker of the page's resources; a picked one shows as a chip above the input
+  (removable) and goes with the next message as an ACP `resource` block (`{ uri, text | blob,
+  mimeType }`), read when the message is sent.
+- An agent that doesn't advertise `promptCapabilities.embeddedContext` (v2: `session.prompt`) gets
+  the resource as a text block (`[Resource: name <uri>]` and the text; an image as an image
+  block), and the chat shows a notice and dispatches `acp-context-fallback` (`{ uri, name, source,
+  sentAs, reason }`); bytes it can't take and resources that fail to read are named in the message
+  instead, with the same notice and event. Nothing is left out without a word.
+- `getContext` returning `{ uri, text }` (or `blob`) sends the page context as a resource each
+  turn, by the same rules; a string is added as text as before.
+- Agents that read MCP prompts and resources get them over MCP too (`prompts/list`, `prompts/get`,
+  `resources/list`, `resources/read`), over ACP (`mcp/message`) like the tools. The BYOK agent uses
+  only the tools; the composer covers prompts and resources for it.
+
+```html
+<script type="module">
+  import { defineAcpChatElement } from "acp-web/ui";
+
+  defineAcpChatElement();
+  const chat = document.querySelector("acp-chat").chat;
+  chat.addPrompt({
+    name: "theme",
+    description: "Color the box for a mood",
+    arguments: [{ name: "mood", description: "e.g. calm, loud", required: true }],
+    template: "Pick a color for the box that feels {mood}, and set it.",
+  });
+  chat.addResource({
+    uri: "page://box",
+    name: "Box",
+    mimeType: "application/json",
+    read: () => JSON.stringify({ color: getComputedStyle(document.getElementById("box")).backgroundColor }),
+  });
+</script>
+```
+
+A `template` is a string with `{arg}` placeholders or a function `(args) => string | ContentBlock[]`
+(sync or async); `read()` returns a string or a `Uint8Array` (sent base64-encoded as `blob`).
+Page prompts and resources are text in the chat: names, descriptions and values are never
+interpreted as HTML.
 
 **Layout and theming.** The chat fills its element, so the page decides where it goes: a sidebar,
 a drawer (`closable`), or a section of the page. It renders in a shadow root, so page CSS doesn't
@@ -497,7 +554,12 @@ import { mountAcpChat } from "acp-web/ui";
 export function Chat() {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const chat = mountAcpChat(ref.current!, { title: "Assistant", storageKey: "my-app:chat" });
+    const chat = mountAcpChat(ref.current!, {
+      title: "Assistant",
+      storageKey: "my-app:chat",
+      prompts: [{ name: "summarize", description: "Summarize the document", template: "Summarize the open document." }],
+      resources: [{ uri: "app://document", name: "Document", mimeType: "text/markdown", read: () => getDocument() }],
+    });
     return () => chat.destroy();
   }, []);
   return <div ref={ref} style={{ height: 600 }} />;
@@ -511,7 +573,7 @@ export function Chat() {
 | `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toolsFromMcpHandler`, `applyUsageUpdate`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `openRouterQuotaError`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
-| `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
+| `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
 | `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 | `acp-web/stdio` | Node.js 20+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
 

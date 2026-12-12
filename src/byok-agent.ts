@@ -2102,12 +2102,24 @@ function openAiContentToContentBlocks(
   return blocks;
 }
 
+/** An embedded image resource (`blob` with an `image/*` type): sent to the model as an image. */
+function resourceImage(b: ContentBlock): { data: string; mimeType: string } | null {
+  if (b.type !== "resource" || !("blob" in b.resource)) return null;
+  const mimeType = b.resource.mimeType ?? "";
+  return mimeType.startsWith("image/") ? { data: b.resource.blob, mimeType } : null;
+}
+
 function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMessageContentPart[] {
-  const hasImage = blocks.some((b) => b.type === "image");
+  const hasImage = blocks.some((b) => b.type === "image" || resourceImage(b));
   const blockToText = (b: ContentBlock): string => {
     if (b.type === "text") return b.text;
     if (b.type === "resource_link") return `[${b.name}](${b.uri})`;
-    if (b.type === "resource" && "text" in b.resource) return b.resource.text;
+    if (b.type === "resource") {
+      const r = b.resource;
+      const head = `[Resource ${r.uri}${r.mimeType ? ` (${r.mimeType})` : ""}]`;
+      // Bytes other than images can't go to a chat model: the model at least learns they exist.
+      return "text" in r ? `${head}\n${r.text}` : `${head}\n(binary content, not readable here)`;
+    }
     return "";
   };
   if (!hasImage) {
@@ -2115,10 +2127,11 @@ function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMess
   }
   const parts: ChatMessageContentPart[] = [];
   for (const b of blocks) {
-    if (b.type === "image") {
+    const img = b.type === "image" ? b : resourceImage(b);
+    if (img) {
       parts.push({
         type: "image_url",
-        image_url: { url: `data:${b.mimeType};base64,${b.data}` },
+        image_url: { url: `data:${img.mimeType};base64,${img.data}` },
       });
     } else {
       const text = blockToText(b);
