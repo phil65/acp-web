@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>acp-web/ui quick demo</title>
+    <!-- Served from this repo (bun run build, then any static server at the repo root).
+         On your own page use jsDelivr instead, see the README. -->
+    <script type="importmap">
+      {
+        "imports": {
+          "acp-web/ui": "../dist/ui/index.js",
+          "@pierre/words": "../node_modules/@pierre/words/dist/index.js",
+          "@pierre/words/html": "../node_modules/@pierre/words/dist/html.js"
+        }
+      }
+    </script>
+    <style>
+      body { margin: 0; height: 100vh; display: grid; grid-template-columns: 1fr 400px; font: 15px system-ui, sans-serif; }
+      main { display: grid; place-items: center; }
+      #box { width: 220px; height: 220px; border-radius: 24px; background: tomato; transition: background 0.4s; }
+      acp-chat { border-left: 1px solid #8884; }
+    </style>
+  </head>
+  <body>
+    <main><div id="box"></div></main>
+    <acp-chat title="Box agent" system-prompt="You control the colored box on this page."></acp-chat>
+
+    <script type="module">
+      import { defineAcpChatElement } from "acp-web/ui";
+
+      defineAcpChatElement();
+      const box = document.getElementById("box");
+      document.querySelector("acp-chat").chat.addTool({
+        name: "set_box_color",
+        description: "Sets the color of the box on the page (any CSS color).",
+        inputSchema: { type: "object", properties: { color: { type: "string" } }, required: ["color"] },
+        handler: ({ color }) => {
+          box.style.background = color;
+          return `The box is now ${color}.`;
+        },
+      });
+    </script>
+  </body>
+</html>

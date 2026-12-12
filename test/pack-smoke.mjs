@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +59,11 @@ import {
 import { ByokAcpAgent } from "acp-web/byok";
 import { parseMcpCliSpec, startAcpBridge } from "acp-web/bridge";
 import { createStdioTransport } from "acp-web/stdio";
+import { defineAcpChatElement, mountAcpChat, type AcpChatOptions, type PageTool } from "acp-web/ui";
+
+export const ui = { mountAcpChat, defineAcpChatElement };
+export type UiOptions = AcpChatOptions;
+export type Tool = PageTool;
 
 export const check = {
   AcpClient,
@@ -115,6 +120,23 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
   assert.equal(bundleText.includes("node:child_process"), false, "Browser bundle must not reference node:child_process");
   assert.equal(bundleText.includes("node:crypto"), false, "Browser bundle must not reference node:crypto");
   console.log(`PASS: Browser bundle clean (${(bundleText.length / 1024).toFixed(1)} KB, zero node:* imports)`);
+  // Only acp-web/ui may pull in the Markdown renderer.
+  assert.equal(bundleText.includes("WebAssembly"), false, "Core bundle must not include @pierre/words");
+
+  // 4b. The chat UI bundles for the browser, with words split into its own chunk (loaded on first use)
+  writeFileSync(
+    join(consumerDir, "ui-entry.js"),
+    `import { mountAcpChat } from "acp-web/ui";\nconsole.log(mountAcpChat);\n`,
+  );
+  execFileSync(
+    "bun",
+    ["build", "ui-entry.js", "--target=browser", "--splitting", "--minify", "--outdir=ui-out"],
+    { cwd: consumerDir, stdio: "pipe" },
+  );
+  const uiFiles = readdirSync(join(consumerDir, "ui-out"));
+  const sizes = uiFiles.map((f) => `${f} ${(readFileSync(join(consumerDir, "ui-out", f)).length / 1024).toFixed(1)} KB`);
+  assert.ok(uiFiles.length >= 2, "words should be a separate chunk");
+  console.log(`PASS: UI browser bundle (${sizes.join(", ")})`);
 
   // 5. Runtime ESM check in Node
   writeFileSync(

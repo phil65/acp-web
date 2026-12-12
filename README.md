@@ -30,7 +30,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 
 ## Features
 
-- **Zero runtime dependencies** — pure TypeScript/ESM; root entrypoint (`acp-web`) and `acp-web/byok` have zero `node:*` imports and require no `@types/node`.
+- **Zero runtime dependencies in the core** — pure TypeScript/ESM (only the optional `acp-web/ui` entry imports `@pierre/words`); root entrypoint (`acp-web`) and `acp-web/byok` have zero `node:*` imports and require no `@types/node`.
 - **ACP v2-first `AcpClient`** — speaks `PROTOCOL_VERSION = 2` (`initialize` with `info`/`capabilities`, `session/new`, `session/resume`, `session/prompt`, `session/cancel`, `session/list`, `session/close`, `session/set_config_option`), tracks `client.agentCapabilities`, streams v2 `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call_update`, `tool_call_content_chunk`, `state_update`, `plan_update`, `usage_update` (a patch: `applyUsageUpdate`), `session_info_update`, `config_option_update`), and resolves `prompt()` on the turn's `idle` `state_update` (rejecting with `AcpError` on `stopReason: "error"`). `onNotification(method, params)` sees every agent notification (e.g. `auth/status_update` or `_`-extensions).
 - **Quota status (unstable ACP RFD)** — `client.quotaStatus()` (`quota/status`, gated on the agent's `capabilities.quota`), `client.quota` (the snapshot held: the last result or `quota/status_update`, in arrival order) and `onQuotaStatus(listener)`; `AcpSessionStore` fetches it after `initialize` and keeps it current as `quota`. The BYOK agent reports OpenRouter's credits, key limit, budgets and free-model requests, and turns OpenRouter's spent-limit errors into `QUOTA_EXCEEDED` (-32003).
 - **Transparent ACP v1 compatibility layer** — applied automatically inside `AcpClient` for every transport (`wrapV1CompatTransport`). Real v2 agents pass straight through untouched; v1 agents (`protocolVersion: 1`, or v1-shaped servers echoing `2` with `agentInfo`/`agentCapabilities` and no `info`) are translated in place (config options, models/modes, prompt lifecycle, `tool_call` → `tool_call_update`, v1 diffs, `plan` → `plan_update`, `session/request_permission` `toolCall` → `title` + `subject`, capability flags including `quota` and `auth.status`). A v1 `usage_update` (always `used` + `size`) is a full v2 patch and passes through.
@@ -40,6 +40,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Model lists without provider upkeep** — the BYOK agent's Model option fills itself from the provider's `GET /models` (OpenAI's shape; OpenRouter's fields, plus the other spellings of Vercel AI Gateway, Anthropic and Gemini), with context size and prices where the list has them. `fetchModelList` / `parseModelList` / `isChatModel` are exported for your own pickers.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
+- **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), tool calls, permission prompts, model options and usage; page functions as MCP tools in a few lines.
 - **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency, React StrictMode-safe).
 - **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic MCP server injection for both v2 (`session/new`, `session/resume`, `session/fork` with `type: "stdio"`) and v1 (`session/new`, `session/load` untagged), `--unset-env`, `/health` endpoint, and explicit `Origin` allow-listing.
 
@@ -354,6 +355,129 @@ reply after a steer continues in a new assistant message), `withdraw(pendingId)`
 which keeps pending messages. The in-browser BYOK agent supports both values: queued prompts run
 after the turn, steers go in between model requests (after the running tool calls).
 
+### 7. Drop-in Chat UI (`acp-web/ui`)
+
+A small chat sidebar for any page, built on `AcpSessionStore` and the standards underneath it:
+page functions are MCP tools, the conversation is ACP. With no options it has connection settings
+(an API key in the browser, the local bridge, or a remote ACP server), streamed Markdown, tool calls,
+permission prompts, the agent's options (model, mode, effort, …), and usage and cost.
+
+The one-liner (from a CDN, no build step):
+
+```html
+<script type="importmap">
+  {
+    "imports": {
+      "acp-web/ui": "https://cdn.jsdelivr.net/npm/acp-web@0.11.0/dist/ui/index.js",
+      "@pierre/words": "https://cdn.jsdelivr.net/npm/@pierre/words@0.3.0/dist/index.js",
+      "@pierre/words/html": "https://cdn.jsdelivr.net/npm/@pierre/words@0.3.0/dist/html.js"
+    }
+  }
+</script>
+
+<acp-chat title="Box agent" system-prompt="You control the colored box on this page."></acp-chat>
+<div id="box" style="width: 200px; height: 200px; background: tomato"></div>
+
+<script type="module">
+  import { defineAcpChatElement } from "acp-web/ui";
+
+  defineAcpChatElement();
+  document.querySelector("acp-chat").chat.addTool({
+    name: "set_box_color",
+    description: "Sets the color of the box (any CSS color).",
+    inputSchema: { type: "object", properties: { color: { type: "string" } }, required: ["color"] },
+    handler: ({ color }) => {
+      document.getElementById("box").style.background = color;
+      return `The box is now ${color}.`;
+    },
+  });
+</script>
+```
+
+That is the whole demo ([`examples/quick-demo.html`](examples/quick-demo.html)). A page tool's
+`handler` returns a string, an object (sent as JSON), or ACP content blocks (text, images).
+Page tools become one in-browser MCP server, served like any `McpHandlerLike` you pass in
+`mcpServers` (e.g. formcad's `createMcpHandler()`): to the BYOK agent directly, to bridge and remote
+agents over ACP (`mcp/message`). An agent without MCP over ACP can't receive them: the chat says so
+in a notice, `chat.toolsAvailable` is `false` and the element dispatches `acp-tools-unavailable`
+(likewise a notice when an agent doesn't accept the system prompt).
+
+With options, `mountAcpChat(element, options)` (the element is the same function underneath):
+
+```ts
+import { mountAcpChat } from "acp-web/ui";
+
+const chat = mountAcpChat(document.getElementById("chat")!, {
+  title: "CAD assistant",
+  systemPrompt: () => `You edit the part in the viewport. Units: ${units}.`,
+  tools: [{ name: "get_selection", description: "The selected face", handler: () => viewer.selection() }],
+  mcpServers: () => ({ formcad: createMcpHandler() }), // full MCP servers, by name
+  getContext: () => (viewer.selection() ? `Selected: ${viewer.selection()}` : null), // added to each message
+  attachments: [{ label: "Send view", capture: () => canvas.toDataURL("image/png") }],
+  starterPrompts: [{ label: "Add a hole", prompt: "Add a 5 mm hole in the middle." }],
+  toolRenderers: { render_preview: ({ toolCall, element }) => showPreview(element, toolCall) },
+  storageKey: "my-app:chat", // settings and keys, in localStorage
+  closable: true, // a drawer: open() / close(), a close button, starts closed
+});
+chat.element.addEventListener("acp-tool-result", (e) => refreshView(e.detail.toolCall));
+chat.open();
+```
+
+| Option | |
+| --- | --- |
+| `systemPrompt` | string or function; sent as ACP `systemPrompt` (BYOK included) |
+| `tools`, `chat.addTool(tool)` | page tools (MCP tools): `{ name, description?, inputSchema?, handler(args) }` |
+| `mcpServers` | full MCP servers by name, or a function giving them before each connect |
+| `getContext` | text added to each message, shown in the message too |
+| `attachments` | composer toggles that attach an image (a data URL) to the next message |
+| `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
+| `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or add code highlighting (returns escaped HTML) |
+| `modes`, `providers`, `defaultSettings`, `storage`, `storageKey` | which connections and BYOK providers are offered, and where settings are kept |
+| `byokOptions`, `sessionMeta`, `clientInfo`, `prepare`, `createTransport`, `fetch` | connection details (e.g. `maxSteps`, Claude Code `_meta`, an async setup step) |
+| `onPermissionRequest` | answer permission requests yourself (default: a prompt in the chat) |
+| `emptyState`, `starterPrompts`, `placeholder`, `title`, `badge` | text |
+| `closable`, `open`, `theme`, `styles`, `allowRemoteImages` | layout and look |
+
+Methods: `send(text)`, `cancel()`, `newSession()`, `connect()`, `open()`, `close()`, `toggle()`,
+`setSystemPrompt()`, `addTool()`, `updateSettings()`, `showSettings()`, `setFetch()`, `focus()`,
+`destroy()`; `store` is the current `AcpSessionStore`. Events on the element (bubbling, composed):
+`acp-message`, `acp-tool-call`, `acp-tool-result`, `acp-turn-end`, `acp-error`, `acp-connect`,
+`acp-tools-unavailable`, `acp-open`, `acp-close`.
+
+**Layout and theming.** The chat fills its element, so the page decides where it goes: a sidebar,
+a drawer (`closable`), or a section of the page. It renders in a shadow root, so page CSS doesn't
+leak in; restyle it with CSS custom properties on the element (`--acp-chat-bg`, `-surface`,
+`-field`, `-border`, `-text`, `-muted`, `-accent`, `-accent-text`, `-link`, `-ok`, `-warn`,
+`-danger`, `-code-bg`, `-user-bg`, `-font`, `-mono`, `-font-size`, `-radius`), with `::part()`
+(`header`, `messages`, `composer`, `settings`, `tool-call`, `markdown`, …) or the `styles` option.
+Unset properties follow `prefers-color-scheme` (or `theme`). Slots take your own elements:
+`header`, `empty`, `composer`, `footer` (`<button slot="header">`).
+
+**Markdown and safety.** Agent output is untrusted (the page keeps API keys in `localStorage`).
+Markdown is rendered by [`@pierre/words`](https://github.com/pierrecomputer/pierre/tree/main/packages/words)
+(CommonMark + GFM in WebAssembly, no dependencies), loaded on first use, with its DOM renderer: it
+keeps finished blocks and patches only the open end of a streaming message, with unfinished syntax
+completed while streaming; updates are coalesced to one per frame. Raw HTML never becomes elements,
+links keep only `http(s):`, `mailto:`, `tel:` and relative URLs and open in a new tab, and images
+linked in the Markdown are not loaded (`allowRemoteImages: true` allows `https:` ones; an image URL
+can carry conversation text away). Without WebAssembly SIMD (or under a CSP that blocks
+WebAssembly) messages show as plain text. `@pierre/words` is a dependency of `acp-web`, but only
+`acp-web/ui` imports it. In a React app, mount it in an effect:
+
+```tsx
+import { useEffect, useRef } from "react";
+import { mountAcpChat } from "acp-web/ui";
+
+export function Chat() {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const chat = mountAcpChat(ref.current!, { title: "Assistant", storageKey: "my-app:chat" });
+    return () => chat.destroy();
+  }, []);
+  return <div ref={ref} style={{ height: 600 }} />;
+}
+```
+
 ## Subpath Exports
 
 | Import | Environment | Contents |
@@ -361,6 +485,7 @@ after the turn, steers go in between model requests (after the running tool call
 | `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toolsFromMcpHandler`, `applyUsageUpdate`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `openRouterQuotaError`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
+| `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `createMarkdownView`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`) |
 | `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 | `acp-web/stdio` | Node.js 20+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
 
