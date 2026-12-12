@@ -60,8 +60,10 @@ import { ByokAcpAgent } from "acp-web/byok";
 import { parseMcpCliSpec, startAcpBridge } from "acp-web/bridge";
 import { createStdioTransport } from "acp-web/stdio";
 import { defineAcpChatElement, mountAcpChat, type AcpChatOptions, type PageTool } from "acp-web/ui";
+import { createGhostText, type GhostSource } from "acp-web/ui/ghost";
 
-export const ui = { mountAcpChat, defineAcpChatElement };
+export const ui = { mountAcpChat, defineAcpChatElement, createGhostText };
+export const ghostSource: GhostSource = ({ text }) => (text.endsWith("hel") ? "lo" : null);
 export type UiOptions = AcpChatOptions;
 export type Tool = PageTool;
 
@@ -137,6 +139,13 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
   const sizes = uiFiles.map((f) => `${f} ${(readFileSync(join(consumerDir, "ui-out", f)).length / 1024).toFixed(1)} KB`);
   assert.ok(uiFiles.length >= 2, "words should be a separate chunk");
   console.log(`PASS: UI browser bundle (${sizes.join(", ")})`);
+  // Ghost text (the `ghost` option) is a chunk of its own, loaded only when the option is set.
+  const uiEntry = readFileSync(join(consumerDir, "ui-out", "ui-entry.js"), "utf8");
+  assert.equal(uiEntry.includes("LanguageModel"), false, "the default UI bundle must not include acp-web/ui/ghost");
+  assert.equal(uiEntry.includes("acp-ghost-suggestion"), false, "the default UI bundle must not include acp-web/ui/ghost");
+  const ghostChunk = uiFiles.find((f) => readFileSync(join(consumerDir, "ui-out", f), "utf8").includes("acp-ghost-suggestion"));
+  assert.ok(ghostChunk && ghostChunk !== "ui-entry.js", "acp-web/ui/ghost should be its own chunk");
+  console.log(`PASS: ghost text is a lazy chunk (${ghostChunk})`);
 
   // 5. Runtime ESM check in Node
   writeFileSync(

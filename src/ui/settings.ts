@@ -20,6 +20,11 @@ export interface AcpChatSettings {
   httpUrl: string;
   /** Sent as `X-API-Key` to the remote endpoint when set. */
   httpApiKey: string;
+  /**
+   * "Suggest completions": ghost text in the composer, when the page offers it (`ghost` option).
+   * Default `true`, but `false` with `ghost: { source: "byok" }` (paid requests).
+   */
+  ghostText: boolean;
 }
 
 /** A BYOK provider in the settings panel. */
@@ -31,6 +36,8 @@ export interface ProviderPreset {
   /** Empty for a `custom` preset (the user enters it). */
   baseUrl: string;
   defaultModel: string;
+  /** A small fast model for ghost-text suggestions (`ghost: { source: "byok" }`). */
+  ghostModel?: string;
   /** Shown in the Model option until the provider's own list (`/models`) arrives. */
   models?: ModelInfo[];
   /** Default `true`; local servers usually run without a key. */
@@ -128,13 +135,17 @@ export function defaultSettings(
     bridgeUrl: DEFAULT_BRIDGE_URL,
     httpUrl: "",
     httpApiKey: "",
+    ghostText: true,
   };
 }
 
 /** What `storage` must offer (`localStorage` does). */
 export type SettingsStorage = Pick<Storage, "getItem" | "setItem">;
 
-/** Reads saved settings over `defaults`; unreadable or missing storage gives `defaults`. */
+/**
+ * Reads saved settings over `defaults` (fields of the defaults' types only); unreadable or missing
+ * storage gives `defaults`.
+ */
 export function loadSettings(
   storage: SettingsStorage | null | undefined,
   key: string,
@@ -147,7 +158,7 @@ export function loadSettings(
     if (!saved || typeof saved !== "object") return { ...defaults };
     const merged = { ...defaults };
     for (const k of Object.keys(defaults) as (keyof AcpChatSettings)[]) {
-      if (typeof saved[k] === "string") (merged as Record<string, string>)[k] = saved[k] as string;
+      if (typeof saved[k] === typeof defaults[k]) (merged as Record<string, unknown>)[k] = saved[k];
     }
     return merged;
   } catch {

@@ -443,6 +443,7 @@ chat.open();
 | `attachments` | composer toggles that attach an image (a data URL) to the next message |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
 | `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }`; off by default |
+| `ghost` | ghost-text autocomplete in the composer: `{ source: "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
 | `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or your own code highlighting (returns escaped HTML) |
 | `renderDiff` | replace the view of a tool call's `diff` content |
 | `modes`, `providers`, `defaultSettings`, `storage`, `storageKey` | which connections and BYOK providers are offered, and where settings are kept |
@@ -456,7 +457,8 @@ Methods: `send(text)`, `cancel()`, `newSession()`, `connect()`, `open()`, `close
 `showSettings()`, `setFetch()`, `focus()`, `destroy()`; `store` is the current `AcpSessionStore`.
 Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp-tool-result`,
 `acp-turn-end`, `acp-error`, `acp-connect`, `acp-tools-unavailable`, `acp-prompt-run`,
-`acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`.
+`acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`, and with `ghost`
+`acp-ghost-suggestion` (`{ text, source }`) and `acp-ghost-accepted` (`{ text, source, partial }`).
 
 **Prompts and resources.** Page prompts and resources are MCP prompts and resources of the same
 in-browser MCP server as the page tools, and the composer offers them:
@@ -506,6 +508,44 @@ A `template` is a string with `{arg}` placeholders or a function `(args) => stri
 (sync or async); `read()` returns a string or a `Uint8Array` (sent base64-encoded as `blob`).
 Page prompts and resources are text in the chat: names, descriptions and values are never
 interpreted as HTML.
+
+**Ghost text.** With the `ghost` option the composer suggests how the message goes on, in grey
+after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 5 KB gzip)
+is loaded only when the option is set; the settings get a "Suggest completions" checkbox (kept with
+the other settings). It starts on for `"builtin"` and functions, and off for `"byok"`: those are
+paid requests, so the user turns them on (a page can pass `defaultSettings: { ghostText: true }`).
+
+```ts
+mountAcpChat(el, { ghost: { source: "byok" } }); // or "builtin", or your own function
+mountAcpChat(el, {
+  ghost: {
+    source: async ({ text, messages, signal }) => (text.endsWith("Make the box") ? " red" : null),
+    debounceMs: 300, // default 350
+    minChars: 3, // default 3
+  },
+});
+```
+
+- Sources: `"byok"` sends a small extra request (a short prompt: the last turns and the unfinished
+  message; `max_tokens` 24, one line) to the user's BYOK provider, in BYOK mode only. It is a paid
+  request like the messages, and the setting says so. The model is `ghost.model`, else the preset's
+  `ghostModel`, else a small fast default per provider (`google/gemini-2.5-flash-lite` on
+  OpenRouter and Gemini, `gpt-4.1-nano` on OpenAI, `claude-haiku-5-5` on Anthropic), else the
+  chat's own model (Ollama, custom URLs). `"builtin"` uses the browser's built-in model (Chrome's
+  [Prompt API](https://developer.chrome.com/docs/ai/prompt-api), Gemini Nano) on the device, only
+  when it reports `available`: it never starts the model download itself, and other browsers get no
+  suggestions. A function `({ text, cursor, messages, signal }) => string | null` covers anything
+  else, rules without a model included (`null`: nothing now, not cached).
+- A request goes out after `debounceMs` without typing, with the caret at the end of at least
+  `minChars` characters, outside a `/` command name or an `@` mention (the menus own those), not
+  while a turn runs and not during IME composition. Every keystroke aborts the request in flight.
+  Suggestions are cached by text, so backspacing shows one again, and typing what it says keeps the rest.
+- Tab accepts it, Ctrl+→ (Cmd+→) its next word; Esc, other typing, moving the caret and leaving the
+  input dismiss it. Without a suggestion, Tab does what it did, and an open menu wins. Accepted text
+  is only inserted, never sent.
+- A suggestion is set as text, never HTML. Network errors, rate limits (a 429 pauses `"byok"`
+  for 30 s) and a missing built-in model mean no suggestion and a `console.debug`, never an error
+  in the chat.
 
 **Layout and theming.** The chat fills its element, so the page decides where it goes: a sidebar,
 a drawer (`closable`), or a section of the page. It renders in a shadow root, so page CSS doesn't
@@ -574,6 +614,7 @@ export function Chat() {
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
+| `acp-web/ui/ghost` | Browser | `createGhostText` (ghost text for any textarea), `byokGhostSource`, `builtinGhostSource`, `requestByokSuggestion`, `DEFAULT_GHOST_MODELS`; loaded by `acp-web/ui` only with its `ghost` option |
 | `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 | `acp-web/stdio` | Node.js 20+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
 
