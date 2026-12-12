@@ -2,7 +2,10 @@ import { createByokTransport, type ByokAcpAgentOptions } from "../byok-agent.js"
 import type { CollectedToolCall } from "../client.js";
 import type {
   AcpTransport,
+  AgentCapabilities,
+  AvailableCommand,
   ContentBlock,
+  EmbeddedResourceContents,
   FetchLike,
   Implementation,
   McpHandlerLike,
@@ -11,7 +14,13 @@ import type {
   RequestPermissionResponse,
   SessionConfigOption,
 } from "../protocol.js";
-import { AcpSessionStore, type AcpSessionSnapshot, type AcpUiMessage } from "../session-store.js";
+import {
+  AcpSessionStore,
+  RESOURCE_META_KEY,
+  type AcpSessionSnapshot,
+  type AcpUiMessage,
+  type AcpUiResource,
+} from "../session-store.js";
 import { createHttpSseTransport, createWebSocketTransport } from "../transports.js";
 import { VERSION } from "../version.js";
 import { formatTurnUsage, usageLine } from "./format.js";
@@ -21,7 +30,15 @@ import {
   type MarkdownRendererFactory,
   type MarkdownView,
 } from "./markdown.js";
-import { createPageToolServer, type PageTool } from "./page-tools.js";
+import {
+  createPageToolServer,
+  missingPromptArguments,
+  readPageResource,
+  renderPagePrompt,
+  type PagePrompt,
+  type PageResource,
+  type PageTool,
+} from "./page-tools.js";
 import { renderDiffView, type DiffRenderer } from "./diff.js";
 import { createLazyHighlighter, type HighlightOptions } from "./highlight.js";
 import {
@@ -53,6 +70,15 @@ export interface ChatAttachment {
   capture(): string | null | undefined | Promise<string | null | undefined>;
 }
 
+/**
+ * Page context sent as an ACP `resource` block (or as text with a notice, to an agent without
+ * `embeddedContext`): `text`, or `blob` (bytes, or base64).
+ */
+export type ChatContextResource = { uri: string; name?: string; mimeType?: string } & (
+  | { text: string }
+  | { blob: string | Uint8Array }
+);
+
 export interface AcpChatOptions {
   /** Header title. Default `"AI Agent"`. */
   title?: string;
@@ -70,8 +96,27 @@ export interface AcpChatOptions {
   mcpServers?: Record<string, McpHandlerLike> | (() => Record<string, McpHandlerLike> | Promise<Record<string, McpHandlerLike>>);
   /** Name of the page tools' MCP server. Default `"page"`. */
   toolServerName?: string;
-  /** Text added to each message (e.g. what is selected on the page). Shown in the message too. */
-  getContext?: () => string | null | undefined | Promise<string | null | undefined>;
+  /**
+   * Prompt templates offered in the composer's `/` menu (with the agent's own commands), filled
+   * in here and sent as the message; also MCP prompts of the page's MCP server.
+   */
+  prompts?: PagePrompt[];
+  /**
+   * Resources the user attaches to a message with `@` (sent as ACP `resource` blocks); also MCP
+   * resources of the page's MCP server.
+   */
+  resources?: PageResource[];
+  /**
+   * Page context added to each message (e.g. what is selected): a string is added as text and
+   * shown in the message; `{ uri, text | blob, mimeType }` is sent as a resource (see
+   * `ChatContextResource`) and shown as a chip.
+   */
+  getContext?: () =>
+    | string
+    | ChatContextResource
+    | null
+    | undefined
+    | Promise<string | ChatContextResource | null | undefined>;
   /** Composer toggles that attach an image to the next message. */
   attachments?: ChatAttachment[];
 
@@ -145,6 +190,22 @@ export interface AcpChatEventMap {
   "acp-error": CustomEvent<{ message: string }>;
   "acp-connect": CustomEvent<{ snapshot: AcpSessionSnapshot }>;
   "acp-tools-unavailable": CustomEvent<{ servers: string[]; agent: string }>;
+  /** A page prompt was filled in and is being sent. */
+  "acp-prompt-run": CustomEvent<{ name: string; arguments: Record<string, string>; content: ContentBlock[] }>;
+  /** The user attached a page resource to the next message. */
+  "acp-resource-attached": CustomEvent<{ resource: PageResource }>;
+  /**
+   * A resource (attached, or `getContext`'s) could not go to the agent as an embedded resource:
+   * sent as text or an image instead, or `omitted` (bytes the agent can't take, a failed read).
+   * A notice in the chat says so too.
+   */
+  "acp-context-fallback": CustomEvent<{
+    uri: string;
+    name: string;
+    source: "resource" | "context";
+    sentAs: "text" | "image" | "omitted";
+    reason: string;
+  }>;
   "acp-open": CustomEvent<void>;
   "acp-close": CustomEvent<void>;
 }
@@ -178,6 +239,10 @@ export interface AcpChat {
   setSystemPrompt(prompt: string | (() => string)): void;
   /** Adds a page tool (from the next session on, or at once before the first message); returns its removal. */
   addTool(tool: PageTool): () => void;
+  /** Adds a prompt template to the `/` menu and the page's MCP server; returns its removal. */
+  addPrompt(prompt: PagePrompt): () => void;
+  /** Adds a resource to the `@` picker and the page's MCP server; returns its removal. */
+  addResource(resource: PageResource): () => void;
   updateSettings(patch: Partial<AcpChatSettings>): void;
   showSettings(show?: boolean): void;
   setFetch(fetch: FetchLike | undefined): void;
@@ -220,6 +285,46 @@ function errorText(err: unknown): string {
 function dataUrlImage(url: string): { data: string; mimeType: string } | null {
   const m = /^data:(image\/[\w.+-]+);base64,(.+)$/.exec(url);
   return m ? { mimeType: m[1]!, data: m[2]! } : null;
+}
+
+function contextContents(ctx: ChatContextResource): EmbeddedResourceContents {
+  const mimeType = ctx.mimeType ?? ("text" in ctx ? "text/plain" : "application/octet-stream");
+  if ("text" in ctx) return { uri: ctx.uri, mimeType, text: String(ctx.text) };
+  const blob = ctx.blob;
+  if (typeof blob === "string") return { uri: ctx.uri, mimeType, blob };
+  let bin = "";
+  for (let i = 0; i < blob.length; i += 0x8000) bin += String.fromCharCode(...blob.subarray(i, i + 0x8000));
+  return { uri: ctx.uri, mimeType, blob: btoa(bin) };
+}
+
+/** A resource on its way into a message. */
+interface OutgoingResource {
+  uri: string;
+  name: string;
+  source: "resource" | "context";
+  contents: EmbeddedResourceContents;
+}
+
+type MenuItem =
+  | { kind: "prompt"; prompt: PagePrompt }
+  | { kind: "command"; command: AvailableCommand }
+  | { kind: "resource"; resource: PageResource };
+
+interface MenuState {
+  kind: "slash" | "at";
+  /** The replaced range of the input. */
+  start: number;
+  end: number;
+  items: MenuItem[];
+  active: number;
+}
+
+/** 0: the name starts with the query, 1: contains it somewhere, -1: no match. */
+function matchScore(query: string, ...fields: (string | null | undefined)[]): number {
+  const q = query.toLowerCase();
+  if (!q) return 0;
+  if (fields[0]?.toLowerCase().startsWith(q)) return 0;
+  return fields.some((f) => f?.toLowerCase().includes(q)) ? 1 : -1;
 }
 
 const STATUS_ICON: Record<string, string> = { completed: "✓", failed: "✕" };
@@ -294,6 +399,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   };
   const pageTools = createPageToolServer(options.toolServerName ?? "page");
   for (const tool of options.tools ?? []) pageTools.tools.set(tool.name, tool);
+  for (const prompt of options.prompts ?? []) pageTools.prompts.set(prompt.name, prompt);
+  for (const resource of options.resources ?? []) pageTools.resources.set(resource.uri, resource);
+  const pageServerUsed = () => pageTools.tools.size + pageTools.prompts.size + pageTools.resources.size > 0;
 
   let systemPrompt = options.systemPrompt;
   let fetchImpl = options.fetch;
@@ -303,9 +411,20 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let generation = 0;
   let snapshot: AcpSessionSnapshot | null = null;
   /** A message waiting for `prepare` / the first connect, shown until the store takes it. */
-  let preparing: { text: string; images: string[] } | null = null;
+  let preparing: { text: string; images: string[]; resources: AcpUiResource[] } | null = null;
+  /** Whether the current store serves the page's MCP server. */
+  let pageServed = false;
+  /** Resources attached to the next message. */
+  const attached: PageResource[] = [];
+  let menu: MenuState | null = null;
+  /** The input value the user closed the menu at (Esc): it stays closed until the input changes. */
+  let menuDismissed: string | null = null;
+  let menuCommands: readonly AvailableCommand[] = [];
+  let argsState: { prompt: PagePrompt; inputs: Map<string, HTMLInputElement>; extra: string } | null = null;
   let localError: string | null = null;
   let notices: string[] = [];
+  /** Notices about resources sent as text or not sent; kept for the session. */
+  let resourceNotices: string[] = [];
   let toolsAvailable: boolean | null = null;
   let settingsOpen = !settingsReady(settings, providers) && settings.mode === "byok";
   let isOpen = !options.closable || Boolean(options.open);
@@ -441,7 +560,18 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     rows: 2,
     placeholder: options.placeholder ?? "Message the agent… (Enter to send, Shift+Enter for a new line)",
     "aria-label": "Message",
+    "aria-autocomplete": "list",
+    "aria-controls": "acp-menu",
+    "aria-expanded": "false",
   });
+  const menuEl = h("div", { class: "menu", part: "menu", role: "listbox", id: "acp-menu", "aria-label": "Suggestions" });
+  menuEl.hidden = true;
+  const argsEl = h("div", { class: "prompt-args", part: "prompt-args", role: "group" });
+  argsEl.hidden = true;
+  const argsRunBtn = h("button", { type: "button", class: "primary", text: "Run" });
+  const argsCancelBtn = h("button", { type: "button", text: "Cancel" });
+  const attachedEl = h("div", { class: "res-chips", part: "attached-resources", "aria-label": "Attached resources" });
+  attachedEl.hidden = true;
   const attachBoxes = (options.attachments ?? []).map((a) => {
     const box = h("input", { type: "checkbox" });
     return { attachment: a, box, el: h("label", { class: "attach", title: a.title }, box, h("span", { text: a.label })) };
@@ -452,6 +582,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const composer = h(
     "form",
     { class: "composer", part: "composer" },
+    menuEl,
+    argsEl,
+    attachedEl,
     input,
     h(
       "div",
@@ -630,7 +763,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   // ----- connection ------------------------------------------------------------------------
   async function resolveServers(): Promise<Record<string, McpHandlerLike>> {
     const extra = typeof options.mcpServers === "function" ? await options.mcpServers() : (options.mcpServers ?? {});
-    return pageTools.tools.size > 0 ? { [options.toolServerName ?? "page"]: pageTools, ...extra } : { ...extra };
+    return pageServerUsed() ? { [options.toolServerName ?? "page"]: pageTools, ...extra } : { ...extra };
   }
 
   function makeTransport(s: AcpChatSettings, servers: Record<string, McpHandlerLike>): { transport: AcpTransport; inProcess: boolean } {
@@ -682,6 +815,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       await options.prepare?.();
       if (gen !== generation) throw new ConnectionReset();
       const servers = await resolveServers();
+      // The page's server counts as tools only with tools: prompts and resources work here anyway.
+      const toolServers = Object.keys(servers).filter((n) => servers[n] !== pageTools || pageTools.tools.size > 0);
       const cwd = s.mode === "bridge" ? await bridgeSessionCwd(s.bridgeUrl.trim() || defaultSettings().bridgeUrl, fetchImpl) : "/";
       if (gen !== generation) throw new ConnectionReset();
       const prompt = resolveSystemPrompt();
@@ -701,11 +836,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         sessionParams: { cwd, ...(prompt ? { systemPrompt: prompt } : {}), ...(meta ? { _meta: meta } : {}) },
       });
       store = next;
+      pageServed = Object.values(servers).includes(pageTools);
       unsubscribe = next.subscribe(() => {
         if (store !== next) return;
         const before = snapshot;
         snapshot = next.getSnapshot();
-        if (!before?.sessionId && snapshot.sessionId) onConnected(Object.keys(servers), Boolean(prompt), inProcess);
+        if (!before?.sessionId && snapshot.sessionId) onConnected(toolServers, Boolean(prompt), inProcess);
         render();
       });
       snapshot = next.getSnapshot();
@@ -749,7 +885,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     preparing = null;
     localError = null;
     notices = [];
+    resourceNotices = [];
     toolsAvailable = null;
+    pageServed = false;
     optionStatus = "";
     optionSeq += 1;
     optionPending = false;
@@ -823,12 +961,24 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   // ----- messages --------------------------------------------------------------------------
-  function userView(m: { text: string; images: { data: string; mimeType: string }[] }, pending: string | null): HTMLElement {
+  function userView(
+    m: { text: string; images: { data: string; mimeType: string }[]; resources?: AcpUiResource[] },
+    pending: string | null,
+  ): HTMLElement {
     return h(
       "div",
       { class: `msg msg-user${pending !== null ? " msg-pending" : ""}`, part: "message user-message" },
       pending ? h("div", { class: "msg-tag", text: pending }) : null,
       m.text ? h("div", { class: "text", text: m.text }) : null,
+      m.resources?.length
+        ? h(
+            "div",
+            { class: "res-list" },
+            ...m.resources.map((r) =>
+              h("span", { class: "res-chip", part: "resource-chip", title: r.uri, text: r.name ?? pageTools.resources.get(r.uri)?.name ?? r.uri }),
+            ),
+          )
+        : null,
       m.images.length
         ? h("div", { class: "thumbs" }, ...m.images.map((img) => imageEl(`data:${img.mimeType};base64,${img.data}`, "Attached image")))
         : null,
@@ -995,7 +1145,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     // Messages the agent has not taken yet.
     pendingEl.replaceChildren(
       ...(preparing
-        ? [userView({ text: preparing.text, images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean) }, "")]
+        ? [
+            userView(
+              { text: preparing.text, images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean), resources: preparing.resources },
+              "",
+            ),
+          ]
         : []),
       ...(snap?.pending ?? []).map((p) =>
         userView(p, p.delivery === "queue" ? "Queued" : p.delivery === "steer" ? "Steering in" : ""),
@@ -1012,7 +1167,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     activityLabel.textContent =
       preparing || snap?.status === "connecting" ? "Connecting…" : running ? `Running ${running.title}…` : "Thinking…";
 
-    noticesEl.replaceChildren(...notices.map((n) => h("div", { class: "notice", part: "notice", role: "status", text: n })));
+    noticesEl.replaceChildren(...[...notices, ...resourceNotices].map((n) => h("div", { class: "notice", part: "notice", role: "status", text: n })));
 
     const error = localError ?? snap?.error ?? null;
     errorEl.textContent = error ? `Error: ${error}` : "";
@@ -1026,6 +1181,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     sendBtn.textContent = working && !busy ? "Steer" : "Send";
     sendBtn.title = working && !busy ? "Send while the agent works: it reads the message at its next step" : "";
     stopBtn.hidden = snap?.status !== "streaming";
+    argsRunBtn.disabled = busy;
+    const commands = snap?.availableCommands ?? [];
+    if (commands !== menuCommands) {
+      menuCommands = commands;
+      if (input.value.startsWith("/") && root.activeElement === input) updateMenu();
+    }
     const u = usageLine(snap?.usage ?? null, snap?.context ?? null, snap?.quota?.pools ?? []);
     usageEl.textContent = u.text;
     usageEl.title = u.title;
@@ -1036,9 +1197,50 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   // ----- sending ---------------------------------------------------------------------------
+  const agentName = () => snapshot?.agentInfo?.title ?? snapshot?.agentInfo?.name ?? "This agent";
+
+  /** Says (notice + event) that a resource did not go to the agent as an embedded resource. */
+  function fallback(r: { uri: string; name: string; source: "resource" | "context" }, sentAs: "text" | "image" | "omitted", reason: string, notice: string): void {
+    if (!resourceNotices.includes(notice)) resourceNotices.push(notice);
+    emit("acp-context-fallback", { uri: r.uri, name: r.name, source: r.source, sentAs, reason });
+  }
+
+  /**
+   * A resource as a content block: embedded for an agent with `embeddedContext`; otherwise as text
+   * (or an image), with a notice. The `_meta` lets the chat show it as a chip, not as text.
+   */
+  function resourceBlock(r: OutgoingResource, caps: AgentCapabilities | null | undefined): ContentBlock {
+    const _meta = { [RESOURCE_META_KEY]: { uri: r.uri, name: r.name } };
+    const prompt = caps?.session?.prompt;
+    if (prompt?.embeddedContext) return { type: "resource", resource: r.contents, _meta };
+    const agent = agentName();
+    const reason = `${agent} doesn't accept embedded resources (no embeddedContext)`;
+    const head = `[Resource: ${r.name} <${r.uri}>]`;
+    const c = r.contents;
+    if ("text" in c) {
+      fallback(r, "text", reason, `${agent} doesn't accept embedded resources, so “${r.name}” was sent as text.`);
+      return { type: "text", text: `${head}\n${c.text}`, _meta };
+    }
+    const mimeType = c.mimeType ?? "application/octet-stream";
+    if (mimeType.startsWith("image/") && prompt?.image) {
+      fallback(r, "image", reason, `${agent} doesn't accept embedded resources, so “${r.name}” was sent as an image.`);
+      return { type: "image", data: c.blob, mimeType, uri: r.uri, _meta };
+    }
+    fallback(r, "omitted", reason, `${agent} doesn't accept embedded resources, so the content of “${r.name}” (${mimeType}) was not sent.`);
+    return { type: "text", text: `${head}\n(${mimeType} content, not sent: this client can't pass it to the agent)`, _meta };
+  }
+
   async function send(text: string): Promise<void> {
     const raw = text.trim();
-    if (!raw || destroyed) return;
+    await sendContent(raw ? [{ type: "text", text: raw }] : []);
+  }
+
+  /** Sends a message: `content` plus the attachments, page context and attached resources. */
+  async function sendContent(content: ContentBlock[]): Promise<void> {
+    if (destroyed) return;
+    const picked = attached.splice(0);
+    renderAttached();
+    if (content.length === 0 && picked.length === 0) return;
     if (settingsOpen && ready()) {
       settingsOpen = false;
       syncSettingsForm();
@@ -1054,18 +1256,47 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         // a failed capture just isn't attached
       }
     }
-    let context: string | null | undefined = null;
+    let context: string | ChatContextResource | null | undefined = null;
     try {
       context = await options.getContext?.();
     } catch {
       context = null;
     }
-    const blocks: ContentBlock[] = [{ type: "text", text: raw }];
-    if (context) blocks.push({ type: "text", text: context });
-    for (const url of images) blocks.push({ type: "image", ...dataUrlImage(url)! });
+    const outgoing: OutgoingResource[] = [];
+    let contextText: string | null = null;
+    if (typeof context === "string") contextText = context || null;
+    else if (context && typeof context === "object" && typeof context.uri === "string") {
+      outgoing.push({ uri: context.uri, name: context.name ?? context.uri, source: "context", contents: contextContents(context) });
+    }
+    for (const r of picked) {
+      try {
+        outgoing.push({ uri: r.uri, name: r.name, source: "resource", contents: await readPageResource(r) });
+      } catch (err) {
+        const reason = errorText(err);
+        fallback({ ...r, source: "resource" }, "omitted", reason, `“${r.name}” could not be read, so it was not sent: ${reason}`);
+      }
+    }
+    const head: ContentBlock[] = [...content];
+    if (contextText) head.push({ type: "text", text: contextText });
+    const imageBlocks: ContentBlock[] = images.map((url) => ({ type: "image", ...dataUrlImage(url)! }));
+    if (head.length === 0 && outgoing.length === 0 && imageBlocks.length === 0) {
+      render();
+      return;
+    }
 
     localError = null;
-    const shown = { text: context ? `${raw}\n${context}` : raw, images };
+    const shownText = head
+      .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+      .map((b) => b.text)
+      .join("\n");
+    const shown = {
+      text: shownText,
+      images: [
+        ...head.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image").map((b) => `data:${b.mimeType};base64,${b.data}`),
+        ...images,
+      ],
+      resources: outgoing.map((r) => ({ uri: r.uri, name: r.name })),
+    };
     if (!store) preparing = shown;
     render();
     scrollToEnd();
@@ -1081,11 +1312,284 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
       return;
     }
+    if (outgoing.length > 0) {
+      // Whether resources go embedded depends on the agent's capabilities: connect first.
+      try {
+        await s.connect();
+      } catch {
+        // the store shows the error
+        if (gen === generation && preparing === shown) preparing = null;
+        render();
+        return;
+      }
+      if (gen !== generation || s !== store) return;
+    }
+    const caps = s.getSnapshot().agentCapabilities;
+    const blocks = [...head, ...outgoing.map((r) => resourceBlock(r, caps)), ...imageBlocks];
     if (preparing === shown) preparing = null;
     const sending = s.send(blocks);
     render();
     scrollToEnd();
     await sending;
+  }
+
+  // ----- prompts and resources -------------------------------------------------------------
+  function setCaret(pos: number): void {
+    input.setSelectionRange(pos, pos);
+  }
+
+  function closeMenu(): void {
+    menu = null;
+    menuEl.hidden = true;
+    menuEl.replaceChildren();
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
+
+  /** Opens, updates or closes the `/` and `@` menu for the text before the caret. */
+  function updateMenu(): void {
+    const value = input.value;
+    if (menuDismissed !== null && menuDismissed !== value) menuDismissed = null;
+    const caret = input.selectionStart ?? value.length;
+    const before = value.slice(0, caret);
+    let next: Omit<MenuState, "active"> | null = null;
+    const slash = menuDismissed === null ? /^\/(\S*)$/.exec(before) : null;
+    const at = menuDismissed === null && !slash ? /(?:^|\s)@(\S*)$/.exec(before) : null;
+    if (slash) {
+      const query = slash[1]!;
+      const ranked: { item: MenuItem; score: number; order: number }[] = [];
+      for (const prompt of pageTools.prompts.values()) {
+        const score = matchScore(query, prompt.name, prompt.title, prompt.description);
+        if (score >= 0) ranked.push({ item: { kind: "prompt", prompt }, score, order: 0 });
+      }
+      for (const command of snapshot?.availableCommands ?? []) {
+        const score = matchScore(query, command.name, command.description);
+        if (score >= 0) ranked.push({ item: { kind: "command", command }, score, order: 1 });
+      }
+      ranked.sort((x, y) => x.score - y.score || x.order - y.order);
+      const end = /\s/.exec(value)?.index ?? value.length;
+      if (ranked.length) next = { kind: "slash", start: 0, end, items: ranked.map((r) => r.item) };
+    } else if (at) {
+      const query = at[1]!;
+      const ranked: { item: MenuItem; score: number }[] = [];
+      for (const resource of pageTools.resources.values()) {
+        if (attached.some((a) => a.uri === resource.uri)) continue;
+        const score = matchScore(query, resource.name, resource.title, resource.uri, resource.description);
+        if (score >= 0) ranked.push({ item: { kind: "resource", resource }, score });
+      }
+      ranked.sort((x, y) => x.score - y.score);
+      const after = /^\S*/.exec(value.slice(caret))![0].length;
+      if (ranked.length) next = { kind: "at", start: caret - query.length - 1, end: caret + after, items: ranked.map((r) => r.item) };
+    }
+    if (!next) {
+      closeMenu();
+      return;
+    }
+    // Keep the highlighted entry when it is still offered.
+    const current = menu?.items[menu.active];
+    const same = (x: MenuItem) =>
+      current !== undefined &&
+      x.kind === current.kind &&
+      (x.kind === "prompt" ? x.prompt === (current as typeof x).prompt : x.kind === "command" ? x.command === (current as typeof x).command : x.resource === (current as typeof x).resource);
+    menu = { ...next, active: Math.max(0, next.items.findIndex(same)) };
+    renderMenu();
+  }
+
+  function renderMenu(): void {
+    const m = menu;
+    if (!m) return;
+    menuEl.replaceChildren(
+      ...m.items.map((item, i) => {
+        let name: string;
+        let tag: string;
+        let desc: string | undefined;
+        let hint: string | undefined;
+        if (item.kind === "prompt") {
+          name = `/${item.prompt.name}`;
+          tag = "page";
+          desc = item.prompt.description ?? item.prompt.title;
+          hint = (item.prompt.arguments ?? []).map((a) => (a.required ? `<${a.name}>` : `[${a.name}]`)).join(" ") || undefined;
+        } else if (item.kind === "command") {
+          name = `/${item.command.name}`;
+          tag = item.command.type === "skill" ? "skill" : "agent";
+          desc = item.command.description;
+          hint = item.command.type === "command" ? (item.command.input?.hint ?? undefined) : undefined;
+        } else {
+          name = item.resource.title ?? item.resource.name;
+          tag = "resource";
+          desc = item.resource.description;
+          hint = item.resource.uri;
+        }
+        return h(
+          "div",
+          {
+            class: `menu-item${i === m.active ? " active" : ""}`,
+            role: "option",
+            id: `acp-menu-${i}`,
+            "aria-selected": String(i === m.active),
+            onmousedown: (e: Event) => e.preventDefault(), // keeps the focus in the input
+            onclick: () => choose(i),
+          },
+          h("span", { class: "menu-name", text: name }),
+          hint ? h("span", { class: "menu-hint", text: hint }) : null,
+          h("span", { class: `menu-tag ${tag}`, text: tag }),
+          desc ? h("span", { class: "menu-desc", text: desc }) : null,
+        );
+      }),
+    );
+    menuEl.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    input.setAttribute("aria-activedescendant", `acp-menu-${m.active}`);
+    const active = menuEl.children[m.active] as HTMLElement | undefined;
+    active?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function choose(index: number): void {
+    const m = menu;
+    const item = m?.items[index];
+    if (!m || !item) return;
+    closeMenu();
+    const value = input.value;
+    if (item.kind === "resource") {
+      input.value = value.slice(0, m.start) + value.slice(m.end);
+      setCaret(m.start);
+      attachResource(item.resource);
+    } else if (item.kind === "command") {
+      // Agent commands are text the agent reads: `/name args`.
+      const rest = value.slice(m.end).replace(/^\s+/, "");
+      input.value = `/${item.command.name} ${rest}`;
+      setCaret(item.command.name.length + 2);
+    } else {
+      const rest = value.slice(m.end).trim();
+      input.value = rest ? `/${item.prompt.name} ${rest}` : `/${item.prompt.name}`;
+      autosize();
+      input.focus();
+      composer.requestSubmit(); // runs it, or asks for its arguments (focusing them)
+      return;
+    }
+    autosize();
+    input.focus();
+  }
+
+  function attachResource(resource: PageResource): void {
+    if (!attached.some((a) => a.uri === resource.uri)) attached.push(resource);
+    renderAttached();
+    emit("acp-resource-attached", { resource });
+  }
+
+  function detachResource(uri: string): void {
+    const i = attached.findIndex((a) => a.uri === uri);
+    if (i < 0) return;
+    attached.splice(i, 1);
+    renderAttached();
+  }
+
+  function renderAttached(): void {
+    attachedEl.replaceChildren(
+      ...attached.map((r) =>
+        h(
+          "span",
+          { class: "res-chip", part: "resource-chip", title: r.description ? `${r.uri}\n${r.description}` : r.uri },
+          h("span", { class: "res-name", text: r.title ?? r.name }),
+          h("button", {
+            type: "button",
+            class: "res-remove",
+            title: "Remove",
+            "aria-label": `Remove ${r.title ?? r.name}`,
+            text: "✕",
+            onclick: () => {
+              detachResource(r.uri);
+              input.focus();
+            },
+          }),
+        ),
+      ),
+    );
+    attachedEl.hidden = attached.length === 0;
+  }
+
+  /** A typed `/name rest` naming a page prompt. */
+  function typedPrompt(text: string): { prompt: PagePrompt; rest: string } | null {
+    const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    const prompt = m ? pageTools.prompts.get(m[1]!) : undefined;
+    return prompt ? { prompt, rest: m![2]?.trim() ?? "" } : null;
+  }
+
+  function openArgs(prompt: PagePrompt, values: Record<string, string>, extra = ""): void {
+    const inputs = new Map<string, HTMLInputElement>();
+    const fields = (prompt.arguments ?? []).map((a) => {
+      const el = h("input", { type: "text", spellcheck: "false", placeholder: a.description ?? "", "aria-label": a.name });
+      el.value = values[a.name] ?? "";
+      inputs.set(a.name, el);
+      return h("label", { class: "field" }, h("span", { text: a.required ? a.name : `${a.name} (optional)` }), el);
+    });
+    argsState = { prompt, inputs, extra };
+    argsEl.replaceChildren(
+      h(
+        "div",
+        { class: "prompt-args-head" },
+        h("span", { class: "menu-name", text: `/${prompt.name}` }),
+        prompt.description ? h("span", { class: "menu-desc", text: prompt.description }) : null,
+      ),
+      ...fields,
+      h("div", { class: "row" }, argsCancelBtn, argsRunBtn),
+    );
+    argsEl.hidden = false;
+    const first = [...inputs.values()].find((el) => !el.value) ?? inputs.values().next().value;
+    first?.focus();
+  }
+
+  function closeArgs(): void {
+    argsState = null;
+    argsEl.hidden = true;
+    argsEl.replaceChildren();
+  }
+
+  function submitArgs(): void {
+    const state = argsState;
+    if (!state) return;
+    const args = Object.fromEntries([...state.inputs].map(([k, el]) => [k, el.value.trim()]));
+    const missing = missingPromptArguments(state.prompt, args);
+    for (const [k, el] of state.inputs) el.toggleAttribute("aria-invalid", missing.includes(k));
+    if (missing.length) {
+      state.inputs.get(missing[0]!)?.focus();
+      return;
+    }
+    if (argsRunBtn.disabled) return;
+    closeArgs();
+    input.focus();
+    void runPrompt(state.prompt, args, state.extra);
+  }
+
+  /** Fills in a page prompt and sends it (with `extra` text the user typed after it). */
+  async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<void> {
+    let content: ContentBlock[];
+    try {
+      content = await renderPagePrompt(prompt, args);
+    } catch (err) {
+      localError = `Prompt /${prompt.name} failed: ${errorText(err)}`;
+      render();
+      return;
+    }
+    if (extra) content = [...content, { type: "text", text: extra }];
+    emit("acp-prompt-run", { name: prompt.name, arguments: args, content });
+    await sendContent(content);
+  }
+
+  /** Runs a typed page prompt, or asks for its arguments first; `false` when it must wait. */
+  function startPrompt(prompt: PagePrompt, rest: string): boolean {
+    const declared = prompt.arguments ?? [];
+    const values: Record<string, string> = {};
+    let extra = "";
+    if (declared.length === 0) extra = rest;
+    else if (rest) values[declared[0]!.name] = rest;
+    if (declared.length > 1 || missingPromptArguments(prompt, values).length > 0) {
+      openArgs(prompt, values);
+      return true;
+    }
+    if (sendBtn.disabled) return false;
+    void runPrompt(prompt, values, extra);
+    return true;
   }
 
   // ----- events ----------------------------------------------------------------------------
@@ -1150,8 +1654,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   stopBtn.addEventListener("click", () => void chat.cancel());
   composer.addEventListener("submit", (e) => {
     e.preventDefault();
-    if (sendBtn.disabled) return;
+    closeMenu();
     const text = input.value;
+    const typed = typedPrompt(text);
+    if (typed) {
+      if (startPrompt(typed.prompt, typed.rest)) {
+        input.value = "";
+        autosize();
+      }
+      return;
+    }
+    if (sendBtn.disabled) return;
     input.value = "";
     autosize();
     void send(text);
@@ -1160,11 +1673,56 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight + 2, 200)}px`;
   };
-  input.addEventListener("input", autosize);
+  input.addEventListener("input", () => {
+    autosize();
+    updateMenu();
+  });
+  input.addEventListener("click", updateMenu);
+  input.addEventListener("blur", closeMenu);
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    if (e.isComposing) return;
+    if (menu) {
+      const n = menu.items.length;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        menu.active = (menu.active + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+        renderMenu();
+        return;
+      }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+        e.preventDefault();
+        choose(menu.active);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        menuDismissed = input.value;
+        closeMenu();
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       composer.requestSubmit();
+    }
+  });
+  argsRunBtn.addEventListener("click", submitArgs);
+  argsCancelBtn.addEventListener("click", () => {
+    closeArgs();
+    input.focus();
+  });
+  argsEl.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    // Enter in an argument runs the prompt (and never submits the composer form).
+    if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") {
+      e.preventDefault();
+      submitArgs();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeArgs();
+      input.focus();
     }
   });
   lightbox.addEventListener("click", closeLightbox);
@@ -1228,6 +1786,29 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       if (store && (snapshot?.messages.length ?? 0) === 0 && !preparing) disposeStore();
       return () => {
         if (pageTools.tools.get(tool.name) === tool) pageTools.tools.delete(tool.name);
+      };
+    },
+    addPrompt(prompt) {
+      pageTools.prompts.set(prompt.name, prompt);
+      // The page's MCP server answers from the live lists; a fresh session without it gets it.
+      if (store && !pageServed && (snapshot?.messages.length ?? 0) === 0 && !preparing) disposeStore();
+      if (menu) updateMenu();
+      return () => {
+        if (pageTools.prompts.get(prompt.name) !== prompt) return;
+        pageTools.prompts.delete(prompt.name);
+        if (argsState?.prompt === prompt) closeArgs();
+        if (menu) updateMenu();
+      };
+    },
+    addResource(resource) {
+      pageTools.resources.set(resource.uri, resource);
+      if (store && !pageServed && (snapshot?.messages.length ?? 0) === 0 && !preparing) disposeStore();
+      if (menu) updateMenu();
+      return () => {
+        if (pageTools.resources.get(resource.uri) !== resource) return;
+        pageTools.resources.delete(resource.uri);
+        detachResource(resource.uri);
+        if (menu) updateMenu();
       };
     },
     updateSettings(patch) {

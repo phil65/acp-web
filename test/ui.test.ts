@@ -655,3 +655,407 @@ describe("diff view", () => {
     custom.destroy();
   });
 });
+
+describe("prompts and resources", () => {
+  const { fillPromptTemplate, renderPagePrompt, createPageToolServer } = ui;
+  const httpStorage = () => memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) });
+
+  /** A mock ACP v2 agent that records each prompt and answers "ok"; may announce slash commands. */
+  function promptAgent(caps: Record<string, unknown>, commands?: Record<string, unknown>[]) {
+    const [client, agent] = createMemoryTransportPair();
+    const prompts: Record<string, unknown>[][] = [];
+    const send = (m: JsonRpcMessage) => void agent.send(m);
+    const update = (u: Record<string, unknown>) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
+    agent.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "mock", title: "Mock Agent", version: "1" }, capabilities: { session: caps } } });
+      } else if (msg.method === "session/new") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
+        if (commands) setTimeout(() => update({ sessionUpdate: "available_commands_update", availableCommands: commands }), 0);
+      } else if (msg.method === "session/prompt") {
+        const prompt = (msg.params as { prompt: Record<string, unknown>[] }).prompt;
+        prompts.push(prompt);
+        update({ sessionUpdate: "user_message", messageId: `u${prompts.length}`, content: prompt });
+        update({ sessionUpdate: "agent_message_chunk", messageId: `a${prompts.length}`, content: { type: "text", text: "ok" } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { messageId: `u${prompts.length}` } });
+        update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+      }
+    });
+    return { transport: client, prompts };
+  }
+
+  const composerInput = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector("textarea")!;
+  const menuItems = (chat: { shadowRoot: ShadowRoot }) =>
+    Array.from(chat.shadowRoot.querySelectorAll(".menu:not([hidden]) .menu-item")).map((el) => el.querySelector(".menu-name")!.textContent);
+  /** Types `text` (caret at the end, or at `caret`) as an input event would. */
+  const type = (chat: { shadowRoot: ShadowRoot }, text: string, caret = text.length) => {
+    const input = composerInput(chat);
+    input.focus();
+    input.value = text;
+    input.setSelectionRange(caret, caret);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const key = (chat: { shadowRoot: ShadowRoot }, k: string, target: Element = composerInput(chat)) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+
+  const review = {
+    name: "review",
+    description: "Review a file",
+    arguments: [
+      { name: "file", description: "Path", required: true },
+      { name: "focus", description: "What to look at" },
+    ],
+    template: "Review {file}. Focus: {focus}. Keep {braces}.",
+  };
+  const summary = { name: "summarize", description: "Summarize the page", template: "Summarize this page." };
+  const recipe = {
+    uri: "page://recipe",
+    name: "Current recipe",
+    description: "The recipe on screen",
+    mimeType: "text/markdown",
+    read: () => "# Pancakes\n\n2 eggs",
+  };
+
+  test("fillPromptTemplate and renderPagePrompt", async () => {
+    expect(fillPromptTemplate(review.template, { file: "a.ts" }, review.arguments)).toBe("Review a.ts. Focus: . Keep {braces}.");
+    expect(fillPromptTemplate("{x}{x} {y}", { x: "1", y: "<b>" })).toBe("11 <b>");
+    expect(await renderPagePrompt(review, { file: "b.ts", focus: "names" })).toEqual([
+      { type: "text", text: "Review b.ts. Focus: names. Keep {braces}." },
+    ]);
+    const blocks = await renderPagePrompt(
+      { name: "f", template: async (a) => [{ type: "text", text: `hi ${a.who}` }, { type: "image", data: "AAAA", mimeType: "image/png" }] },
+      { who: "you" },
+    );
+    expect(blocks).toEqual([{ type: "text", text: "hi you" }, { type: "image", data: "AAAA", mimeType: "image/png" }]);
+  });
+
+  test("the page MCP server answers prompts/* and resources/*", async () => {
+    const server = createPageToolServer();
+    server.prompts.set("review", review);
+    server.resources.set(recipe.uri, recipe);
+    server.resources.set("page://bytes", { uri: "page://bytes", name: "Bytes", read: () => new Uint8Array([1, 2, 255]) });
+    const call = async (method: string, params: Record<string, unknown> = {}) =>
+      (await server.handleRequest({ jsonrpc: "2.0", id: 1, method, params }))!;
+    const init = (await call("initialize")).result as { capabilities: Record<string, unknown> };
+    expect(init.capabilities).toEqual({ tools: {}, prompts: {}, resources: {} });
+    expect((await call("prompts/list")).result).toEqual({
+      prompts: [
+        {
+          name: "review",
+          description: "Review a file",
+          arguments: [{ name: "file", description: "Path", required: true }, { name: "focus", description: "What to look at" }],
+        },
+      ],
+    });
+    expect((await call("prompts/get", { name: "review", arguments: { file: "x.ts" } })).result).toEqual({
+      description: "Review a file",
+      messages: [{ role: "user", content: { type: "text", text: "Review x.ts. Focus: . Keep {braces}." } }],
+    });
+    expect((await call("prompts/get", { name: "review", arguments: {} })).error?.code).toBe(-32602);
+    expect((await call("prompts/get", { name: "nope" })).error?.code).toBe(-32602);
+    expect((await call("resources/list")).result).toEqual({
+      resources: [
+        { uri: "page://recipe", name: "Current recipe", description: "The recipe on screen", mimeType: "text/markdown" },
+        { uri: "page://bytes", name: "Bytes" },
+      ],
+    });
+    expect((await call("resources/read", { uri: "page://recipe" })).result).toEqual({
+      contents: [{ uri: "page://recipe", mimeType: "text/markdown", text: "# Pancakes\n\n2 eggs" }],
+    });
+    expect((await call("resources/read", { uri: "page://bytes" })).result).toEqual({
+      contents: [{ uri: "page://bytes", mimeType: "application/octet-stream", blob: "AQL/" }],
+    });
+    expect((await call("resources/read", { uri: "page://missing" })).error?.code).toBe(-32002);
+  });
+
+  test("the store keeps the agent's slash commands", async () => {
+    const agent = promptAgent({}, [{ type: "command", name: "compact", description: "Compact the context" }]);
+    const chat = mountAcpChat(host(), { storage: httpStorage(), createTransport: () => agent.transport });
+    await chat.connect();
+    await until(() => chat.store!.getSnapshot().availableCommands.length > 0);
+    expect(chat.store!.getSnapshot().availableCommands[0]!.name).toBe("compact");
+    chat.destroy();
+  });
+
+  test("the / menu lists page prompts and agent commands, filters and inserts commands", async () => {
+    const agent = promptAgent({}, [
+      { type: "command", name: "compact", description: "Compact the context", input: { type: "text", hint: "instructions" } },
+      { type: "command", name: "review-pr", description: "Review a pull request" },
+    ]);
+    const chat = mountAcpChat(host(), { storage: httpStorage(), createTransport: () => agent.transport, prompts: [review, summary] });
+    await chat.connect();
+    await until(() => chat.store!.getSnapshot().availableCommands.length === 2);
+    type(chat, "/");
+    expect(menuItems(chat)).toEqual(["/review", "/summarize", "/compact", "/review-pr"]);
+    const tags = Array.from(chat.shadowRoot.querySelectorAll(".menu-item .menu-tag")).map((t) => t.textContent);
+    expect(tags).toEqual(["page", "page", "agent", "agent"]);
+    expect(chat.shadowRoot.querySelector(".menu-item .menu-hint")?.textContent).toBe("<file> [focus]");
+    expect(composerInput(chat).getAttribute("aria-expanded")).toBe("true");
+    type(chat, "/rev");
+    expect(menuItems(chat)).toEqual(["/review", "/review-pr"]);
+    type(chat, "/comp");
+    expect(menuItems(chat)).toEqual(["/compact"]);
+    type(chat, "/zzz");
+    expect(menuItems(chat)).toEqual([]);
+    // Arrows move, Enter picks: an agent command is inserted as text for the agent.
+    type(chat, "/");
+    key(chat, "ArrowDown");
+    key(chat, "ArrowDown");
+    key(chat, "ArrowUp");
+    key(chat, "ArrowDown");
+    expect(chat.shadowRoot.querySelector(".menu-item.active .menu-name")?.textContent).toBe("/compact");
+    key(chat, "Enter");
+    expect(composerInput(chat).value).toBe("/compact ");
+    expect(menuItems(chat)).toEqual([]);
+    expect(agent.prompts).toHaveLength(0);
+    // Esc closes the menu until the input changes; a space ends the command name.
+    type(chat, "/re");
+    key(chat, "Escape");
+    expect(menuItems(chat)).toEqual([]);
+    type(chat, "/rev");
+    expect(menuItems(chat).length).toBe(2);
+    type(chat, "/review now");
+    expect(menuItems(chat)).toEqual([]);
+    // Sending the inserted command sends it as text.
+    type(chat, "/compact keep the plan");
+    key(chat, "Enter");
+    await until(() => agent.prompts.length === 1);
+    expect(agent.prompts[0]).toEqual([{ type: "text", text: "/compact keep the plan" }]);
+    chat.destroy();
+  });
+
+  test("a page prompt without arguments is filled in and sent; one with arguments asks for them", async () => {
+    const agent = promptAgent({});
+    const el = host();
+    const runs: unknown[] = [];
+    el.addEventListener("acp-prompt-run", (e) => runs.push((e as CustomEvent).detail));
+    const chat = mountAcpChat(el, { storage: httpStorage(), createTransport: () => agent.transport, prompts: [summary] });
+    chat.addPrompt(review);
+    type(chat, "/sum");
+    key(chat, "Enter");
+    await until(() => agent.prompts.length === 1);
+    expect(agent.prompts[0]).toEqual([{ type: "text", text: "Summarize this page." }]);
+    expect(composerInput(chat).value).toBe("");
+    await until(() => chat.store!.getSnapshot().status === "ready");
+
+    type(chat, "/review");
+    key(chat, "Enter");
+    const form = chat.shadowRoot.querySelector(".prompt-args")!;
+    expect(form.hasAttribute("hidden")).toBe(false);
+    const inputs = Array.from(form.querySelectorAll("input"));
+    expect(inputs.map((i) => i.getAttribute("aria-label"))).toEqual(["file", "focus"]);
+    expect(Array.from(form.querySelectorAll(".field > span")).map((s) => s.textContent)).toEqual(["file", "focus (optional)"]);
+    // A required argument left empty: not sent, the field is marked.
+    key(chat, "Enter", inputs[1]!);
+    expect(inputs[0]!.hasAttribute("aria-invalid")).toBe(true);
+    expect(agent.prompts).toHaveLength(1);
+    inputs[0]!.value = "src/<main>.ts";
+    key(chat, "Enter", inputs[0]!);
+    await until(() => agent.prompts.length === 2);
+    expect(agent.prompts[1]).toEqual([{ type: "text", text: "Review src/<main>.ts. Focus: . Keep {braces}." }]);
+    expect(form.hasAttribute("hidden")).toBe(true);
+    await until(() => chat.store!.getSnapshot().status === "ready");
+
+    // Typed with its one required argument after the name: runs at once.
+    chat.addPrompt({ name: "explain", arguments: [{ name: "topic", required: true }], template: "Explain {topic}." });
+    type(chat, "/explain fillets and chamfers");
+    key(chat, "Escape");
+    key(chat, "Enter");
+    await until(() => agent.prompts.length === 3);
+    expect(agent.prompts[2]).toEqual([{ type: "text", text: "Explain fillets and chamfers." }]);
+    expect(runs).toEqual([
+      { name: "summarize", arguments: {}, content: [{ type: "text", text: "Summarize this page." }] },
+      { name: "review", arguments: { file: "src/<main>.ts", focus: "" }, content: [{ type: "text", text: "Review src/<main>.ts. Focus: . Keep {braces}." }] },
+      { name: "explain", arguments: { topic: "fillets and chamfers" }, content: [{ type: "text", text: "Explain fillets and chamfers." }] },
+    ]);
+    // Cancel closes the form without sending.
+    type(chat, "/review");
+    key(chat, "Enter");
+    (Array.from(form.querySelectorAll("button")).find((b) => b.textContent === "Cancel") as HTMLButtonElement).click();
+    expect(form.hasAttribute("hidden")).toBe(true);
+    expect(agent.prompts).toHaveLength(3);
+    chat.destroy();
+  });
+
+  test("the @ picker attaches resources as removable chips", async () => {
+    const el = host();
+    const attachedEvents: string[] = [];
+    el.addEventListener("acp-resource-attached", (e) => attachedEvents.push((e as CustomEvent).detail.resource.uri));
+    const chat = mountAcpChat(el, { storage: httpStorage(), createTransport: () => promptAgent({}).transport, resources: [recipe] });
+    chat.addResource({ uri: "page://selection", name: "Selection", read: () => "face 3" });
+    type(chat, "look at @");
+    expect(menuItems(chat)).toEqual(["Current recipe", "Selection"]);
+    type(chat, "look at @sel and more", "look at @sel".length);
+    expect(menuItems(chat)).toEqual(["Selection"]);
+    key(chat, "Enter");
+    expect(composerInput(chat).value).toBe("look at  and more");
+    const chips = () => Array.from(chat.shadowRoot.querySelectorAll(".res-chips .res-chip")).map((c) => c.querySelector(".res-name")!.textContent);
+    expect(chips()).toEqual(["Selection"]);
+    // An attached resource is not offered again.
+    type(chat, "@");
+    expect(menuItems(chat)).toEqual(["Current recipe"]);
+    (chat.shadowRoot.querySelector(".menu-item") as HTMLElement).click();
+    expect(chips()).toEqual(["Selection", "Current recipe"]);
+    expect(attachedEvents).toEqual(["page://selection", "page://recipe"]);
+    (chat.shadowRoot.querySelector('.res-chips button[aria-label="Remove Selection"]') as HTMLButtonElement).click();
+    expect(chips()).toEqual(["Current recipe"]);
+    // "a@b" is not a mention.
+    type(chat, "mail a@b");
+    expect(menuItems(chat)).toEqual([]);
+    chat.destroy();
+  });
+
+  test("resources go embedded to an agent with embeddedContext", async () => {
+    const agent = promptAgent({ prompt: { embeddedContext: {} } });
+    const el = host();
+    const fallbacks: unknown[] = [];
+    el.addEventListener("acp-context-fallback", (e) => fallbacks.push((e as CustomEvent).detail));
+    const chat = mountAcpChat(el, {
+      storage: httpStorage(),
+      createTransport: () => agent.transport,
+      resources: [recipe],
+      getContext: () => ({ uri: "page://selection", name: "Selection", text: "face 3" }),
+    });
+    type(chat, "@rec");
+    key(chat, "Enter");
+    type(chat, "double it");
+    key(chat, "Enter");
+    await until(() => agent.prompts.length === 1);
+    expect(agent.prompts[0]).toEqual([
+      { type: "text", text: "double it" },
+      { type: "resource", resource: { uri: "page://selection", mimeType: "text/plain", text: "face 3" }, _meta: { "acp-web/resource": { uri: "page://selection", name: "Selection" } } },
+      { type: "resource", resource: { uri: "page://recipe", mimeType: "text/markdown", text: "# Pancakes\n\n2 eggs" }, _meta: { "acp-web/resource": { uri: "page://recipe", name: "Current recipe" } } },
+    ]);
+    expect(fallbacks).toEqual([]);
+    expect(chat.shadowRoot.querySelector(".notice")).toBeNull();
+    // The message shows the resources as chips, not their content; the composer's chips are gone.
+    await until(() => chat.shadowRoot.querySelector(".msg-list .msg-user"));
+    const user = chat.shadowRoot.querySelector(".msg-list .msg-user")!;
+    expect(user.querySelector(".text")?.textContent).toBe("double it");
+    expect(Array.from(user.querySelectorAll(".res-chip")).map((c) => c.textContent)).toEqual(["Selection", "Current recipe"]);
+    expect(chat.shadowRoot.querySelectorAll(".res-chips .res-chip")).toHaveLength(0);
+    chat.destroy();
+  });
+
+  test("without embeddedContext resources go as text, with a notice and an event, never dropped", async () => {
+    const agent = promptAgent({ prompt: { image: {} } });
+    const el = host();
+    const fallbacks: { uri: string; sentAs: string; source: string }[] = [];
+    el.addEventListener("acp-context-fallback", (e) => fallbacks.push((e as CustomEvent).detail));
+    const chat = mountAcpChat(el, {
+      storage: httpStorage(),
+      createTransport: () => agent.transport,
+      resources: [
+        recipe,
+        { uri: "page://shot", name: "Shot", mimeType: "image/png", read: () => new Uint8Array([137, 80, 78, 71]) },
+        { uri: "page://broken", name: "Broken", read: () => Promise.reject(new Error("gone")) },
+      ],
+      getContext: () => ({ uri: "page://selection", name: "Selection", text: "face 3" }),
+    });
+    for (const q of ["@Curr", "@Shot", "@Brok"]) {
+      type(chat, q);
+      key(chat, "Enter");
+    }
+    type(chat, "what now");
+    key(chat, "Enter");
+    await until(() => agent.prompts.length === 1);
+    const meta = (uri: string, name: string) => ({ "acp-web/resource": { uri, name } });
+    expect(agent.prompts[0]).toEqual([
+      { type: "text", text: "what now" },
+      { type: "text", text: "[Resource: Selection <page://selection>]\nface 3", _meta: meta("page://selection", "Selection") },
+      { type: "text", text: "[Resource: Current recipe <page://recipe>]\n# Pancakes\n\n2 eggs", _meta: meta("page://recipe", "Current recipe") },
+      { type: "image", data: "iVBORw==", mimeType: "image/png", uri: "page://shot", _meta: meta("page://shot", "Shot") },
+    ]);
+    expect(fallbacks.map((f) => [f.uri, f.source, f.sentAs])).toEqual([
+      ["page://broken", "resource", "omitted"],
+      ["page://selection", "context", "text"],
+      ["page://recipe", "resource", "text"],
+      ["page://shot", "resource", "image"],
+    ]);
+    const notices = () => Array.from(chat.shadowRoot.querySelectorAll(".notice")).map((n) => n.textContent);
+    expect(notices()).toEqual([
+      "“Broken” could not be read, so it was not sent: gone",
+      "Mock Agent doesn't accept embedded resources, so “Selection” was sent as text.",
+      "Mock Agent doesn't accept embedded resources, so “Current recipe” was sent as text.",
+      "Mock Agent doesn't accept embedded resources, so “Shot” was sent as an image.",
+    ]);
+    // The text form shows as a chip in the message, not as text.
+    await until(() => chat.shadowRoot.querySelector(".msg-list .msg-user"));
+    const user = chat.shadowRoot.querySelector(".msg-list .msg-user")!;
+    expect(user.querySelector(".text")?.textContent).toBe("what now");
+    expect(Array.from(user.querySelectorAll(".res-chip")).map((c) => c.textContent)).toEqual(["Selection", "Current recipe", "Shot"]);
+    // The context's notice shows once; the event comes every turn.
+    await until(() => chat.store!.getSnapshot().status === "ready");
+    await chat.send("again");
+    expect(notices().filter((n) => n!.includes("Selection"))).toHaveLength(1);
+    expect(fallbacks.filter((f) => f.source === "context")).toHaveLength(2);
+    chat.destroy();
+  });
+
+  test("the BYOK agent takes resources embedded and gives the model their uri", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-test" }) }),
+      fetch: byokFetch([[{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }, "[DONE]"]], seen),
+      resources: [recipe],
+    });
+    type(chat, "@rec");
+    key(chat, "Enter");
+    await chat.send("double it");
+    const body = seen[0] as { messages: { role: string; content: unknown }[] };
+    expect(body.messages.at(-1)).toEqual({ role: "user", content: "double it\n[Resource page://recipe (text/markdown)]\n# Pancakes\n\n2 eggs" });
+    expect(chat.shadowRoot.querySelector(".notice")).toBeNull();
+    chat.destroy();
+  });
+
+  test("a string from getContext still goes as text", async () => {
+    const agent = promptAgent({ prompt: { embeddedContext: {} } });
+    const chat = mountAcpChat(host(), { storage: httpStorage(), createTransport: () => agent.transport, getContext: () => "Selected: face 3" });
+    await chat.send("hi");
+    expect(agent.prompts[0]).toEqual([{ type: "text", text: "hi" }, { type: "text", text: "Selected: face 3" }]);
+    chat.destroy();
+  });
+
+  test("prompt and resource text is set as text, never as HTML", async () => {
+    const evil = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
+    const agent = promptAgent({ prompt: { embeddedContext: {} } }, [{ type: "command", name: "x", description: evil, input: { type: "text", hint: evil } }]);
+    const chat = mountAcpChat(host(), {
+      storage: httpStorage(),
+      createTransport: () => agent.transport,
+      prompts: [{ name: "p", title: evil, description: evil, arguments: [{ name: "a", description: evil, required: true }], template: `${evil}{a}` }],
+      resources: [{ uri: `page://${evil}`, name: evil, title: evil, description: evil, read: () => evil }],
+    });
+    await chat.connect();
+    await until(() => chat.store!.getSnapshot().availableCommands.length === 1);
+    const root = chat.shadowRoot;
+    const inert = () => {
+      assertInert(root.querySelector(".messages")!);
+      assertInert(root.querySelector(".composer")!);
+    };
+    type(chat, "/");
+    expect(menuItems(chat)).toEqual(["/p", "/x"]);
+    inert();
+    expect(root.querySelector(".menu img, .menu script")).toBeNull();
+    expect(root.querySelector(".menu-desc")?.textContent).toBe(evil);
+    type(chat, "@");
+    inert();
+    expect(root.querySelector(".menu-item .menu-name")?.textContent).toBe(evil);
+    key(chat, "Enter");
+    expect(root.querySelector(".res-chips .res-name")?.textContent).toBe(evil);
+    type(chat, "/p");
+    key(chat, "Enter");
+    const arg = root.querySelector(".prompt-args input") as HTMLInputElement;
+    expect(arg.placeholder).toBe(evil);
+    arg.value = evil;
+    key(chat, "Enter", arg);
+    await until(() => agent.prompts.length === 1);
+    await until(() => root.querySelector(".msg-list .msg-user"));
+    const user = root.querySelector(".msg-list .msg-user")!;
+    expect(user.querySelector(".text")?.textContent).toBe(evil + evil);
+    expect(user.querySelector(".res-chip")?.textContent).toBe(evil);
+    inert();
+    expect(root.querySelector(".messages img, .composer img, script")).toBeNull();
+    chat.destroy();
+  });
+});

@@ -31,7 +31,26 @@
 
       defineAcpChatElement();
       const box = document.getElementById("box");
-      document.querySelector("acp-chat").chat.addTool({
+      const chat = document.querySelector("acp-chat").chat;
+      // A prompt template: "/theme" in the composer (an MCP prompt for agents that read them).
+      chat.addPrompt({
+        name: "theme",
+        description: "Color the box for a mood",
+        arguments: [{ name: "mood", description: "e.g. calm, loud, autumn", required: true }],
+        template: "Pick a color for the box that feels {mood}, and set it.",
+      });
+      // A resource: "@Box" attaches it to a message (an ACP resource block, an MCP resource too).
+      chat.addResource({
+        uri: "page://box",
+        name: "Box",
+        description: "The box's current color and size",
+        mimeType: "application/json",
+        read: () => {
+          const style = getComputedStyle(box);
+          return JSON.stringify({ color: style.backgroundColor, width: style.width, height: style.height });
+        },
+      });
+      chat.addTool({
         name: "set_box_color",
         description: "Sets the color of the box on the page (any CSS color).",
         inputSchema: { type: "object", properties: { color: { type: "string" } }, required: ["color"] },
