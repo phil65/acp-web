@@ -20,7 +20,10 @@ export interface AcpChatSettings {
   httpUrl: string;
   /** Sent as `X-API-Key` to the remote endpoint when set. */
   httpApiKey: string;
-  /** "Suggest completions": ghost text in the composer, when the page offers it (`ghost` option). */
+  /**
+   * "Suggest completions": ghost text in the composer, when the page offers it (`ghost` option).
+   * Default `true`, but `false` with `ghost: { source: "byok" }` (paid requests).
+   */
   ghostText: boolean;
 }
 

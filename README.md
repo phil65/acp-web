@@ -512,7 +512,8 @@ interpreted as HTML.
 **Ghost text.** With the `ghost` option the composer suggests how the message goes on, in grey
 after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 5 KB gzip)
 is loaded only when the option is set; the settings get a "Suggest completions" checkbox (kept with
-the other settings) so the user can turn it off.
+the other settings). It starts on for `"builtin"` and functions, and off for `"byok"`: those are
+paid requests, so the user turns them on (a page can pass `defaultSettings: { ghostText: true }`).
 
 ```ts
 mountAcpChat(el, { ghost: { source: "byok" } }); // or "builtin", or your own function

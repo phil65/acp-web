@@ -341,7 +341,7 @@ function addStyles(node: Node): void {
 }
 
 const TOGGLE_HINTS: Record<string, string> = {
-  byok: "Grey text continues what you type; Tab accepts it. Each suggestion is a small extra request to your BYOK provider (paid, like your messages), in BYOK mode only.",
+  byok: "Grey text continues what you type; Tab accepts it. Each suggestion is a small extra request to your BYOK provider, paid like your messages (BYOK mode only), so it starts off.",
   builtin: "Grey text continues what you type; Tab accepts it. Uses the browser's built-in model on this device (Chrome, once it is downloaded); nothing leaves the device.",
 };
 

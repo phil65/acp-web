@@ -183,8 +183,8 @@ export interface AcpChatOptions {
   /**
    * Ghost-text autocomplete in the composer (grey text continuing what the user types; Tab
    * accepts): `{ source: "byok" | "builtin" | fn, debounceMs?, minChars?, maxTokens?, model? }`.
-   * Default off: `acp-web/ui/ghost` is loaded only when this is set. The user turns it off in the
-   * settings ("Suggest completions").
+   * Default off: `acp-web/ui/ghost` is loaded only when this is set. The user turns it on or off in
+   * the settings ("Suggest completions"); with `"byok"` (paid requests) it starts off.
    */
   ghost?: GhostOptions;
 }
@@ -393,7 +393,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const storage =
     options.storage !== undefined ? options.storage : typeof localStorage === "object" ? localStorage : null;
   const storageKey = options.storageKey ?? "acp-web:chat:v1";
-  const settings = loadSettings(storage, storageKey, { ...defaultSettings(providers, modes), ...options.defaultSettings });
+  const settings = loadSettings(storage, storageKey, {
+    ...defaultSettings(providers, modes),
+    // BYOK suggestions are paid requests: the user turns them on.
+    ...(options.ghost?.source === "byok" ? { ghostText: false } : {}),
+    ...options.defaultSettings,
+  });
   if (!modes.includes(settings.mode)) settings.mode = modes[0]!;
   if (!findPreset(providers, settings.provider)) {
     Object.assign(settings, { provider: providers[0]!.id, baseUrl: providers[0]!.baseUrl, model: providers[0]!.defaultModel });

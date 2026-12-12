@@ -357,7 +357,7 @@ describe("ghost text: sources", () => {
       requests.push({ url: String(url), body, init: init ?? {} });
       return new NativeResponse(JSON.stringify({ choices: [{ message: { content: " box red\nmore" } }] }), { status: 200 });
     };
-    const storage = memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-or-test" }) });
+    const storage = memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-or-test", ghostText: true }) });
     const chat = mountAcpChat(host(), { storage, fetch, ghost: { source: "byok", debounceMs: 10 } });
     await until(() => chat.shadowRoot.querySelector(".ghost-mirror"));
     expect(chat.shadowRoot.querySelector(".ghost-hint")?.textContent).toContain("paid");
@@ -384,7 +384,9 @@ describe("ghost text: sources", () => {
       bodies.push(JSON.parse(String(init?.body ?? "{}")));
       return new NativeResponse(JSON.stringify({ choices: [{ message: { content: " ok" } }] }), { status: 200 });
     };
-    const storage = memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example/acp", apiKey: "sk" }) });
+    const storage = memoryStorage({
+      "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example/acp", apiKey: "sk", ghostText: true }),
+    });
     const chat = mountAcpChat(host(), { storage, fetch, ghost: { source: "byok", debounceMs: 10, model: "my/model", maxTokens: 12 } });
     await until(() => chat.shadowRoot.querySelector(".ghost-mirror"));
     type(chat, "hello there");
@@ -396,6 +398,40 @@ describe("ghost text: sources", () => {
     expect(bodies[0]!.model).toBe("my/model");
     expect(bodies[0]!.max_tokens).toBe(12);
     chat.destroy();
+  });
+
+  test("byok: the setting starts off (paid requests) until the user or the page turns it on", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      if (String(url).endsWith("/models")) return new NativeResponse(JSON.stringify({ data: [] }), { status: 200 });
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.stream === false) bodies.push(body);
+      return new NativeResponse(JSON.stringify({ choices: [{ message: { content: " ok" } }] }), { status: 200 });
+    };
+    const storage = memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-or-test" }) });
+    const chat = mountAcpChat(host(), { storage, storageKey: "acp-web:chat:v1", fetch, ghost: { source: "byok", debounceMs: 10 } });
+    await until(() => chat.shadowRoot.querySelector(".ghost-toggle input"));
+    const box = chat.shadowRoot.querySelector(".ghost-toggle input") as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(chat.settings.ghostText).toBe(false);
+    type(chat, "hello there");
+    await new Promise((r) => setTimeout(r, 60));
+    expect(bodies).toHaveLength(0);
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+    expect(JSON.parse(storage.data.get("acp-web:chat:v1")!).ghostText).toBe(true);
+    type(chat, "hello there!");
+    await until(() => bodies.length === 1);
+    chat.destroy();
+    // A page can opt in for its users; function and builtin sources start on.
+    const optIn = mountAcpChat(host(), { storage: memoryStorage(), ghost: { source: "byok" }, defaultSettings: { ghostText: true } });
+    expect(optIn.settings.ghostText).toBe(true);
+    optIn.destroy();
+    for (const source of ["builtin", () => null] as const) {
+      const c = mountAcpChat(host(), { storage: memoryStorage(), ghost: { source } });
+      expect(c.settings.ghostText).toBe(true);
+      c.destroy();
+    }
   });
 
   test("byok request shapes for Anthropic and Gemini", async () => {
