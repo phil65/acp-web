@@ -17,8 +17,14 @@ export function defineAcpChatElement(tagName = "acp-chat"): CustomElementConstru
   const existing = customElements.get(tagName);
   if (existing) return existing;
   class Element extends HTMLElement implements AcpChatElement {
-    options: AcpChatOptions = {};
+    // Declared, not initialized: a field initializer would replace `options` set on the element
+    // before it was defined (upgraded), e.g. `<acp-chat>` in the page's HTML.
+    declare options: AcpChatOptions;
     #chat: AcpChat | null = null;
+    constructor() {
+      super();
+      this.options ??= {};
+    }
     get chat(): AcpChat | null {
       return this.#chat;
     }

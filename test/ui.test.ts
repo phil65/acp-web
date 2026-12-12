@@ -458,6 +458,25 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("<acp-chat> in the page keeps options set before defineAcpChatElement()", () => {
+    const el = document.createElement("div");
+    el.innerHTML = '<acp-chat-early title="Early"></acp-chat-early>';
+    document.body.append(el);
+    const early = el.firstElementChild as HTMLElement & { options: unknown; chat: { shadowRoot: ShadowRoot } | null };
+    early.options = { storage, badge: "set early", placeholder: "Ask the box" };
+    defineAcpChatElement("acp-chat-early");
+    expect(early.chat).not.toBeNull();
+    expect(early.chat!.shadowRoot.querySelector(".badge")?.textContent).toBe("set early");
+    expect((early.chat!.shadowRoot.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe("Ask the box");
+    // Without options it still mounts (with the defaults).
+    const plain = document.createElement("acp-chat-early") as HTMLElement & { options: unknown; chat: unknown };
+    expect(plain.options).toEqual({});
+    document.body.append(plain);
+    expect(plain.chat).not.toBeNull();
+    (early.chat as unknown as { destroy(): void }).destroy();
+    (plain.chat as { destroy(): void }).destroy();
+  });
+
   test("closable chats open and close with events; <acp-chat> mounts itself", async () => {
     const el = host();
     const seen: string[] = [];
