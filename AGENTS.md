@@ -1,0 +1,48 @@
+# AGENTS.md
+
+Browser-first ACP (Agent Client Protocol) v2 client, a v1 compatibility layer, an in-browser agent
+for the user's own API key (BYOK), a local stdio-to-WebSocket bridge and an optional chat UI.
+Usage: `README.md`; ideas not built yet: `docs/roadmap.md`.
+
+## Commands
+
+```bash
+bun install
+bun run test:all         # build, type check, Bun tests, Node smoke test, npm pack test (what CI runs)
+bun test test/ui.test.ts # one file
+```
+
+## Layout
+
+- `src/protocol.ts`: hand-written ACP v2 wire types. `src/client.ts`: `AcpClient`.
+- `src/v1-compat.ts`: translates v1 agents to v2 at the transport, so the rest only knows v2.
+- `src/byok-agent.ts`, `src/models.ts`, `src/quota.ts`: the in-browser agent.
+- `src/transports.ts` (browser), `src/stdio.ts`, `src/bridge.ts`, `src/cli.ts` (Node only).
+- `src/session-store.ts`: UI state without a framework; `src/react.ts` is a thin hook over it.
+- `src/ui/`: the drop-in chat (`acp-web/ui`).
+
+## Rules
+
+- The root entry and `acp-web/byok` run in browsers and workers: no `node:*` imports, no runtime
+  dependencies. Only `acp-web/ui` may import `@pierre/words`, and it loads on first use. Ghost text
+  stays a lazy chunk. `test/pack-smoke.mjs` checks the browser bundles.
+- Relative imports end in `.js`: the build is plain `tsc`, and Node loads the output as is.
+- New protocol features are v2 first and gated on the capability the agent advertises. What a v1
+  agent needs goes into `v1-compat.ts`, not into the client.
+- Agent output is untrusted: no raw HTML, safe link schemes only, no remote images by default
+  (`src/ui/markdown.ts`).
+- The UI stays a small helper chat built on ACP and MCP standards; bigger client features belong in
+  the apps that use it (formcad's playground, repodeck, contexter).
+- A new subpath needs its `exports` entry in `package.json` and a line in the README's table.
+
+## Releases
+
+The version is in `package.json` and `src/version.ts` (a test compares them). A pushed tag `vX.Y.Z`
+publishes to npm through Trusted Publishing.
+
+## Specs
+
+| Spec | URL | Targets | Code | Update check |
+|---|---|---|---|---|
+| Agent Client Protocol v2 | https://agentclientprotocol.com | `PROTOCOL_VERSION = 2`, schema v2.0.0-beta.6; v1 through the adapter | `src/protocol.ts`, `src/client.ts`, `src/v1-compat.ts` | https://github.com/agentclientprotocol/agent-client-protocol/releases |
+| ACP prompt delivery (unstable RFD) | https://github.com/agentclientprotocol/agent-client-protocol/pull/1261 | steer / queue, `$/cancel_request` | `src/client.ts`, `src/session-store.ts`, `src/byok-agent.ts` | the pull request |
