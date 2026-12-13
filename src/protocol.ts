@@ -561,6 +561,135 @@ export interface RequestPermissionResponse {
   _meta?: Meta | null;
 }
 
+// ============================================================================
+// ACP v2 Elicitation (`elicitation/create` & `elicitation/complete`)
+// ============================================================================
+
+export type ElicitationStringFormat = "email" | "uri" | "date" | "date-time" | (string & {});
+
+export interface ElicitationEnumOption {
+  const: string;
+  title: string;
+  description?: string | null;
+  _meta?: Meta | null;
+}
+
+export interface ElicitationStringProperty {
+  type: "string";
+  title?: string | null;
+  description?: string | null;
+  minLength?: number | null;
+  maxLength?: number | null;
+  format?: ElicitationStringFormat | null;
+  default?: string | null;
+  enum?: string[] | null;
+  oneOf?: ElicitationEnumOption[] | null;
+  _meta?: Meta | null;
+}
+
+export interface ElicitationNumberProperty {
+  type: "number";
+  title?: string | null;
+  description?: string | null;
+  minimum?: number | null;
+  maximum?: number | null;
+  default?: number | null;
+  _meta?: Meta | null;
+}
+
+export interface ElicitationIntegerProperty {
+  type: "integer";
+  title?: string | null;
+  description?: string | null;
+  minimum?: number | null;
+  maximum?: number | null;
+  default?: number | null;
+  _meta?: Meta | null;
+}
+
+export interface ElicitationBooleanProperty {
+  type: "boolean";
+  title?: string | null;
+  description?: string | null;
+  default?: boolean | null;
+  _meta?: Meta | null;
+}
+
+export type ElicitationMultiSelectItems =
+  | { type: "string"; enum: string[]; _meta?: Meta | null }
+  | { anyOf: ElicitationEnumOption[]; _meta?: Meta | null }
+  | { type?: string; [key: string]: unknown };
+
+export interface ElicitationMultiSelectProperty {
+  type: "array";
+  title?: string | null;
+  description?: string | null;
+  minItems?: number | null;
+  maxItems?: number | null;
+  items: ElicitationMultiSelectItems;
+  default?: string[] | null;
+  _meta?: Meta | null;
+}
+
+export type ElicitationPropertySchema =
+  | ElicitationStringProperty
+  | ElicitationNumberProperty
+  | ElicitationIntegerProperty
+  | ElicitationBooleanProperty
+  | ElicitationMultiSelectProperty
+  | { type: string; title?: string | null; description?: string | null; [key: string]: unknown };
+
+export interface ElicitationSchema {
+  type: "object";
+  title?: string | null;
+  description?: string | null;
+  properties: Record<string, ElicitationPropertySchema>;
+  required?: string[] | null;
+  _meta?: Meta | null;
+}
+
+export interface ElicitationScope {
+  sessionId?: string;
+  toolCallId?: string | null;
+  requestId?: string | number;
+  _meta?: Meta | null;
+}
+
+export interface FormElicitationRequest extends ElicitationScope {
+  mode: "form";
+  message: string;
+  requestedSchema: ElicitationSchema;
+}
+
+export interface UrlElicitationRequest extends ElicitationScope {
+  mode: "url";
+  message: string;
+  elicitationId: string;
+  url: string;
+}
+
+export type CreateElicitationRequest =
+  | FormElicitationRequest
+  | UrlElicitationRequest
+  | (ElicitationScope & { mode: string; message: string; [key: string]: unknown });
+
+export type ElicitationContentValue = string | number | boolean | string[] | unknown;
+
+export type CreateElicitationResponse =
+  | {
+      action: "accept";
+      content?: Record<string, ElicitationContentValue> | null;
+      _meta?: Meta | null;
+    }
+  | { action: "decline"; _meta?: Meta | null }
+  | { action: "cancel"; _meta?: Meta | null }
+  | { action: string; [key: string]: unknown };
+
+export interface CompleteElicitationNotification {
+  elicitationId: string;
+  _meta?: Meta | null;
+}
+
 // -----------------------------------------------------------------------------
 // Session Updates (streaming notifications from agent -> client, ACP v2)
 // -----------------------------------------------------------------------------

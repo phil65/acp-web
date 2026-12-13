@@ -7,7 +7,10 @@ import {
   type AgentCapabilities,
   type ClientCapabilities,
   type CloseSessionResponse,
+  type CompleteElicitationNotification,
   type ContentBlock,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type IdleStateUpdate,
   type Implementation,
   type InitialSessionConfigOption,
@@ -57,6 +60,14 @@ export interface AcpClientOptions {
   onPermissionRequest?: (
     params: RequestPermissionRequest,
   ) => Promise<RequestPermissionResponse> | RequestPermissionResponse;
+  /**
+   * Answers the agent's ACP v2 `elicitation/create` requests (structured form or URL input).
+   * When provided and `capabilities.elicitation` is not explicitly set, `AcpClient` advertises
+   * `{ form: {}, url: {} }` automatically. Without a handler every request is declined.
+   */
+  onElicitationRequest?: (
+    params: CreateElicitationRequest,
+  ) => Promise<CreateElicitationResponse> | CreateElicitationResponse;
   /**
    * Client-side MCP servers exposed to the agent over ACP (`type: "acp"` / `mcp/message`).
    * Each entry gets a unique `serverId` per `AcpClient` and is automatically appended to
@@ -153,6 +164,16 @@ export async function rejectAllPermissions(
   return selectPermissionOption(params, ["reject_once", "reject_always"]);
 }
 
+/**
+ * `onElicitationRequest` handler that declines every elicitation (`{ action: "decline" }`).
+ * This is `AcpClient`'s default when no handler is given.
+ */
+export async function declineAllElicitations(
+  _params: CreateElicitationRequest,
+): Promise<CreateElicitationResponse> {
+  return { action: "decline" };
+}
+
 export interface CollectedToolCall {
   toolCallId: string;
   name?: string | null;
@@ -227,6 +248,9 @@ export class AcpClient {
   readonly #onPermissionRequest?: (
     params: RequestPermissionRequest,
   ) => Promise<RequestPermissionResponse> | RequestPermissionResponse;
+  readonly #onElicitationRequest?: (
+    params: CreateElicitationRequest,
+  ) => Promise<CreateElicitationResponse> | CreateElicitationResponse;
   readonly #mcpServersById = new Map<string, { name: string; handler: McpHandlerLike }>();
   readonly #mcpServerDefs: McpServerAcp[] = [];
 
@@ -238,6 +262,9 @@ export class AcpClient {
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
   readonly #notificationListeners = new Set<(method: string, params: unknown) => void>();
   readonly #quotaListeners = new Set<(snapshot: QuotaStatusResponse) => void>();
+  readonly #elicitationCompleteListeners = new Set<
+    (notification: CompleteElicitationNotification) => void
+  >();
   #quota: QuotaStatusResponse | null = null;
   readonly #unsubMessage: () => void;
   readonly #unsubClose?: () => void;
@@ -245,9 +272,14 @@ export class AcpClient {
   constructor(transport: AcpTransport, options: AcpClientOptions = {}) {
     this.#transport = wrapV1CompatTransport(transport);
     this.#clientInfo = options.clientInfo ?? { name: "acp-web", version: VERSION };
-    this.#clientCapabilities = options.capabilities ?? {};
+    const baseCaps = options.capabilities ?? {};
+    this.#clientCapabilities =
+      options.onElicitationRequest && baseCaps.elicitation === undefined
+        ? { ...baseCaps, elicitation: { form: {}, url: {} } }
+        : baseCaps;
     this.#protocolVersion = options.protocolVersion ?? PROTOCOL_VERSION;
     this.#onPermissionRequest = options.onPermissionRequest;
+    this.#onElicitationRequest = options.onElicitationRequest;
 
     const clientSeq = ++clientInstanceCounter;
     let serverIdx = 0;
@@ -345,6 +377,16 @@ export class AcpClient {
     };
   }
 
+  /** Subscribes to `elicitation/complete` notifications (when a URL elicitation finishes). */
+  onElicitationComplete(
+    listener: (notification: CompleteElicitationNotification) => void,
+  ): () => void {
+    this.#elicitationCompleteListeners.add(listener);
+    return () => {
+      this.#elicitationCompleteListeners.delete(listener);
+    };
+  }
+
   /**
    * Subscribes to every notification the agent sends (method and raw params, as received), the
    * ones the client handles itself (`session/update`, `mcp/message`, `quota/status_update`)
@@ -407,6 +449,18 @@ export class AcpClient {
         return;
       }
 
+      if (
+        notifMsg.method === "elicitation/complete" &&
+        notifMsg.params &&
+        typeof notifMsg.params === "object"
+      ) {
+        const notif = notifMsg.params as CompleteElicitationNotification;
+        for (const listener of this.#elicitationCompleteListeners) {
+          listener(notif);
+        }
+        return;
+      }
+
       if (notifMsg.method === "mcp/message" && notifMsg.params && typeof notifMsg.params === "object") {
         const params = notifMsg.params as Record<string, unknown>;
         const serverId = typeof params.serverId === "string" ? params.serverId : "";
@@ -455,6 +509,12 @@ export class AcpClient {
     if (req.method === "session/request_permission") {
       return await (this.#onPermissionRequest ?? rejectAllPermissions)(
         params as unknown as RequestPermissionRequest,
+      );
+    }
+
+    if (req.method === "elicitation/create") {
+      return await (this.#onElicitationRequest ?? declineAllElicitations)(
+        params as unknown as CreateElicitationRequest,
       );
     }
 
