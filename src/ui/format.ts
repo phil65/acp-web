@@ -46,12 +46,19 @@ export function quotaSummary(pools: readonly QuotaPool[]): string {
   return "";
 }
 
+/** Input and output as "↑1200 / ↓340", or the total alone when the agent does not split it. */
+function tokenCounts(u: Usage): string {
+  return u.inputTokens != null && u.outputTokens != null
+    ? `↑${u.inputTokens} / ↓${u.outputTokens}`
+    : String(u.totalTokens);
+}
+
 /** A turn's tokens: "↑1200 / ↓340 tokens (80 reasoning, 900 cached)". */
 export function formatTurnUsage(u: Usage, unit = "tokens"): string {
   const extra: string[] = [];
   if (u.thoughtTokens) extra.push(`${u.thoughtTokens} reasoning`);
   if (u.cachedReadTokens) extra.push(`${u.cachedReadTokens} cached`);
-  return `↑${u.inputTokens} / ↓${u.outputTokens} ${unit}${extra.length ? ` (${extra.join(", ")})` : ""}`;
+  return `${tokenCounts(u)} ${unit}${extra.length ? ` (${extra.join(", ")})` : ""}`;
 }
 
 /**
@@ -65,7 +72,7 @@ export function usageLine(
 ): { text: string; title: string } {
   const parts: string[] = [];
   const titles: string[] = [];
-  if (lastTurn) parts.push(`↑${lastTurn.inputTokens} / ↓${lastTurn.outputTokens} tok`);
+  if (lastTurn) parts.push(`${tokenCounts(lastTurn)} tok`);
   const used = context?.used ?? null;
   const size = context?.size ?? null;
   if (used != null && size != null) {
@@ -79,6 +86,8 @@ export function usageLine(
     parts.push(formatCost(context.cost));
     titles.push(`Session cost so far: ${formatCost(context.cost)}`);
   }
+  const total = context?.cumulativeUsage;
+  if (total) titles.push(`Session tokens so far: ${formatTurnUsage(total)}`);
   const summary = pools.length ? quotaSummary(pools) : "";
   if (summary) {
     parts.push(summary);

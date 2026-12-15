@@ -24,6 +24,7 @@ mock.module(fileURLToPath(highlightsCoreUrl), () => {
 const { createMemoryTransportPair } = await import("../src/index.js");
 const ui = await import("../src/ui/index.js");
 const md = await import("../src/ui/markdown.js");
+const fmt = await import("../src/ui/format.js");
 const { mountAcpChat, defineAcpChatElement, createMarkdownView, safeMarkdownUrl, loadSettings, saveSettings, defaultSettings, renderDiffView } = ui;
 
 function sse(chunks: (object | "[DONE]")[]): Response {
@@ -201,6 +202,20 @@ describe("markdown rendering", () => {
       md.resetMarkdownForTests();
       await md.markdownReady();
     }
+  });
+});
+
+describe("usage line", () => {
+  test("shows the total when the agent does not split input and output", () => {
+    expect(fmt.usageLine({ totalTokens: 15, inputTokens: 12, outputTokens: 3 }, null, []).text).toBe("↑12 / ↓3 tok");
+    expect(fmt.usageLine({ totalTokens: 15 }, null, []).text).toBe("15 tok");
+    expect(fmt.usageLine({ totalTokens: 15, inputTokens: 12 }, null, []).text).toBe("15 tok");
+    expect(fmt.formatTurnUsage({ totalTokens: 15, thoughtTokens: 4 })).toBe("15 tokens (4 reasoning)");
+  });
+
+  test("the tooltip has the session's token total", () => {
+    const context = { used: 10, size: 100, cost: null, cumulativeUsage: { totalTokens: 900, inputTokens: 700, outputTokens: 200 } };
+    expect(fmt.usageLine(null, context, []).title).toBe("Context: 10 of 100 tokens\nSession tokens so far: ↑700 / ↓200 tokens");
   });
 });
 

@@ -887,6 +887,17 @@ describe("ACP v1 compatibility transport", () => {
       expect(turn.usage).toEqual({ inputTokens: 12, outputTokens: 3, totalTokens: 15 });
     });
 
+    test("a prompt response's usage needs only a total", async () => {
+      const { clientTransport } = createV1Agent({
+        protocolVersion: 1,
+        onPrompt: async () => ({ stopReason: "end_turn", usage: { totalTokens: 42, inputTokens: -1 } }),
+      });
+      using client = new AcpClient(clientTransport);
+      await client.initialize();
+      const { sessionId } = await client.newSession();
+      expect((await client.prompt(sessionId, "hi")).usage).toEqual({ totalTokens: 42 });
+    });
+
     test("the session store shows the turn's usage and the agent's running total", async () => {
       const { clientTransport } = meteredAgent(true);
       using store = new AcpSessionStore({ createTransport: () => clientTransport });

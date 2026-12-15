@@ -443,16 +443,19 @@ function normalizeUsage(raw: unknown): JsonRecord | undefined {
     raw.outputTokens >= 0
       ? raw.outputTokens
       : null;
-  if (inputTokens === null || outputTokens === null) return undefined;
+  // Only the total is required; without it, input plus output is the total.
   const totalTokens =
     typeof raw.totalTokens === "number" &&
     Number.isInteger(raw.totalTokens) &&
     raw.totalTokens >= 0
       ? raw.totalTokens
-      : inputTokens + outputTokens;
+      : inputTokens !== null && outputTokens !== null
+        ? inputTokens + outputTokens
+        : null;
+  if (totalTokens === null) return undefined;
   return {
-    inputTokens,
-    outputTokens,
+    ...(inputTokens !== null ? { inputTokens } : {}),
+    ...(outputTokens !== null ? { outputTokens } : {}),
     totalTokens,
     ...(typeof raw.thoughtTokens === "number" && raw.thoughtTokens >= 0
       ? { thoughtTokens: raw.thoughtTokens }
