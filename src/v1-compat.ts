@@ -520,6 +520,71 @@ function rewriteSessionSetupParamsForV1(
   return out;
 }
 
+/** Copies the capability markers of `raw` that are set (`{}` or an object); `undefined` if none. */
+function capabilityMarkers(raw: unknown, keys: string[]): JsonRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: JsonRecord = {};
+  for (const key of keys) {
+    const marker = toCapabilityMarker(raw[key]);
+    if (marker) out[key] = marker;
+  }
+  if (isRecord(raw._meta)) out._meta = raw._meta;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Maps the client's v2 `initialize` `capabilities` to v1's `clientCapabilities`, field by field:
+ * - `elicitation` (`form`, `url`) and `session.promptSuggestions` have the same shape in v1;
+ * - v2's `auth.terminal` marker is v1's `auth.terminal: true`;
+ * - `fs` and `terminal` (client file system and terminal methods) do not exist in v2, and
+ *   `AcpClient` answers neither: always `false`;
+ * - `session.commands` has no v1 counterpart and is left out; `_meta` passes through.
+ */
+export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
+  const caps = isRecord(capabilities) ? capabilities : {};
+  const out: JsonRecord = {
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+  };
+  if (isRecord(caps.auth)) {
+    out.auth = {
+      terminal: toCapabilityMarker(caps.auth.terminal) !== undefined,
+      ...(isRecord(caps.auth._meta) ? { _meta: caps.auth._meta } : {}),
+    };
+  }
+  const elicitation = capabilityMarkers(caps.elicitation, ["form", "url"]);
+  if (elicitation) out.elicitation = elicitation;
+  if (isRecord(caps.session)) {
+    const promptSuggestions = capabilityMarkers(caps.session.promptSuggestions, [
+      "image",
+      "audio",
+      "embeddedContext",
+    ]);
+    const session: JsonRecord = {
+      ...(promptSuggestions ? { promptSuggestions } : {}),
+      ...(isRecord(caps.session._meta) ? { _meta: caps.session._meta } : {}),
+    };
+    if (Object.keys(session).length > 0) out.session = session;
+  }
+  if (isRecord(caps._meta)) out._meta = caps._meta;
+  return out;
+}
+
+/**
+ * `initialize` params that both versions understand: the agent's version is unknown until it
+ * answers, so v1's `clientCapabilities` and `clientInfo` go along with v2's `capabilities` and
+ * `info` (a v2 agent ignores fields it does not know; a v1 agent reads only its own).
+ */
+function withV1InitializeParams(params: JsonRecord): JsonRecord {
+  return {
+    ...params,
+    ...(params.clientCapabilities === undefined
+      ? { clientCapabilities: toV1ClientCapabilities(params.capabilities) }
+      : {}),
+    ...(params.clientInfo === undefined && isRecord(params.info) ? { clientInfo: params.info } : {}),
+  };
+}
+
 /**
  * Wraps any `AcpTransport` as an ACP v2 `AcpTransport` with transparent ACP v1
  * fallback. Real ACP v2 agents pass straight through untouched after `initialize`.
@@ -934,6 +999,11 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       if (mode === "pending") {
         if (hasId && method === "initialize") {
           inFlight.set(msg.id!, { kind: "initialize" });
+          await inner.send({
+            ...msg,
+            params: withV1InitializeParams(isRecord(msg.params) ? msg.params : {}),
+          } as unknown as JsonRpcMessage);
+          return;
         }
         await inner.send(rawMessage);
         return;

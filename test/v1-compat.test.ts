@@ -6,6 +6,7 @@ import {
   createMemoryTransportPair,
   formatRpcErrorDetail,
   isV1InitializeResult,
+  toV1ClientCapabilities,
   PROTOCOL_VERSION,
   type JsonRpcMessage,
   type McpHandlerLike,
@@ -42,6 +43,7 @@ interface V1MockLog {
   setModes: RpcMsg[];
   closes: RpcMsg[];
   clientResponses: RpcMsg[];
+  initializes: RpcMsg[];
 }
 
 function createV1Agent(opts: V1MockOptions = {}) {
@@ -55,6 +57,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
     setModes: [],
     closes: [],
     clientResponses: [],
+    initializes: [],
   };
 
   let currentModel = "gemini-4-neon";
@@ -134,6 +137,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
       log.methods.push(method);
 
       if (method === "initialize") {
+        log.initializes.push(params);
         emit({
           jsonrpc: "2.0",
           id: msg.id,
@@ -765,5 +769,80 @@ describe("ACP v1 compatibility transport", () => {
       type: "id",
       value: "m2",
     });
+  });
+
+  test("initialize carries v1's clientCapabilities and clientInfo for a v1 agent", async () => {
+    const { clientTransport, log } = createV1Agent();
+    using client = new AcpClient(clientTransport, {
+      clientInfo: { name: "test-client", version: "9.9.9" },
+      onElicitationRequest: () => ({ action: "decline" }),
+    });
+    await client.initialize();
+    expect(log.initializes).toHaveLength(1);
+    const params = log.initializes[0]!;
+    expect(params.clientInfo).toEqual({ name: "test-client", version: "9.9.9" });
+    expect(params.clientCapabilities).toEqual({
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+      elicitation: { form: {}, url: {} },
+    });
+    // v2's own fields stay for a v2 agent
+    expect(params.capabilities).toEqual({ elicitation: { form: {}, url: {} } });
+    expect(params.info).toEqual({ name: "test-client", version: "9.9.9" });
+  });
+
+  test("a v2 agent gets both shapes and still initializes and passes through", async () => {
+    const [clientTransport, agentTransport] = createMemoryTransportPair();
+    const seen: JsonRpcMessage[] = [];
+    agentTransport.onMessage((msg) => {
+      seen.push(msg);
+      if ("method" in msg && "id" in msg && msg.method === "initialize") {
+        void agentTransport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 2, info: { name: "real-v2", version: "2.0.0" }, capabilities: {} },
+        });
+      }
+    });
+    using client = new AcpClient(clientTransport);
+    expect((await client.initialize()).info.name).toBe("real-v2");
+    const init = seen[0] as { params: RpcMsg };
+    expect(init.params.protocolVersion).toBe(PROTOCOL_VERSION);
+    expect(init.params.capabilities).toEqual({});
+    expect(init.params.clientCapabilities).toEqual({
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+    });
+  });
+});
+
+describe("toV1ClientCapabilities", () => {
+  test("maps v2 capabilities field by field", () => {
+    expect(
+      toV1ClientCapabilities({
+        auth: { terminal: {}, _meta: { a: 1 } },
+        elicitation: { form: {}, url: null, _meta: { b: 2 } },
+        session: {
+          promptSuggestions: { image: {}, audio: null, embeddedContext: { _meta: { c: 3 } } },
+          commands: { skill: {} },
+        },
+        _meta: { d: 4 },
+      }),
+    ).toEqual({
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+      auth: { terminal: true, _meta: { a: 1 } },
+      elicitation: { form: {}, _meta: { b: 2 } },
+      session: { promptSuggestions: { image: {}, embeddedContext: { _meta: { c: 3 } } } },
+      _meta: { d: 4 },
+    });
+  });
+
+  test("leaves out what is not advertised", () => {
+    const empty = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
+    expect(toV1ClientCapabilities(undefined)).toEqual(empty);
+    expect(toV1ClientCapabilities({})).toEqual(empty);
+    expect(toV1ClientCapabilities({ elicitation: {}, session: { commands: { skill: {} } } })).toEqual(empty);
+    expect(toV1ClientCapabilities({ auth: { terminal: null } })).toEqual({ ...empty, auth: { terminal: false } });
   });
 });
