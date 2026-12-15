@@ -3,6 +3,7 @@ import {
   AcpError,
   PROTOCOL_VERSION,
   REQUEST_CANCELLED,
+  addUsage,
   type AcpTransport,
   type AgentCapabilities,
   type ClientCapabilities,
@@ -222,6 +223,10 @@ export interface PromptTurnSummary {
   thoughts: string;
   toolCalls: CollectedToolCall[];
   images: { data: string; mimeType: string }[];
+  /**
+   * What the turn's model calls used: its `token_usage` updates added up, or the idle state's
+   * `usage` from an agent that doesn't send those. Only `totalTokens` is always there.
+   */
   usage?: Usage;
 }
 
@@ -898,10 +903,15 @@ export class AcpClient {
     const chunkedThoughts = new Set<string>();
     const messageImages: { data: string; mimeType: string }[] = [];
     const toolMap = new Map<string, CollectedToolCall>();
+    // The turn's model calls, when the agent reports them as `token_usage` updates.
+    let turnUsage: Usage | null = null;
 
     const collect = (u: SessionUpdate) => {
       options.onUpdate?.(u);
       switch (u.sessionUpdate) {
+        case "token_usage":
+          turnUsage = addUsage(turnUsage, u.usage);
+          break;
         case "agent_message_chunk":
           chunkedMessages.add(u.messageId);
           if (u.content.type === "text") text += u.content.text;
@@ -1094,7 +1104,8 @@ export class AcpClient {
         thoughts,
         toolCalls,
         images,
-        ...(idle.usage ? { usage: idle.usage } : {}),
+        // `token_usage` updates win over the idle state's `usage` (the same tokens).
+        ...((turnUsage ?? idle.usage) ? { usage: (turnUsage ?? idle.usage) as Usage } : {}),
       };
     } finally {
       settled = true;

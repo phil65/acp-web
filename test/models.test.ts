@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AcpClient,
   AcpSessionStore,
+  addUsage,
   applyUsageUpdate,
   createByokTransport,
   describeModel,
@@ -557,6 +558,22 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     };
   }
 
+  /** What one model call of `usageChunk` used, and the session's total after `calls` of them. */
+  const CALL = {
+    inputTokens: 70,
+    outputTokens: 17,
+    totalTokens: 87,
+    thoughtTokens: 3,
+    cachedReadTokens: 64,
+    cachedWriteTokens: 0,
+  };
+  function total(calls: number) {
+    const sum = Object.fromEntries(
+      Object.entries(CALL).map(([k, v]) => [k, v * calls]),
+    ) as typeof CALL;
+    return { ...sum, models: [{ model: MODEL.id, usage: sum }] };
+  }
+
   function setup(listModels = true) {
     let calls = 0;
     const fetch: FetchLike = async (url) => {
@@ -582,32 +599,36 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     const { client } = setup();
     using _ = client;
     const updates: SessionUpdate[] = [];
+    const calls: SessionUpdate[] = [];
     client.onUpdate(({ update }) => {
       if (update.sessionUpdate === "usage_update") updates.push(update);
+      if (update.sessionUpdate === "token_usage") calls.push(update);
     });
     await client.initialize();
     const session = await client.newSession({});
     await new Promise((r) => setTimeout(r, 20)); // model list with the context window
 
     const turn = await client.prompt(session.sessionId, "hi");
-    expect(turn.usage).toEqual({
-      inputTokens: 70,
-      outputTokens: 17,
-      totalTokens: 87,
-      thoughtTokens: 3,
-      cachedReadTokens: 64,
-      cachedWriteTokens: 0,
-    });
+    expect(turn.usage).toEqual(CALL);
+    // Each model call is reported once, with its model (and without the API's cost field).
+    expect(calls).toEqual([{ sessionUpdate: "token_usage", usage: CALL, model: MODEL.id }]);
     expect(updates.at(-1)).toEqual({
       sessionUpdate: "usage_update",
       used: 87,
       size: 131072,
       cost: { amount: 0.000002214, currency: "USD" },
+      cumulativeUsage: total(1),
     });
 
-    await client.prompt(session.sessionId, "again");
-    // Cost is the session's total (ACP: cumulative), not the last turn's.
-    expect(updates.at(-1)).toMatchObject({ used: 87, cost: { amount: 0.000003214, currency: "USD" } });
+    const again = await client.prompt(session.sessionId, "again");
+    expect(again.usage).toEqual(CALL); // the turn's own calls, not the session's
+    expect(calls).toHaveLength(2);
+    // Cost and the token total are the session's (ACP: cumulative), not the last turn's.
+    expect(updates.at(-1)).toMatchObject({
+      used: 87,
+      cost: { amount: 0.000003214, currency: "USD" },
+      cumulativeUsage: total(2),
+    });
   });
 
   test("usage kept before the model list arrived is reported once it does", async () => {
@@ -634,7 +655,13 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     const session = await client.newSession({});
     await client.prompt(session.sessionId, "hi"); // answered before the list: no window yet
     expect(updates).toEqual([
-      { sessionUpdate: "usage_update", used: 87, size: null, cost: { amount: 0.5, currency: "USD" } },
+      {
+        sessionUpdate: "usage_update",
+        used: 87,
+        size: null,
+        cost: { amount: 0.5, currency: "USD" },
+        cumulativeUsage: total(1),
+      },
     ]);
     releaseList();
     await new Promise((r) => setTimeout(r, 20));
@@ -643,6 +670,7 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
       used: 87,
       size: 131072,
       cost: { amount: 0.5, currency: "USD" },
+      cumulativeUsage: total(1),
     });
   });
 
@@ -658,7 +686,13 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     const turn = await client.prompt(session.sessionId, "hi");
     expect(turn.usage?.thoughtTokens).toBe(3);
     expect(updates).toEqual([
-      { sessionUpdate: "usage_update", used: 87, size: null, cost: { amount: 0.000002214, currency: "USD" } },
+      {
+        sessionUpdate: "usage_update",
+        used: 87,
+        size: null,
+        cost: { amount: 0.000002214, currency: "USD" },
+        cumulativeUsage: total(1),
+      },
     ]);
   });
 
@@ -684,6 +718,8 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
       used: 87,
       size: null,
       cost: { amount: 0.000002214, currency: "USD" },
+      // The call ran on the sized model: the total keeps it under that model.
+      cumulativeUsage: total(1),
     });
   });
 });
@@ -697,6 +733,33 @@ describe("applyUsageUpdate (usage_update is a patch)", () => {
     expect(applyUsageUpdate(first, { used: 20 })).toEqual({ used: 20, size: 100, cost: null });
     expect(applyUsageUpdate(first, { cost })).toEqual({ used: 10, size: 100, cost });
     expect(applyUsageUpdate(first, {})).toEqual(first);
+  });
+
+  test("cumulativeUsage is a patch field: a value replaces the last as a whole", () => {
+    const total = { totalTokens: 100, inputTokens: 80, models: [{ model: "m", usage: { totalTokens: 100 } }] };
+    // On its own, without `used` and `size` (ACP v2).
+    const first = applyUsageUpdate(null, { cumulativeUsage: total });
+    expect(first).toEqual({ used: null, size: null, cost: null, cumulativeUsage: total });
+    expect(applyUsageUpdate(first, { used: 5 })?.cumulativeUsage).toEqual(total);
+    // Not merged with the last one: the new value has no split by model.
+    expect(applyUsageUpdate(first, { cumulativeUsage: { totalTokens: 150 } })?.cumulativeUsage).toEqual({
+      totalTokens: 150,
+    });
+    expect(applyUsageUpdate(first, { used: 5, cumulativeUsage: null })).toEqual({
+      used: 5,
+      size: null,
+      cost: null,
+    });
+    expect(applyUsageUpdate(first, { cumulativeUsage: null })).toBeNull();
+  });
+
+  test("addUsage sums the counts that were reported", () => {
+    const a = addUsage(null, { totalTokens: 10, inputTokens: 7, outputTokens: 3, cachedReadTokens: 2 });
+    expect(a).toEqual({ totalTokens: 10, inputTokens: 7, outputTokens: 3, cachedReadTokens: 2 });
+    // Only the total is required; `null` is "not reported" like an omitted count.
+    const b = addUsage(a, { totalTokens: 5, outputTokens: null, thoughtTokens: 1 });
+    expect(b).toEqual({ totalTokens: 15, inputTokens: 7, outputTokens: 3, cachedReadTokens: 2, thoughtTokens: 1 });
+    expect(addUsage(null, { totalTokens: 4, _meta: { a: 1 } })).toEqual({ totalTokens: 4 });
   });
 
   test("null clears a value; clearing everything gives null", () => {
@@ -743,7 +806,16 @@ test("AcpSessionStore keeps the last usage_update as `context`", async () => {
   });
   expect(store.getSnapshot().context).toBeNull();
   await store.send("hi");
-  expect(store.getSnapshot().context).toEqual({ used: 640, size: 8000, cost: { amount: 0.0125, currency: "USD" } });
+  const call = { inputTokens: 600, outputTokens: 40, totalTokens: 640 };
+  expect(store.getSnapshot().context).toEqual({
+    used: 640,
+    size: 8000,
+    cost: { amount: 0.0125, currency: "USD" },
+    cumulativeUsage: { ...call, models: [{ model: "m", usage: call }] },
+  });
+  // The turn's usage comes from its `token_usage` update.
+  expect(store.getSnapshot().usage).toEqual(call);
+  expect(store.getSnapshot().messages.at(-1)?.usage).toEqual(call);
 });
 
 test("AcpSessionStore folds usage_update patches: a model without a known window clears `size`", async () => {
@@ -768,9 +840,10 @@ test("AcpSessionStore folds usage_update patches: a model without a known window
       }),
   });
   await store.send("hi");
-  expect(store.getSnapshot().context).toEqual({ used: 640, size: 8000, cost: { amount: 0.0125, currency: "USD" } });
+  const state = { used: 640, cost: { amount: 0.0125, currency: "USD" } };
+  expect(store.getSnapshot().context).toMatchObject({ ...state, size: 8000 });
   await store.setModel("n");
-  expect(store.getSnapshot().context).toEqual({ used: 640, size: null, cost: { amount: 0.0125, currency: "USD" } });
+  expect(store.getSnapshot().context).toMatchObject({ ...state, size: null });
   await store.setModel("m");
   expect(store.getSnapshot().context?.size).toBe(8000);
 });

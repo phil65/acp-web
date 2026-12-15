@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AcpClient,
   AcpError,
+  AcpSessionStore,
   approveAllPermissions,
   createMemoryTransportPair,
   formatRpcErrorDetail,
@@ -827,6 +828,77 @@ describe("ACP v1 compatibility transport", () => {
     ]);
   });
 
+  describe("token usage", () => {
+    // A v1 agent in transition: `token_usage` per model call, and the same tokens once more
+    // on the prompt response (the field ACP removed).
+    function meteredAgent(withTokenUsage: boolean) {
+      return createV1Agent({
+        protocolVersion: 1,
+        onPrompt: async (params, notify) => {
+          const send = (update: Record<string, unknown>) =>
+            notify("session/update", { sessionId: params.sessionId, update });
+          send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+          if (withTokenUsage) {
+            send({
+              sessionUpdate: "token_usage",
+              usage: { totalTokens: 10, inputTokens: 7, outputTokens: 3 },
+              model: "m",
+            });
+            send({ sessionUpdate: "token_usage", usage: { totalTokens: 5 } }); // only the total
+            send({
+              sessionUpdate: "usage_update",
+              used: 15,
+              size: 1000,
+              cumulativeUsage: { totalTokens: 900, models: [{ model: "m", usage: { totalTokens: 900 } }] },
+            });
+          }
+          return { stopReason: "end_turn", usage: { inputTokens: 12, outputTokens: 3 } };
+        },
+      });
+    }
+
+    test("a turn's token_usage updates are its usage, not the prompt response's", async () => {
+      const { clientTransport, log } = meteredAgent(true);
+      using client = new AcpClient(clientTransport);
+      const updates: SessionUpdate[] = [];
+      client.onUpdate(({ update }) => {
+        if (update.sessionUpdate === "token_usage" || update.sessionUpdate === "usage_update") {
+          updates.push(update);
+        }
+      });
+      await client.initialize();
+      // A v1 agent sends `token_usage` only to a client that asked for it.
+      expect(log.initializes[0]!.clientCapabilities).toMatchObject({ session: { tokenUsage: {} } });
+      const { sessionId } = await client.newSession();
+      const turn = await client.prompt(sessionId, "hi");
+      expect(turn.usage).toEqual({ totalTokens: 15, inputTokens: 7, outputTokens: 3 });
+      expect(updates.map((u) => u.sessionUpdate)).toEqual(["token_usage", "token_usage", "usage_update"]);
+      expect(updates.at(-1)).toMatchObject({
+        cumulativeUsage: { totalTokens: 900, models: [{ model: "m", usage: { totalTokens: 900 } }] },
+      });
+    });
+
+    test("an agent without token_usage still reports through the prompt response", async () => {
+      const { clientTransport } = meteredAgent(false);
+      using client = new AcpClient(clientTransport);
+      await client.initialize();
+      const { sessionId } = await client.newSession();
+      const turn = await client.prompt(sessionId, "hi");
+      expect(turn.usage).toEqual({ inputTokens: 12, outputTokens: 3, totalTokens: 15 });
+    });
+
+    test("the session store shows the turn's usage and the agent's running total", async () => {
+      const { clientTransport } = meteredAgent(true);
+      using store = new AcpSessionStore({ createTransport: () => clientTransport });
+      await store.send("hi");
+      const snap = store.getSnapshot();
+      const turnUsage = { totalTokens: 15, inputTokens: 7, outputTokens: 3 };
+      expect(snap.usage).toEqual(turnUsage);
+      expect(snap.messages.at(-1)).toMatchObject({ role: "assistant", usage: turnUsage });
+      expect(snap.context).toMatchObject({ used: 15, size: 1000, cumulativeUsage: { totalTokens: 900 } });
+    });
+  });
+
   test("passes real v2 agents straight through untouched", async () => {
     const [clientTransport, agentTransport] = createMemoryTransportPair();
     const seenRequests: JsonRpcMessage[] = [];
@@ -884,6 +956,7 @@ describe("ACP v1 compatibility transport", () => {
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
       elicitation: { form: {}, url: {} },
+      session: { tokenUsage: {} },
     });
     // v2's own fields stay for a v2 agent
     expect(params.capabilities).toEqual({ elicitation: { form: {}, url: {} } });
@@ -911,6 +984,7 @@ describe("ACP v1 compatibility transport", () => {
     expect(init.params.clientCapabilities).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      session: { tokenUsage: {} },
     });
   });
 });
@@ -932,13 +1006,23 @@ describe("toV1ClientCapabilities", () => {
       terminal: false,
       auth: { terminal: true, _meta: { a: 1 } },
       elicitation: { form: {}, _meta: { b: 2 } },
-      session: { promptSuggestions: { image: {}, embeddedContext: { _meta: { c: 3 } } } },
+      session: {
+        tokenUsage: {},
+        promptSuggestions: { image: {}, embeddedContext: { _meta: { c: 3 } } },
+      },
       _meta: { d: 4 },
     });
   });
 
+  // `session.tokenUsage` is always there: a v1 agent sends `token_usage` only when asked.
+  const EMPTY_V1_CAPS = {
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+    session: { tokenUsage: {} },
+  };
+
   test("leaves out what is not advertised", () => {
-    const empty = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
+    const empty = EMPTY_V1_CAPS;
     expect(toV1ClientCapabilities(undefined)).toEqual(empty);
     expect(toV1ClientCapabilities({})).toEqual(empty);
     expect(toV1ClientCapabilities({ session: { commands: { skill: {} } } })).toEqual(empty);
@@ -946,10 +1030,13 @@ describe("toV1ClientCapabilities", () => {
   });
 
   test("keeps capability objects advertised as {} (text-only prompt suggestions)", () => {
-    const empty = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
     expect(
       toV1ClientCapabilities({ elicitation: {}, session: { promptSuggestions: {} } }),
-    ).toEqual({ ...empty, elicitation: {}, session: { promptSuggestions: {} } });
+    ).toEqual({
+      ...EMPTY_V1_CAPS,
+      elicitation: {},
+      session: { tokenUsage: {}, promptSuggestions: {} },
+    });
   });
 
   test("initialize is sent again without the v1 fields when a strict agent rejects them", async () => {

@@ -2,10 +2,12 @@ import {
   PROTOCOL_VERSION,
   QUOTA_EXCEEDED,
   REQUEST_CANCELLED,
+  addUsage,
   type AcpToolDefinition,
   type AcpTransport,
   type CloseSessionResponse,
   type ContentBlock,
+  type CumulativeUsage,
   type FetchLike,
   type InitializeResponse,
   type JsonRpcId,
@@ -247,6 +249,8 @@ interface ByokSessionState {
   costUsd?: number;
   /** Tokens in context after the last model call (its input + output), for `usage_update`. */
   contextUsed?: number;
+  /** Tokens of every model call of the session so far, by model: `usage_update.cumulativeUsage`. */
+  tokenTotals?: CumulativeUsage;
   systemPrompt?: string;
   messages: OpenAiChatMessage[];
   updatedAt: string;
@@ -276,6 +280,7 @@ interface PersistedSessionSnapshot {
   effort?: string;
   costUsd?: number;
   contextUsed?: number;
+  tokenTotals?: CumulativeUsage;
   systemPrompt?: string;
   messages: OpenAiChatMessage[];
   updatedAt: string;
@@ -696,12 +701,19 @@ export class ByokAcpAgent {
 
   /**
    * ACP `usage_update` (session state, a patch in ACP v2): tokens in context, the model's context
-   * window and the session's cost so far when the API reports one. Sent once there is usage to
-   * report; `size` is `null` while the window is unknown (no model list yet, or a model the list
-   * doesn't size), which clears a window shown for an earlier model.
+   * window, the session's cost so far when the API reports one, and its running token total
+   * (`cumulativeUsage`, split by model). Sent once there is usage to report; `size` is `null`
+   * while the window is unknown (no model list yet, or a model the list doesn't size), which
+   * clears a window shown for an earlier model.
    */
   #emitUsageUpdate(session: ByokSessionState): void {
-    if (session.contextUsed === undefined && session.costUsd === undefined) return;
+    if (
+      session.contextUsed === undefined &&
+      session.costUsd === undefined &&
+      session.tokenTotals === undefined
+    ) {
+      return;
+    }
     this.#emitUpdate(session.sessionId, {
       sessionUpdate: "usage_update",
       ...(session.contextUsed !== undefined ? { used: session.contextUsed } : {}),
@@ -709,6 +721,7 @@ export class ByokAcpAgent {
       ...(session.costUsd !== undefined
         ? { cost: { amount: roundCost(session.costUsd), currency: "USD" } }
         : {}),
+      ...(session.tokenTotals ? { cumulativeUsage: session.tokenTotals } : {}),
     });
   }
 
@@ -745,6 +758,7 @@ export class ByokAcpAgent {
         effort: s.effort,
         costUsd: s.costUsd,
         contextUsed: s.contextUsed,
+        tokenTotals: s.tokenTotals,
         systemPrompt: s.systemPrompt,
         messages: s.messages,
         updatedAt: s.updatedAt,
@@ -774,6 +788,9 @@ export class ByokAcpAgent {
             : {}),
           ...(typeof snap.costUsd === "number" ? { costUsd: snap.costUsd } : {}),
           ...(typeof snap.contextUsed === "number" ? { contextUsed: snap.contextUsed } : {}),
+          ...(typeof snap.tokenTotals?.totalTokens === "number"
+            ? { tokenTotals: snap.tokenTotals }
+            : {}),
           systemPrompt: snap.systemPrompt,
           busy: false,
           steers: [],
@@ -1201,12 +1218,7 @@ export class ByokAcpAgent {
 
     this.#emitUpdate(session.sessionId, { sessionUpdate: "state_update", state: "running" });
 
-    const totalUsage: Usage = {
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-    };
-    let hasUsage = false;
+    let turnUsage: Usage | null = null;
     let stopReason: StopReason = "end_turn";
 
     try {
@@ -1245,17 +1257,18 @@ export class ByokAcpAgent {
               : await this.#streamCompletion(session, openAiTools, controller.signal, msgId, thoughtId);
 
         if (stepRes.usage) {
-          hasUsage = true;
-          const u: StepUsage = stepRes.usage;
-          totalUsage.inputTokens += u.inputTokens;
-          totalUsage.outputTokens += u.outputTokens;
-          totalUsage.totalTokens += u.totalTokens;
-          for (const key of ["thoughtTokens", "cachedReadTokens", "cachedWriteTokens"] as const) {
-            const n = u[key];
-            if (typeof n === "number") totalUsage[key] = (totalUsage[key] ?? 0) + n;
-          }
-          session.contextUsed = u.inputTokens + u.outputTokens || u.totalTokens;
-          if (typeof u.costUsd === "number") session.costUsd = (session.costUsd ?? 0) + u.costUsd;
+          const { costUsd, ...call } = stepRes.usage;
+          // One update per model call, as soon as the API reported it (never the same tokens
+          // twice); the session's total goes out with the `usage_update` after it.
+          this.#emitUpdate(session.sessionId, {
+            sessionUpdate: "token_usage",
+            usage: call,
+            model: session.model,
+          });
+          turnUsage = addUsage(turnUsage, call);
+          session.tokenTotals = addToTotals(session.tokenTotals, call, session.model);
+          session.contextUsed = call.inputTokens + call.outputTokens || call.totalTokens;
+          if (typeof costUsd === "number") session.costUsd = (session.costUsd ?? 0) + costUsd;
           this.#emitUsageUpdate(session);
         }
 
@@ -1445,12 +1458,13 @@ export class ByokAcpAgent {
       this.#persistSessions();
     }
 
-    const usageOut = hasUsage ? totalUsage : undefined;
     this.#emitUpdate(session.sessionId, {
       sessionUpdate: "state_update",
       state: "idle",
       stopReason,
-      ...(usageOut ? { usage: usageOut } : {}),
+      // The same tokens as the turn's `token_usage` updates, for clients that don't read
+      // those yet (ACP removed the field; clients that read both let the updates win).
+      ...(turnUsage ? { usage: turnUsage } : {}),
     });
   }
 
@@ -1466,7 +1480,7 @@ export class ByokAcpAgent {
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: Usage;
+    usage?: StepUsage;
   }> {
     const body: Record<string, unknown> = {
       model: session.model,
@@ -1508,7 +1522,7 @@ export class ByokAcpAgent {
     let buffer = "";
     let text = "";
     let finishReason: string | undefined;
-    let usage: Usage | undefined;
+    let usage: StepUsage | undefined;
     const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
 
     const processChunk = (jsonStr: string) => {
@@ -1618,7 +1632,7 @@ export class ByokAcpAgent {
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: Usage;
+    usage?: StepUsage;
   } {
     const choices = (data.choices as Record<string, unknown>[] | undefined) ?? [];
     const choice = choices[0] ?? {};
@@ -1673,7 +1687,7 @@ export class ByokAcpAgent {
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: Usage;
+    usage?: StepUsage;
   }> {
     const { system, messages } = toAnthropicMessages(session.messages);
     const body: Record<string, unknown> = {
@@ -1841,7 +1855,7 @@ export class ByokAcpAgent {
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: Usage;
+    usage?: StepUsage;
   } {
     let text = "";
     const toolCalls: OpenAiToolCall[] = [];
@@ -1896,7 +1910,7 @@ export class ByokAcpAgent {
     text: string;
     toolCalls: OpenAiToolCall[];
     finishReason?: string;
-    usage?: Usage;
+    usage?: StepUsage;
   }> {
     const { systemInstruction, contents } = toGeminiContents(session.messages);
     const generationConfig: Record<string, unknown> = {};
@@ -1943,7 +1957,7 @@ export class ByokAcpAgent {
     let text = "";
     const toolCalls: OpenAiToolCall[] = [];
     let finishReason: string | undefined;
-    let usage: Usage | undefined;
+    let usage: StepUsage | undefined;
 
     const consumeGeminiChunk = (parsed: Record<string, unknown>) => {
       const meta = parsed.usageMetadata as Record<string, unknown> | undefined;
@@ -2230,7 +2244,21 @@ async function apiError(label: string, response: Response): Promise<Error> {
 }
 
 /** A model call's usage, plus the cost the API reported for it (OpenRouter's `usage.cost`, USD). */
-type StepUsage = Usage & { costUsd?: number };
+type StepUsage = Usage & { inputTokens: number; outputTokens: number; costUsd?: number };
+
+/** Adds a model call to a session's running total and to its model's part of it. */
+function addToTotals(
+  totals: CumulativeUsage | undefined,
+  call: Usage,
+  model: string,
+): CumulativeUsage {
+  const models = [...(totals?.models ?? [])];
+  const at = models.findIndex((m) => m.model === model);
+  const entry = { model, usage: addUsage(at >= 0 ? models[at]!.usage : null, call) };
+  if (at >= 0) models[at] = entry;
+  else models.push(entry);
+  return { ...addUsage(totals, call), models };
+}
 
 /** Sums of many small floats: 12 significant digits are plenty for a cost and hide float noise. */
 function roundCost(amount: number): number {

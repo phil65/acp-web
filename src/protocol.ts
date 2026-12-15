@@ -722,14 +722,79 @@ export type StopReason =
   | "error"
   | string;
 
+/**
+ * **UNSTABLE** (ACP token usage): token counts, of model calls (`token_usage`) or of a running
+ * total (`cumulativeUsage`). Only `totalTokens` is required; a count that is omitted or `null`
+ * is not reported. Each other count is part of a larger one, so they must not be added up.
+ */
 export interface Usage {
+  /** All tokens processed: input plus output. */
   totalTokens: number;
-  inputTokens: number;
-  outputTokens: number;
+  /** All input tokens, including cached input. Part of `totalTokens`. */
+  inputTokens?: number | null;
+  /** All generated tokens, including reasoning. Part of `totalTokens`. */
+  outputTokens?: number | null;
+  /** Output tokens spent on thoughts or reasoning. Part of `outputTokens`. */
   thoughtTokens?: number | null;
+  /** Input tokens read from the prompt cache. Part of `inputTokens`. */
   cachedReadTokens?: number | null;
+  /** Input tokens written to the prompt cache. Part of `inputTokens`. */
   cachedWriteTokens?: number | null;
   _meta?: Meta | null;
+}
+
+/** **UNSTABLE** (ACP token usage): one model's part of a cumulative token total. */
+export interface ModelUsage {
+  /** The identifier used for the calls (such as the provider's model ID): a label, not parsed. */
+  model: string;
+  usage: Usage;
+  _meta?: Meta | null;
+}
+
+/**
+ * **UNSTABLE** (ACP token usage): the agent's running total of tokens for a session and its
+ * subagents. Each value replaces the last: never add them up, and never add `token_usage` to it.
+ */
+export interface CumulativeUsage extends Usage {
+  /** The total split by model; the entries add up to the total, or to less. */
+  models?: ModelUsage[] | null;
+}
+
+/**
+ * **UNSTABLE** (ACP token usage): `token_usage`, new token usage, usually of one completed
+ * model call. No tokens are reported twice, so the updates of a turn (from the `state_update`
+ * that leaves `idle` to the one that returns to it) add up to what the turn used: `addUsage`.
+ * Sent once, before the turn ends, and never replayed; the session's total is
+ * `usage_update.cumulativeUsage`. It replaces the `usage` of the idle state.
+ */
+export interface TokenUsageUpdate {
+  sessionUpdate: "token_usage";
+  usage: Usage;
+  /** The model that processed these tokens, when the agent reports it. */
+  model?: string | null;
+  _meta?: Meta | null;
+}
+
+const USAGE_COUNTS = [
+  "inputTokens",
+  "outputTokens",
+  "thoughtTokens",
+  "cachedReadTokens",
+  "cachedWriteTokens",
+] as const;
+
+/**
+ * Adds the usage of new model calls (`token_usage`) to a sum (`null` before the first one).
+ * A count is in the sum when at least one of the added usages reported it.
+ */
+export function addUsage(sum: Usage | null | undefined, usage: Usage): Usage {
+  const out: Usage = { totalTokens: (sum?.totalTokens ?? 0) + usage.totalTokens };
+  for (const key of USAGE_COUNTS) {
+    const a = sum?.[key];
+    const b = usage[key];
+    if (typeof a === "number" || typeof b === "number") out[key] = (a ?? 0) + (b ?? 0);
+  }
+  return out;
 }
 
 export interface Cost {
@@ -828,6 +893,11 @@ export interface IdleStateUpdate {
   state: "idle";
   stopReason?: StopReason | null;
   error?: JsonRpcErrorObject | null;
+  /**
+   * The turn's token usage. Removed from ACP in favour of `token_usage` updates; still read
+   * from agents that send it. An agent in transition sends both, for the same tokens: when a
+   * turn had `token_usage` updates, they are its usage and this is ignored.
+   */
   usage?: Usage | null;
   background?: BackgroundWork[] | null;
   _meta?: Meta | null;
@@ -865,6 +935,11 @@ export interface UsageUpdate {
   size?: number | null;
   /** The session's cumulative cost. */
   cost?: Cost | null;
+  /**
+   * **UNSTABLE** (ACP token usage): the running token total of the session and its subagents.
+   * A patch field like the others; a value replaces the last one as a whole.
+   */
+  cumulativeUsage?: CumulativeUsage | null;
   _meta?: Meta | null;
 }
 
@@ -873,6 +948,8 @@ export interface UsageState {
   used: number | null;
   size: number | null;
   cost: Cost | null;
+  /** **UNSTABLE**: the agent's running token total. Present only while it reports one. */
+  cumulativeUsage?: CumulativeUsage;
   /** Present only while the agent has metadata set. */
   _meta?: Meta;
 }
@@ -890,6 +967,7 @@ export function applyUsageUpdate(
   const used = pick(update.used, prev?.used ?? null);
   const size = pick(update.size, prev?.size ?? null);
   const cost = pick(update.cost, prev?.cost ?? null);
+  const total = pick(update.cumulativeUsage, prev?.cumulativeUsage ?? null);
   let meta: Meta | undefined = prev?._meta;
   if (update._meta === null) {
     meta = undefined;
@@ -901,8 +979,16 @@ export function applyUsageUpdate(
     }
     meta = Object.keys(merged).length > 0 ? merged : undefined;
   }
-  if (used === null && size === null && cost === null && meta === undefined) return null;
-  return { used, size, cost, ...(meta ? { _meta: meta } : {}) };
+  if (used === null && size === null && cost === null && total === null && meta === undefined) {
+    return null;
+  }
+  return {
+    used,
+    size,
+    cost,
+    ...(total ? { cumulativeUsage: total } : {}),
+    ...(meta ? { _meta: meta } : {}),
+  };
 }
 
 export type SessionUpdate =
@@ -977,6 +1063,7 @@ export type SessionUpdate =
       _meta?: Meta | null;
     }
   | UsageUpdate
+  | TokenUsageUpdate
   | {
       sessionUpdate: "replay_complete";
       _meta?: Meta | null;

@@ -9,6 +9,7 @@ import {
 import {
   AcpError,
   REQUEST_CANCELLED,
+  addUsage,
   applyUsageUpdate,
   type AcpTransport,
   type AgentCapabilities,
@@ -85,6 +86,10 @@ export interface AcpSessionSnapshot {
   messages: readonly AcpUiMessage[];
   /** Sent messages not inserted yet, in send order. */
   pending: readonly AcpPendingMessage[];
+  /**
+   * What the last completed turn's model calls used: its `token_usage` updates added up, or the
+   * idle state's `usage` from an agent that doesn't send those.
+   */
   usage: Usage | null;
   /**
    * The agent's `usage_update`s folded together (each one is a patch): tokens in context, the
@@ -195,6 +200,10 @@ export class AcpSessionStore {
   #generation = 0;
   /** The assistant message receiving the agent's output, `null` between turns. */
   #stream: AssistantStream | null = null;
+  /** The running turn's `token_usage` updates added up; `null` without any (and between turns). */
+  #turnUsage: Usage | null = null;
+  /** No turn runs (the last `state_update` was `idle`, or none came yet). */
+  #agentIdle = true;
 
   #snapshot: AcpSessionSnapshot = {
     status: "idle",
@@ -651,16 +660,27 @@ export class AcpSessionStore {
       case "usage_update":
         this.#setState({ context: applyUsageUpdate(this.#snapshot.context, u) });
         break;
+      case "token_usage":
+        // New model calls of the running turn. Between turns they belong to no turn.
+        if (!this.#agentIdle) this.#turnUsage = addUsage(this.#turnUsage, u.usage);
+        break;
       case "state_update":
         if (u.state === "idle") {
+          // The turn's `token_usage` updates are its usage; the idle state's `usage` only
+          // from an agent that sent none (one in transition sends both, for the same tokens).
+          const usage = this.#turnUsage ?? u.usage;
           if (this.#stream) {
-            const usage = u.usage;
             const stopReason = u.stopReason ?? "end_turn";
             this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }));
           }
-          if (u.usage) this.#setState({ usage: u.usage });
+          if (usage) this.#setState({ usage });
           // The turn is over: anything after it (the next turn) starts a new assistant message.
           this.#stream = null;
+          this.#turnUsage = null;
+          this.#agentIdle = true;
+        } else if (this.#agentIdle) {
+          this.#agentIdle = false;
+          this.#turnUsage = null;
         }
         break;
     }
@@ -727,6 +747,8 @@ export class AcpSessionStore {
     this.#outstanding = 0;
     this.#error = null;
     this.#stream = null;
+    this.#turnUsage = null;
+    this.#agentIdle = true;
     if (this.#client) {
       try {
         this.#client.dispose();

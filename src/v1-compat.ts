@@ -562,6 +562,8 @@ function capabilityMarkers(raw: unknown, keys: string[]): JsonRecord | undefined
  * - v2's `auth.terminal` marker is v1's `auth.terminal: true`;
  * - `fs` and `terminal` (client file system and terminal methods) do not exist in v2, and
  *   `AcpClient` answers neither: always `false`;
+ * - `session.tokenUsage` is always advertised: v2 has no capability for `token_usage` updates
+ *   (a v2 client handles or ignores them), and a v1 agent sends them only to a client that asks;
  * - `session.commands` has no v1 counterpart and is left out; `_meta` passes through.
  */
 export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
@@ -584,11 +586,13 @@ export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
       "audio",
       "embeddedContext",
     ]);
-    const session: JsonRecord = {
+    out.session = {
+      tokenUsage: {},
       ...(promptSuggestions ? { promptSuggestions } : {}),
       ...(isRecord(caps.session._meta) ? { _meta: caps.session._meta } : {}),
     };
-    if (Object.keys(session).length > 0) out.session = session;
+  } else {
+    out.session = { tokenUsage: {} };
   }
   if (isRecord(caps._meta)) out._meta = caps._meta;
   return out;
