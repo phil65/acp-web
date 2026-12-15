@@ -499,6 +499,23 @@ describe("ACP v1 compatibility transport", () => {
     expect(log.resumes[0]?.configOptions).toEqual([{ configId: "mode", value: "plan" }]);
   });
 
+  test("a v1 agent with the capability but old-style modes: the initial mode is set after setup", async () => {
+    const { clientTransport, log } = createV1Agent({ sessionOptions: true }); // `modes`, no config options
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    expect(client.supportsSessionOptions).toBe(true);
+    const offered = await client.sessionOptions();
+    expect(offered.configOptions?.map((o) => o.configId)).toEqual(["__v1_mode__"]);
+
+    const session = await client.newSession({
+      configOptions: [{ configId: "__v1_mode__", type: "id", value: "plan" }],
+    });
+    // The made-up option never reaches the agent; its mode is set the v1 way.
+    expect(log.news[0]?.configOptions).toEqual([]);
+    expect(log.setModes).toEqual([{ sessionId: session.sessionId, modeId: "plan" }]);
+    expect(session.configOptions?.find((o) => o.configId === "__v1_mode__")?.currentValue).toBe("plan");
+  });
+
   test("initial configOptions for a v1 agent without the capability are set one by one", async () => {
     const { clientTransport, log } = createV1Agent(); // v1 `models` / `modes`, no `options`
     using client = new AcpClient(clientTransport);

@@ -1249,6 +1249,8 @@ export class ByokAcpAgent {
         const msgId = `byok_msg_${this.#msgCounter++}`;
         const thoughtId = `byok_thought_${this.#msgCounter++}`;
 
+        // The model of this call: an option change while it streams is for the next one.
+        const callModel = session.model;
         const stepRes =
           this.#provider === "anthropic"
             ? await this.#streamAnthropicCompletion(session, tools, controller.signal, msgId, thoughtId)
@@ -1263,10 +1265,10 @@ export class ByokAcpAgent {
           this.#emitUpdate(session.sessionId, {
             sessionUpdate: "token_usage",
             usage: call,
-            model: session.model,
+            model: callModel,
           });
           turnUsage = addUsage(turnUsage, call);
-          session.tokenTotals = addToTotals(session.tokenTotals, call, session.model);
+          session.tokenTotals = addToTotals(session.tokenTotals, call, callModel);
           session.contextUsed = call.inputTokens + call.outputTokens || call.totalTokens;
           if (typeof costUsd === "number") session.costUsd = (session.costUsd ?? 0) + costUsd;
           this.#emitUsageUpdate(session);

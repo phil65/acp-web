@@ -631,6 +631,34 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     });
   });
 
+  test("a model switch while a call streams does not move that call's tokens to the new model", async () => {
+    let switchModel: (() => Promise<unknown>) | undefined;
+    const fetch: FetchLike = async (url) => {
+      if (String(url).endsWith("/models")) return new Response(JSON.stringify({ data: [MODEL] }));
+      await switchModel?.(); // the request for MODEL is out; the user picks another model
+      const chunks = [{ choices: [{ delta: { content: "hi" }, finish_reason: "stop" }] }, usageChunk(0.000001)];
+      return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    using client = new AcpClient(createByokTransport({ apiKey: "k", model: MODEL.id, fetch }));
+    const updates: SessionUpdate[] = [];
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "token_usage" || update.sessionUpdate === "usage_update") updates.push(update);
+    });
+    await client.initialize();
+    const session = await client.newSession({});
+    switchModel = () => {
+      switchModel = undefined;
+      return client.setConfigOption(session.sessionId, "model", "other/model");
+    };
+    await client.prompt(session.sessionId, "hi");
+    expect(updates.find((u) => u.sessionUpdate === "token_usage")).toMatchObject({ model: MODEL.id });
+    expect(updates.filter((u) => u.sessionUpdate === "usage_update").at(-1)).toMatchObject({
+      cumulativeUsage: { models: [{ model: MODEL.id }] },
+    });
+  });
+
   test("usage kept before the model list arrived is reported once it does", async () => {
     let releaseList!: () => void;
     const listGate = new Promise<void>((r) => (releaseList = r));

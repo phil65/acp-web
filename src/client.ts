@@ -48,7 +48,7 @@ import {
   type ToolKind,
   type Usage,
 } from "./protocol.js";
-import { wrapV1CompatTransport } from "./v1-compat.js";
+import { isV1ModelOrModeConfigId, wrapV1CompatTransport } from "./v1-compat.js";
 import { VERSION } from "./version.js";
 
 export interface AcpClientOptions {
@@ -694,7 +694,13 @@ export class AcpClient {
       }
       seen.add(entry.configId);
     }
-    return this.supportsSessionOptions ? { send: entries, after: [] } : { after: entries };
+    if (!this.supportsSessionOptions) return { after: entries };
+    // A v1 agent can have the capability and still offer its models / modes the old way: those
+    // made-up options are not the agent's, so they are set after the session exists.
+    return {
+      send: entries.filter((entry) => !isV1ModelOrModeConfigId(entry.configId)),
+      after: entries.filter((entry) => isV1ModelOrModeConfigId(entry.configId)),
+    };
   }
 
   /**

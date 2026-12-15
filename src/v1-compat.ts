@@ -52,6 +52,15 @@ interface SessionState {
 const V1_MODEL_CONFIG_ID = "__v1_model__";
 const V1_MODE_CONFIG_ID = "__v1_mode__";
 
+/**
+ * Whether `configId` is one of the config options this layer makes up from a v1 agent's `models`
+ * / `modes`. The agent does not know them: they are set with `session/set_config_option`
+ * (translated to `session/set_model` / `session/set_mode`), never sent in a setup request.
+ */
+export function isV1ModelOrModeConfigId(configId: string): boolean {
+  return configId === V1_MODEL_CONFIG_ID || configId === V1_MODE_CONFIG_ID;
+}
+
 const isRecord = (value: unknown): value is JsonRecord =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 

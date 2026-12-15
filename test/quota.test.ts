@@ -273,6 +273,12 @@ describe("parseOpenRouterQuota", () => {
     for (const url of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "/usage", "example.com", "", null, undefined]) {
       expect(quotaPoolUrl({ url })).toBeUndefined();
     }
+    // Parse as URLs on their own, but as an href on an https page they are relative to it.
+    for (const url of ["https:/logout", "https:../admin", "https:logout", " https://example.com/"]) {
+      expect(quotaPoolUrl({ url })).toBeUndefined();
+    }
+    // The parsed form: no line break or tab survives into a link or its tooltip.
+    expect(quotaPoolUrl({ url: "HTTPS://Example.com/a\nb" })).toBe("https://example.com/ab");
     // The free-model counter has no page of its own.
     const free = parseOpenRouterQuota(KEY_WITH_LIMIT, CREDITS, NOW).find((p) => p.poolId === "free_models")!;
     expect(free.url).toBeUndefined();

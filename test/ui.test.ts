@@ -210,6 +210,8 @@ describe("usage line", () => {
     expect(fmt.usageLine({ totalTokens: 15, inputTokens: 12, outputTokens: 3 }, null, []).text).toBe("↑12 / ↓3 tok");
     expect(fmt.usageLine({ totalTokens: 15 }, null, []).text).toBe("15 tok");
     expect(fmt.usageLine({ totalTokens: 15, inputTokens: 12 }, null, []).text).toBe("15 tok");
+    // A sum of calls of which only some were split: the split would hide most of the tokens.
+    expect(fmt.usageLine({ totalTokens: 5010, inputTokens: 7, outputTokens: 3 }, null, []).text).toBe("5010 tok");
     expect(fmt.formatTurnUsage({ totalTokens: 15, thoughtTokens: 4 })).toBe("15 tokens (4 reasoning)");
   });
 

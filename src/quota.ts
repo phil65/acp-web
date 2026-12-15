@@ -47,14 +47,19 @@ function percent(used: number, limit: number): number | undefined {
 }
 
 /**
- * A quota pool's usage page (`url`), if it is safe to offer as a link: `http(s)` with a host.
- * Anything else (`javascript:`, `file:`, relative, unparseable) is `undefined`.
+ * A quota pool's usage page (`url`), if it is safe to offer as a link: an absolute `http(s)` URL
+ * with a host, returned in its parsed form (`URL.href`). Anything else (`javascript:`, `file:`,
+ * relative, unparseable) is `undefined`.
+ *
+ * The parsed form matters: `https:/logout` parses as a URL on its own, but as an `href` on an
+ * `https` page it is relative to that page. So the text must start with `http(s)://`, and what
+ * is returned never depends on the page it is used on.
  */
 export function quotaPoolUrl(pool: Pick<QuotaPool, "url">): string | undefined {
-  if (typeof pool.url !== "string" || !pool.url) return undefined;
+  if (typeof pool.url !== "string" || !/^https?:\/\//i.test(pool.url)) return undefined;
   try {
     const url = new URL(pool.url);
-    return (url.protocol === "https:" || url.protocol === "http:") && url.hostname ? pool.url : undefined;
+    return (url.protocol === "https:" || url.protocol === "http:") && url.hostname ? url.href : undefined;
   } catch {
     return undefined;
   }

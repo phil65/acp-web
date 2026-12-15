@@ -47,9 +47,12 @@ export function quotaSummary(pools: readonly QuotaPool[]): string {
   return "";
 }
 
-/** Input and output as "↑1200 / ↓340", or the total alone when the agent does not split it. */
+/**
+ * Input and output as "↑1200 / ↓340", or the total alone when they do not account for it: the
+ * agent does not split it, or only some of the calls added up here were split.
+ */
 function tokenCounts(u: Usage): string {
-  return u.inputTokens != null && u.outputTokens != null
+  return u.inputTokens != null && u.outputTokens != null && u.inputTokens + u.outputTokens >= u.totalTokens
     ? `↑${u.inputTokens} / ↓${u.outputTokens}`
     : String(u.totalTokens);
 }
