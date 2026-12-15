@@ -1,4 +1,4 @@
-import type { AcpTransport, FetchLike, JsonRpcMessage } from "./protocol.js";
+import type { AcpTransport, FetchLike, JsonRpcId, JsonRpcMessage } from "./protocol.js";
 
 /**
  * Creates a linked in-memory pair of ACP transports `[clientTransport, agentTransport]`.
@@ -228,7 +228,10 @@ export function createWebSocketTransport(
 // -----------------------------------------------------------------------------
 
 export interface HttpSseTransportOptions {
-  /** Static HTTP headers (e.g. `{ "X-API-Key": "..." }` or `{ Authorization: "Bearer ..." }`). */
+  /**
+   * Static HTTP headers (e.g. `{ "X-API-Key": "..." }` or `{ Authorization: "Bearer ..." }`).
+   * Like every header of a `fetch`, they go along when the server redirects a request.
+   */
   headers?: Record<string, string>;
   /** Dynamic header resolver invoked before each request. */
   getHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
@@ -252,8 +255,10 @@ export interface HttpSseTransport extends AcpTransport {
 
 const HEADER_CONNECTION_ID = "acp-connection-id";
 const HEADER_SESSION_ID = "acp-session-id";
-/** Statuses meaning the server rejected the credentials or no longer knows the connection. */
-const CONNECTION_GONE = new Set([401, 403, 404, 410]);
+/** Statuses meaning the server rejected the credentials. */
+const UNAUTHORIZED = new Set([401, 403]);
+/** Statuses meaning the server does not know what the request names (connection or session). */
+const GONE = new Set([404, 410]);
 const DELETE_TIMEOUT_MS = 10_000;
 
 type Json = Record<string, unknown>;
@@ -270,6 +275,22 @@ const idKey = (id: unknown): string | undefined =>
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+const closedError = () => new Error("ACP HTTP transport is closed");
+
+/** Resolves once `promise` has settled, or after `ms` (without keeping a process alive longer). */
+function settledWithin(promise: Promise<unknown> | undefined, ms: number): Promise<void> {
+  if (!promise) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    void promise
+      .catch(() => {})
+      .then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+  });
+}
+
 /** Hands each `data:` event of an SSE body to `onMessage` as it arrives; ends with the body. */
 async function readSseStream(
   body: ReadableStream<Uint8Array>,
@@ -277,8 +298,13 @@ async function readSseStream(
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  // The unfinished line, in pieces: a long line (an image in an update) is joined once.
+  let pending: string[] = [];
+  // A chunk ended in CR: a LF at the start of the next one belongs to it.
+  let skipLf = false;
   let data: string[] = [];
+  let finished = false;
+  const lineEnd = /\r\n|\r|\n/g;
 
   const dispatch = () => {
     if (data.length === 0) return;
@@ -300,22 +326,38 @@ async function readSseStream(
     else if (text.startsWith("data:")) data.push(text.slice(text.startsWith("data: ") ? 6 : 5));
     // `event:`, `id:`, `retry:` and `:` comments (keep-alives) carry nothing for ACP
   };
+  /** Only the new text is scanned; a CR ends its line at once. */
+  const feed = (text: string) => {
+    if (skipLf && text) {
+      skipLf = false;
+      if (text.startsWith("\n")) text = text.slice(1);
+    }
+    let start = 0;
+    lineEnd.lastIndex = 0;
+    for (let m = lineEnd.exec(text); m; m = lineEnd.exec(text)) {
+      pending.push(text.slice(start, m.index));
+      const complete = pending.join("");
+      pending = [];
+      start = m.index + m[0].length;
+      if (m[0] === "\r" && start === text.length) skipLf = true;
+      line(complete);
+    }
+    if (start < text.length) pending.push(text.slice(start));
+  };
 
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      // Lines end in CRLF, LF or CR; a CR at the end may be the first half of a CRLF.
-      const cut = buffer.endsWith("\r") ? buffer.length - 1 : buffer.length;
-      const lines = buffer.slice(0, cut).split(/\r\n|\n|\r/);
-      buffer = lines.pop()! + buffer.slice(cut);
-      for (const text of lines) line(text);
+      feed(decoder.decode(value, { stream: true }));
     }
-    buffer += decoder.decode();
-    for (const text of buffer.split(/\r\n|\n|\r/)) line(text);
+    finished = true;
+    feed(decoder.decode());
+    if (pending.length > 0) line(pending.join(""));
     dispatch();
   } finally {
+    // Ended early (an error, a listener that threw): let the server's response go.
+    if (!finished) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -328,20 +370,27 @@ async function readSseStream(
  *   answer carries an `Acp-Connection-Id` header, which every later request sends. Replies and
  *   notifications come on long-lived `GET` streams (`Accept: text/event-stream`): one for the
  *   connection (answers to `session/new`, `session/list`, `session/load`, ...) and one per
- *   session (`Acp-Session-Id`), opened when a result names a new session or before the first
+ *   session (`Acp-Session-Id`), opened when an answer names a new session or with the first
  *   message for one (`session/resume`, `session/load`); any number of sessions share the
- *   connection. POSTs are sent one at a time, in order, and answered with an empty 202. A
- *   stream that ends while the transport is open closes it with the reason: ACP cannot resume
- *   a stream yet (no event ids), so a lost message could leave a turn waiting forever.
- *   Reconnect with a new transport and `session/resume`. `close()` ends the streams and sends
+ *   connection. POSTs are sent one at a time, in order, and answered with an empty 202; they
+ *   do not wait for a session's stream to open (the server keeps a stream's messages until it
+ *   is read). The answer to an agent request carries the session of the stream that brought
+ *   the request. ACP cannot resume a stream yet (no event ids), so a stream that ends while the
+ *   transport is open costs what was in flight: the connection's stream, or a session's while
+ *   a turn runs in it, closes the transport with the reason (a lost message could leave the
+ *   turn waiting forever; reconnect with a new transport and `session/resume`). A session's
+ *   stream that ends or is refused while the session is idle fails only that session's pending
+ *   requests, and its next message opens the stream again; after `session/close` or
+ *   `session/delete` the transport stops reading it. `close()` ends the streams and sends
  *   `DELETE`, which ends the connection and any turn running in it (see `closed`). In a
  *   browser on another origin the server has to expose the header
  *   (`Access-Control-Expose-Headers: Acp-Connection-Id`).
  * - **Replies in the POST's response** (earlier drafts; servers that answer this way): each
  *   message is POSTed with `Accept: text/event-stream, application/json` and its replies come
  *   in that response, as JSON or as SSE events dispatched as they arrive (so `session/update`
- *   notifications stream in before the final response). An `Acp-Session-Id` /
- *   `Mcp-Session-Id` header from the server is sent back on later requests.
+ *   notifications stream in before the final response). A request whose response has none for
+ *   it fails. An `Acp-Session-Id` / `Mcp-Session-Id` header from the server is sent back on
+ *   later requests.
  */
 export function createHttpSseTransport(
   url: string,
@@ -358,7 +407,7 @@ export function createHttpSseTransport(
     resolveClosed = resolve;
   });
 
-  /** Decided by the first successful answer. */
+  /** Decided once the first message has been answered and handled. */
   let mode: "unknown" | "streams" | "replies" = "unknown";
   let firstPost: Promise<void> | undefined;
 
@@ -368,24 +417,38 @@ export function createHttpSseTransport(
   // Streamable HTTP
   let connectionId: string | undefined;
   let postQueue: Promise<void> = Promise.resolve();
-  /** Each session's stream, settled once the server has accepted it. */
-  const sessionStreams = new Map<string, Promise<void>>();
-  /** The session of each agent request still to answer: its answer carries the session header. */
-  const agentRequestSessions = new Map<string, string>();
+  interface SessionStream {
+    controller: AbortController;
+    /** Set when the transport ended the stream itself (the session was closed). */
+    dropped: boolean;
+  }
+  const sessionStreams = new Map<string, SessionStream>();
+  /** The client's requests still to be answered, and the session each belongs to. */
+  const pendingRequests = new Map<string, { id: JsonRpcId; method: string; sessionId?: string }>();
+  /** Agent requests still to be answered, by the session of the stream that brought them. */
+  const agentRequestSessions = new Map<string, string | undefined>();
+  /** Sessions with a turn running (from the prompt's acknowledgement until `idle`). */
+  const runningSessions = new Set<string>();
 
   function dispatch(msg: JsonRpcMessage): void {
     if (closed) return;
     for (const cb of messageListeners) cb(msg);
   }
 
+  function errorResponse(id: JsonRpcId, text: string, status?: number): JsonRpcMessage {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: status ? -32000 - status : -32000, message: text },
+    };
+  }
+
   /** Answers a request that could not be delivered with a JSON-RPC error; false for others. */
   function failRequest(message: JsonRpcMessage, text: string, status?: number): boolean {
     if (!("method" in message) || !("id" in message) || message.id === undefined) return false;
-    dispatch({
-      jsonrpc: "2.0",
-      id: message.id,
-      error: { code: status ? -32000 - status : -32000, message: text },
-    });
+    const key = idKey(message.id);
+    if (key) pendingRequests.delete(key);
+    dispatch(errorResponse(message.id, text, status));
     return true;
   }
 
@@ -395,19 +458,28 @@ export function createHttpSseTransport(
     for (const c of controllers) c.abort();
     controllers.clear();
     sessionStreams.clear();
-    void deleteConnection().finally(resolveClosed);
+    // A connection id may still arrive with the first POST's answer: wait for it (bounded,
+    // in case a custom fetch ignores the abort).
+    void settledWithin(firstPost, DELETE_TIMEOUT_MS).then(deleteConnection).finally(resolveClosed);
     for (const cb of closeListeners) cb(reason);
   }
 
   async function headers(extra: Record<string, string>): Promise<Record<string, string>> {
     const dynamicHeaders = options.getHeaders ? await options.getHeaders() : {};
+    if (closed) throw closedError();
     return { ...options.headers, ...dynamicHeaders, ...extra };
   }
 
+  /** A controller close() aborts (already aborted once the transport is closed). */
   function track(): AbortController {
     const controller = new AbortController();
-    controllers.add(controller);
+    if (closed) controller.abort();
+    else controllers.add(controller);
     return controller;
+  }
+
+  function release(controller: AbortController): void {
+    controllers.delete(controller);
   }
 
   async function post(
@@ -415,12 +487,13 @@ export function createHttpSseTransport(
     extra: Record<string, string>,
     signal: AbortSignal,
   ): Promise<Response> {
+    const requestHeaders = await headers(extra);
     return fetchFn(url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         accept: "text/event-stream, application/json",
-        ...(await headers(extra)),
+        ...requestHeaders,
       },
       body: JSON.stringify(message),
       credentials: options.credentials,
@@ -452,27 +525,41 @@ export function createHttpSseTransport(
         if (failRequest(message, failure, response.status)) return;
         throw new Error(failure);
       }
-      if (response.status === 202 || response.status === 204) return;
+
+      const requestId = "method" in message && "id" in message ? idKey(message.id) : undefined;
+      let answered = false;
+      const deliver = (msg: JsonRpcMessage) => {
+        if (requestId && !("method" in msg) && idKey(msg.id) === requestId) answered = true;
+        dispatch(msg);
+      };
+      // Nothing else could bring the answer: a request left without one fails.
+      const unanswered = () => {
+        if (requestId && !answered && !closed) {
+          failRequest(message, "The ACP server's response had no answer to the request");
+        }
+      };
 
       const contentType = response.headers.get("content-type") ?? "";
       if (contentType.includes("text/event-stream") && response.body) {
         // Read without blocking `send()`, so `session/cancel` can go out while a prompt's
         // stream is open.
         streaming = true;
-        void readSseStream(response.body, dispatch)
-          .catch((err) => {
+        void readSseStream(response.body, deliver)
+          .then(unanswered, (err) => {
             if (!closed) failRequest(message, errorText(err));
           })
-          .finally(() => controllers.delete(controller));
+          .finally(() => release(controller));
         return;
       }
 
-      const text = await response.text();
-      if (!text.trim()) return;
-      const parsed = JSON.parse(text) as JsonRpcMessage | JsonRpcMessage[];
-      for (const item of Array.isArray(parsed) ? parsed : [parsed]) dispatch(item);
+      const text = response.status === 204 ? "" : await response.text();
+      if (text.trim()) {
+        const parsed = JSON.parse(text) as JsonRpcMessage | JsonRpcMessage[];
+        for (const item of Array.isArray(parsed) ? parsed : [parsed]) deliver(item);
+      }
+      unanswered();
     } finally {
-      if (!streaming) controllers.delete(controller);
+      if (!streaming) release(controller);
     }
   }
 
@@ -486,7 +573,7 @@ export function createHttpSseTransport(
         controller.signal,
       );
     } catch (err) {
-      controllers.delete(controller);
+      release(controller);
       throw err;
     }
     await handleReply(message, response, controller);
@@ -494,69 +581,153 @@ export function createHttpSseTransport(
 
   // --- Streamable HTTP -----------------------------------------------------------------------
 
-  /** A message from one of the connection's streams. */
-  function receive(msg: JsonRpcMessage): void {
+  /** A message from the connection's stream (`streamSession` undefined) or a session's. */
+  function receive(msg: JsonRpcMessage, streamSession: string | undefined): void {
     if (closed) return;
     const m = msg as unknown as Json;
+    const key = idKey(m.id);
+    let closedSession: string | undefined;
     if (typeof m.method === "string") {
-      const key = idKey(m.id);
-      const sessionId = sessionIdIn(m.params);
-      if (key && sessionId) agentRequestSessions.set(key, sessionId);
-    } else {
-      // `session/new` or `session/fork` answered: listen before the client asks anything.
-      const sessionId = sessionIdIn(m.result);
-      // A failure is retried by the session's next message.
-      if (sessionId) openSessionStream(sessionId).catch(() => {});
+      // Answered on the stream that asked, whatever the params name.
+      if (key) agentRequestSessions.set(key, streamSession);
+      if (m.method === "session/update" && isJsonObject(m.params)) {
+        const update = m.params.update;
+        const sessionId = sessionIdIn(m.params);
+        if (sessionId && isJsonObject(update) && update.sessionUpdate === "state_update") {
+          if (update.state === "idle") runningSessions.delete(sessionId);
+          else runningSessions.add(sessionId);
+        }
+      }
+    } else if (key) {
+      const request = pendingRequests.get(key);
+      pendingRequests.delete(key);
+      if (request) {
+        // `session/new` or `session/fork` answered: listen before the client asks anything.
+        const sessionId = "result" in m ? sessionIdIn(m.result) : undefined;
+        if (sessionId) ensureSessionStream(sessionId);
+        if (request.sessionId) {
+          const ok = "result" in m;
+          // A v2 prompt is acknowledged at once and its turn runs until `idle`; a v1 prompt's
+          // answer (with `stopReason`) ends it.
+          if (request.method === "session/prompt" && ok) {
+            const done = isJsonObject(m.result) && "stopReason" in m.result;
+            if (done) runningSessions.delete(request.sessionId);
+            else runningSessions.add(request.sessionId);
+          }
+          if ((request.method === "session/close" || request.method === "session/delete") && ok) {
+            closedSession = request.sessionId;
+          }
+        }
+      }
     }
     dispatch(msg);
+    if (closedSession) dropSessionStream(closedSession);
   }
 
-  /** Opens the connection's stream or a session's; settles once the server accepted it. */
-  async function openStream(sessionId?: string): Promise<void> {
-    const scope = sessionId ? `session stream (${sessionId})` : "connection stream";
+  /** The session's stream: nothing more comes on it. */
+  function dropSessionStream(sessionId: string): void {
+    const stream = sessionStreams.get(sessionId);
+    if (!stream) return;
+    stream.dropped = true;
+    sessionStreams.delete(sessionId);
+    runningSessions.delete(sessionId);
+    stream.controller.abort();
+    release(stream.controller);
+  }
+
+  /** A session's stream ended or was refused without the client closing the session. */
+  function sessionStreamLost(sessionId: string, stream: SessionStream, reason: string): void {
+    if (closed || stream.dropped) return;
+    if (sessionStreams.get(sessionId) === stream) sessionStreams.delete(sessionId);
+    // A running turn may have lost its end: nothing would ever settle it.
+    if (runningSessions.has(sessionId)) {
+      shutDown(reason);
+      return;
+    }
+    // Idle: fail what waits for an answer on it; the session's next message reopens it.
+    for (const [key, request] of pendingRequests) {
+      if (request.sessionId !== sessionId) continue;
+      pendingRequests.delete(key);
+      dispatch(errorResponse(request.id, reason));
+    }
+  }
+
+  /**
+   * Opens the connection's stream; settles once the server has accepted it, with a function
+   * that starts reading it.
+   */
+  async function openConnectionStream(): Promise<() => void> {
     const controller = track();
-    let response: Response;
     try {
-      response = await fetchFn(url, {
+      const response = await fetchFn(url, {
         method: "GET",
         headers: await headers({
           accept: "text/event-stream",
           [HEADER_CONNECTION_ID]: connectionId!,
-          ...(sessionId ? { [HEADER_SESSION_ID]: sessionId } : {}),
         }),
         credentials: options.credentials,
         signal: controller.signal,
       });
+      if (!response.ok || !response.body) {
+        throw new Error(`ACP connection stream refused: ${await httpFailure(response)}`);
+      }
+      if (closed) throw closedError();
+      const streamBody = response.body;
+      return () => {
+        void readSseStream(streamBody, (msg) => receive(msg, undefined))
+          // The connection's stream ends with the connection; anything else lost messages.
+          .then(
+            () => shutDown("ACP connection stream ended"),
+            (err) => shutDown(`ACP connection stream failed: ${errorText(err)}`),
+          )
+          .finally(() => release(controller));
+      };
     } catch (err) {
-      controllers.delete(controller);
+      release(controller);
       throw err;
     }
-    if (!response.ok || !response.body) {
-      controllers.delete(controller);
-      const reason = `ACP ${scope} refused: ${await httpFailure(response)}`;
-      if (CONNECTION_GONE.has(response.status)) shutDown(reason);
-      throw new Error(reason);
-    }
-    void readSseStream(response.body, receive)
-      // A stream ends with its connection; anything else may have lost a message.
-      .then(
-        () => shutDown(`ACP ${scope} ended`),
-        (err) => shutDown(`ACP ${scope} failed: ${errorText(err)}`),
-      )
-      .finally(() => controllers.delete(controller));
   }
 
-  function openSessionStream(sessionId: string): Promise<void> {
-    let open = sessionStreams.get(sessionId);
-    if (!open) {
-      const opening = openStream(sessionId);
-      sessionStreams.set(sessionId, opening);
-      opening.catch(() => {
-        if (sessionStreams.get(sessionId) === opening) sessionStreams.delete(sessionId);
-      });
-      open = opening;
-    }
-    return open;
+  /** Opens the session's stream unless it is open or opening. Never waits, never throws. */
+  function ensureSessionStream(sessionId: string): void {
+    if (closed || sessionStreams.has(sessionId)) return;
+    const stream: SessionStream = { controller: track(), dropped: false };
+    sessionStreams.set(sessionId, stream);
+    const scope = `ACP session stream (${sessionId})`;
+    void (async () => {
+      let response: Response;
+      try {
+        response = await fetchFn(url, {
+          method: "GET",
+          headers: await headers({
+            accept: "text/event-stream",
+            [HEADER_CONNECTION_ID]: connectionId!,
+            [HEADER_SESSION_ID]: sessionId,
+          }),
+          credentials: options.credentials,
+          signal: stream.controller.signal,
+        });
+      } catch (err) {
+        release(stream.controller);
+        sessionStreamLost(sessionId, stream, `${scope} failed: ${errorText(err)}`);
+        return;
+      }
+      if (!response.ok || !response.body) {
+        const reason = `${scope} refused: ${await httpFailure(response)}`;
+        release(stream.controller);
+        if (UNAUTHORIZED.has(response.status)) shutDown(reason);
+        else sessionStreamLost(sessionId, stream, reason);
+        return;
+      }
+      try {
+        await readSseStream(response.body, (msg) => receive(msg, sessionId));
+        sessionStreamLost(sessionId, stream, `${scope} ended`);
+      } catch (err) {
+        sessionStreamLost(sessionId, stream, `${scope} failed: ${errorText(err)}`);
+      } finally {
+        release(stream.controller);
+      }
+    })();
   }
 
   /** `initialize` answered with a connection id: listen on the connection, then answer. */
@@ -567,72 +738,103 @@ export function createHttpSseTransport(
     } catch {
       result = undefined;
     }
+    if (closed) throw closedError();
     if (!isJsonObject(result)) {
       failRequest(message, "ACP initialize response was not a JSON-RPC message");
       shutDown("ACP initialize response was not a JSON-RPC message");
       return;
     }
+    let startReading: () => void;
     try {
-      await openStream();
+      startReading = await openConnectionStream();
     } catch (err) {
+      if (closed) throw err;
       failRequest(message, errorText(err));
       shutDown(errorText(err));
       return;
     }
-    receive(result as unknown as JsonRpcMessage);
+    mode = "streams";
+    // The answer first: what the stream brings comes after it.
+    receive(result as unknown as JsonRpcMessage, undefined);
+    startReading();
+  }
+
+  /** The session a client message belongs to (its POST carries that `Acp-Session-Id`). */
+  function sessionOf(message: JsonRpcMessage): string | undefined {
+    const m = message as unknown as Json;
+    if (typeof m.method !== "string") {
+      // An answer to an agent request: the session of the stream that brought it.
+      const key = idKey(m.id);
+      if (!key) return undefined;
+      const sessionId = agentRequestSessions.get(key);
+      agentRequestSessions.delete(key);
+      return sessionId;
+    }
+    if (m.method === "$/cancel_request" && isJsonObject(m.params)) {
+      const key = idKey(m.params.requestId);
+      return key ? pendingRequests.get(key)?.sessionId : undefined;
+    }
+    return sessionIdIn(m.params);
   }
 
   function sendConnected(message: JsonRpcMessage): Promise<void> {
+    const sessionId = sessionOf(message);
+    const m = message as unknown as Json;
+    const key = typeof m.method === "string" ? idKey(m.id) : undefined;
+    if (key) {
+      pendingRequests.set(key, {
+        id: m.id as JsonRpcId,
+        method: m.method as string,
+        ...(sessionId ? { sessionId } : {}),
+      });
+    }
     // One at a time: the server sees messages in the order the client wrote them (a
     // `session/cancel` after its prompt, a permission answer before the next request).
-    const next = postQueue.then(() => postConnected(message));
+    const next = postQueue.then(() => postConnected(message, sessionId, key));
     postQueue = next.catch(() => {});
     return next;
   }
 
-  async function postConnected(message: JsonRpcMessage): Promise<void> {
-    if (closed) throw new Error("ACP HTTP transport is closed");
-    const m = message as unknown as Json;
-    let sessionId: string | undefined;
-    if (typeof m.method === "string") {
-      sessionId = sessionIdIn(m.params);
-    } else {
-      const key = idKey(m.id);
-      if (key) {
-        sessionId = agentRequestSessions.get(key);
-        agentRequestSessions.delete(key);
-      }
-    }
-    if (sessionId) {
-      try {
-        await openSessionStream(sessionId);
-      } catch (err) {
-        if (failRequest(message, errorText(err))) return;
-        throw err;
-      }
-    }
+  async function postConnected(
+    message: JsonRpcMessage,
+    sessionId: string | undefined,
+    key: string | undefined,
+  ): Promise<void> {
+    if (closed) throw closedError();
+    // Failed while it waited (its session's stream was lost): not sent.
+    if (key && !pendingRequests.has(key)) return;
+    // Opened alongside, not awaited: the server keeps the stream's messages until it is read.
+    if (sessionId) ensureSessionStream(sessionId);
     const controller = track();
     try {
-      const response = await post(
-        message,
-        {
-          [HEADER_CONNECTION_ID]: connectionId!,
-          ...(sessionId ? { [HEADER_SESSION_ID]: sessionId } : {}),
-        },
-        controller.signal,
-      );
+      let response: Response;
+      try {
+        response = await post(
+          message,
+          {
+            [HEADER_CONNECTION_ID]: connectionId!,
+            ...(sessionId ? { [HEADER_SESSION_ID]: sessionId } : {}),
+          },
+          controller.signal,
+        );
+      } catch (err) {
+        if (key) pendingRequests.delete(key);
+        throw closed ? closedError() : err;
+      }
       if (response.ok) {
         await response.body?.cancel().catch(() => {});
         return;
       }
       const failure = await httpFailure(response);
       const answered = failRequest(message, failure, response.status);
-      if (CONNECTION_GONE.has(response.status)) {
+      // 404 / 410 for a session's message: the session is unknown, the connection may be
+      // fine (if it is gone, its stream ends).
+      if (UNAUTHORIZED.has(response.status) || (GONE.has(response.status) && !sessionId)) {
         shutDown(`ACP connection refused by the server: ${failure}`);
       }
       if (!answered) throw new Error(failure);
     } finally {
-      controllers.delete(controller);
+      release(controller);
     }
   }
 
@@ -641,9 +843,10 @@ export function createHttpSseTransport(
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), DELETE_TIMEOUT_MS);
     try {
+      const dynamicHeaders = options.getHeaders ? await options.getHeaders() : {};
       const response = await fetchFn(url, {
         method: "DELETE",
-        headers: await headers({ [HEADER_CONNECTION_ID]: connectionId }),
+        headers: { ...options.headers, ...dynamicHeaders, [HEADER_CONNECTION_ID]: connectionId },
         credentials: options.credentials,
         signal: timeout.signal,
       });
@@ -663,19 +866,23 @@ export function createHttpSseTransport(
     try {
       response = await post(message, {}, controller.signal);
     } catch (err) {
-      controllers.delete(controller);
-      throw err;
+      release(controller);
+      throw closed ? closedError() : err;
     }
     const id = response.ok ? response.headers.get(HEADER_CONNECTION_ID) : null;
     if (id) {
-      mode = "streams";
+      // Known before anything else, so a close() from here on deletes the connection.
       connectionId = id;
       try {
         await connect(message, response);
       } finally {
-        controllers.delete(controller);
+        release(controller);
       }
       return;
+    }
+    if (closed) {
+      release(controller);
+      throw closedError();
     }
     // A failure (a wrong key, say) decides nothing: `initialize` may be sent again.
     if (response.ok) mode = "replies";
@@ -688,9 +895,9 @@ export function createHttpSseTransport(
     },
     closed: closedPromise,
     async send(message) {
-      if (closed) throw new Error("ACP HTTP transport is closed");
+      if (closed) throw closedError();
       while (mode === "unknown" && firstPost) await firstPost.catch(() => {});
-      if (closed) throw new Error("ACP HTTP transport is closed");
+      if (closed) throw closedError();
       if (mode === "streams") return sendConnected(message);
       if (mode === "replies") return sendWithReply(message);
       const first = sendFirst(message);

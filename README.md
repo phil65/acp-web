@@ -33,7 +33,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Zero runtime dependencies in the core** — pure TypeScript/ESM (only the optional `acp-web/ui` entry imports `@pierre/words`); root entrypoint (`acp-web`) and `acp-web/byok` have zero `node:*` imports and require no `@types/node`.
 - **ACP v2-first `AcpClient`** — speaks `PROTOCOL_VERSION = 2` (`initialize` with `info`/`capabilities`, `session/new`, `session/resume`, `session/prompt`, `session/cancel`, `session/list`, `session/close`, `session/set_config_option`), tracks `client.agentCapabilities`, streams v2 `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call_update`, `tool_call_content_chunk`, `state_update`, `plan_update`, `usage_update` (a patch: `applyUsageUpdate`), `session_info_update`, `config_option_update`), and resolves `prompt()` on the turn's `idle` `state_update` (rejecting with `AcpError` on `stopReason: "error"`). `onNotification(method, params)` sees every agent notification (e.g. `auth/status_update` or `_`-extensions).
 - **Quota status (unstable ACP RFD)** — `client.quotaStatus()` (`quota/status`, gated on the agent's `capabilities.quota`), `client.quota` (the snapshot held: the last result or `quota/status_update`, in arrival order) and `onQuotaStatus(listener)`; `AcpSessionStore` fetches it after `initialize` and keeps it current as `quota`. The BYOK agent reports OpenRouter's credits, key limit, budgets and free-model requests, and turns OpenRouter's spent-limit errors into `QUOTA_EXCEEDED` (-32003).
-- **Transparent ACP v1 compatibility layer** — applied automatically inside `AcpClient` for every transport (`wrapV1CompatTransport`). Real v2 agents pass straight through untouched; v1 agents (`protocolVersion: 1`, or v1-shaped servers echoing `2` with `agentInfo`/`agentCapabilities` and no `info`) are translated in place (config options, models/modes, prompt lifecycle, `tool_call` → `tool_call_update`, v1 diffs, `plan` → `plan_update`, `session/request_permission` `toolCall` → `title` + `subject`, capability flags including `quota` and `auth.status`). Since the agent's version is unknown until it answers, `initialize` also carries v1's `clientCapabilities` and `clientInfo`, mapped from v2's `capabilities` and `info` (`toV1ClientCapabilities`: elicitation, prompt suggestions, `auth.terminal`; `fs` and `terminal` are `false`), so a v1 agent such as Antigravity asks its questions through `elicitation/create`; a v2 agent ignores them. A v1 `usage_update` (always `used` + `size`) is a full v2 patch and passes through.
+- **Transparent ACP v1 compatibility layer** — applied automatically inside `AcpClient` for every transport (`wrapV1CompatTransport`). Real v2 agents pass straight through untouched; v1 agents (`protocolVersion: 1`, or v1-shaped servers echoing `2` with `agentInfo`/`agentCapabilities` and no `info`) are translated in place (config options, models/modes, prompt lifecycle, `tool_call` → `tool_call_update`, v1 diffs, `plan` → `plan_update`, `session/request_permission` `toolCall` → `title` + `subject`, capability flags including `quota` and `auth.status`). Since the agent's version is unknown until it answers, `initialize` also carries v1's `clientCapabilities` and `clientInfo`, mapped from v2's `capabilities` and `info` (`toV1ClientCapabilities`: elicitation, prompt suggestions, `auth.terminal`; `fs` and `terminal` are `false`), so a v1 agent such as Antigravity asks its questions through `elicitation/create`; a v2 agent ignores them (as the spec requires), and one that rejects them as invalid params gets `initialize` again without them. A v1 `usage_update` (always `used` + `size`) is a full v2 patch and passes through.
 - **Spec MCP over ACP (`mcpServers` / `mcp/message`)** — pass client-side `McpHandlerLike` servers to `new AcpClient(transport, { mcpServers })`. Each gets a unique `serverId` and is automatically declared as `{ type: "acp", name, serverId }` on `session/new` and `session/resume` whenever the agent advertises `capabilities.session.mcp.acp` (or v1 `mcpCapabilities.acp`). Incoming `mcp/message` requests return `{ result }` or `{ error }` per `MessageMcpResponse`; incoming notifications are forwarded without replying.
 - **Capability-gated `systemPrompt` & `_meta` passthrough** — pass `systemPrompt` (a plain string wrapped as `{ mode: "append", content: [{ type: "text", text }] }`, or a full v2 `SystemPrompt`) to `newSession()` / `resumeSession()`; it is sent only when the agent advertises `capabilities.session.systemPrompt`. Pass `_meta` directly for agent-specific options such as Claude Code's `{ claudeCode: { options: { tools: [], strictMcpConfig: true } } }`.
 - **In-browser `ByokAcpAgent`** — speaks ACP v2 natively over an in-memory transport with native browser CORS adapters for **OpenRouter / OpenAI / Ollama**, **Anthropic** (`provider: "anthropic"`, using `anthropic-dangerous-direct-browser-access`), and **Google Gemini** (`provider: "gemini"`): SSE streaming, reasoning/thinking chunks, multi-step tool loops, vision attachments (automatically forwarding tool-returned PNGs to vision models), `AbortController` cancellation, `session/resume` with `replayFrom`, and optional `localStorage` persistence.
@@ -212,15 +212,24 @@ The transport follows ACP's [Streamable HTTP RFD](https://agentclientprotocol.co
 as the official SDK's `AcpServer` speaks it: `initialize` is answered in its POST with an
 `Acp-Connection-Id` header, which every later request carries; other POSTs get an empty 202 and
 their answers come on long-lived `GET` event streams, one for the connection and one per session
-(`Acp-Session-Id`), opened as soon as a session is created or before it is resumed. POSTs go out
-one at a time, in order. ACP cannot resume a dropped stream yet (no event ids; `Last-Event-ID` is
-deferred), so a stream that ends while the transport is open closes the transport with the
-reason (`onClose`), and the client's pending requests and turns reject instead of waiting
-forever: reconnect with a new transport and `resumeSession`. In a browser on another origin the
-server must expose the header (`Access-Control-Expose-Headers: Acp-Connection-Id`). A server
-that answers `initialize` without that header is spoken to the older way: every POST's replies
-come in its own response (JSON, or SSE events dispatched as they arrive), and an
-`Acp-Session-Id` / `Mcp-Session-Id` header it returns is sent back.
+(`Acp-Session-Id`), opened as soon as a session is created or with the first message for a
+resumed one. POSTs go out one at a time, in order, without waiting for a session's stream to
+open (the server keeps its messages until it is read). An agent request is answered on the
+session of the stream that brought it. ACP cannot resume a dropped stream yet (no event ids;
+`Last-Event-ID` is deferred), so what a lost stream costs depends on what it carried:
+
+- the connection's stream, or a session's while a turn runs in it: the transport closes with
+  the reason (`onClose`), and the client's pending requests and turns reject instead of waiting
+  forever; reconnect with a new transport and `resumeSession`;
+- an idle session's stream (ended, or refused with 404 for an unknown session): only that
+  session's pending requests fail, and its next message opens the stream again;
+- after `closeSession` the transport stops reading the session's stream itself.
+
+In a browser on another origin the server must expose the header
+(`Access-Control-Expose-Headers: Acp-Connection-Id`). A server that answers `initialize` without
+that header is spoken to the older way: every POST's replies come in its own response (JSON, or
+SSE events dispatched as they arrive; a request whose response holds no answer for it fails), and
+an `Acp-Session-Id` / `Mcp-Session-Id` header it returns is sent back.
 
 ### 4. Connect to a Local Stdio ACP Agent (v2 or v1, with optional `--mcp` injection)
 
