@@ -22,6 +22,8 @@ import {
   type QuotaStatusResponse,
   type ResumeSessionRequest,
   type ResumeSessionResponse,
+  type SessionOptionsRequest,
+  type SessionOptionsResponse,
   type SessionConfigOption,
   type SessionConfigSelectGroup,
   type SessionConfigSelectOption,
@@ -630,6 +632,53 @@ export class ByokAcpAgent {
     ];
   }
 
+  /**
+   * Sets one config option of a session. Returns what was set, `"refused"` for a value the
+   * option does not take now, or `"unknown"` for an option (or value type) the agent does not have.
+   */
+  #setConfigValue(
+    session: ByokSessionState,
+    entry: { configId?: unknown; type?: unknown; value?: unknown },
+  ): "model" | "effort" | "refused" | "unknown" {
+    const value = entry.value;
+    if (entry.type !== "id" || typeof value !== "string") return "unknown";
+    if (entry.configId === "effort") {
+      const efforts = this.#effortsOf(session.model);
+      if (value !== "default" && !efforts?.includes(value)) return "refused";
+      session.effort = value === "default" ? undefined : value;
+      return "effort";
+    }
+    if (entry.configId === "model") {
+      session.model = value;
+      // An effort the new model doesn't take goes back to the model's default (only when its
+      // levels are known: before the list arrives the pick is kept, and sent once they are).
+      const efforts = this.#effortsOf(session.model);
+      if (session.effort && efforts && !efforts.includes(session.effort)) {
+        session.effort = undefined;
+      }
+      return "model";
+    }
+    return "unknown";
+  }
+
+  /**
+   * The initial `configOptions` of a session setup request. An entry that is no object with a
+   * `configId`, or a second entry for the same option, fails the request with `-32602`.
+   */
+  #initialConfigOptions(raw: unknown): { configId: string; type?: unknown; value?: unknown }[] {
+    if (raw === undefined || raw === null) return [];
+    const invalid = (message: string) => Object.assign(new Error(message), { code: -32602 });
+    if (!Array.isArray(raw)) throw invalid("configOptions must be an array");
+    const seen = new Set<string>();
+    return raw.map((entry: unknown) => {
+      const configId = (entry as { configId?: unknown } | null)?.configId;
+      if (typeof configId !== "string") throw invalid("A configOptions entry needs a configId");
+      if (seen.has(configId)) throw invalid(`Two initial values for config option "${configId}"`);
+      seen.add(configId);
+      return entry as { configId: string; type?: unknown; value?: unknown };
+    });
+  }
+
   /** The model's info from the provider's list or `availableModels`. */
   #modelInfo(modelId: string): ModelInfo | undefined {
     return (
@@ -805,6 +854,7 @@ export class ByokAcpAgent {
                   override: {},
                 },
               },
+              options: {},
             },
             ...(this.#quotaSource ? { quota: {} } : {}),
           },
@@ -831,15 +881,7 @@ export class ByokAcpAgent {
           typeof globalThis.crypto?.randomUUID === "function"
             ? `byok_${globalThis.crypto.randomUUID()}`
             : `byok_${Date.now()}_${this.#sessionCounter++}`;
-        const initialModelOpt = Array.isArray(p.configOptions)
-          ? p.configOptions.find(
-              (o) => o.configId === "model" && o.type === "id" && typeof o.value === "string",
-            )
-          : undefined;
-        const model =
-          initialModelOpt && initialModelOpt.type === "id"
-            ? initialModelOpt.value
-            : this.#defaultModel;
+        const initial = this.#initialConfigOptions(p.configOptions);
         const systemPrompt = resolveSessionSystemPrompt(this.#defaultSystemPrompt, p.systemPrompt);
         const messages: OpenAiChatMessage[] = [];
         if (systemPrompt) {
@@ -848,7 +890,7 @@ export class ByokAcpAgent {
         const session: ByokSessionState = {
           sessionId,
           cwd: typeof p.cwd === "string" && p.cwd ? p.cwd : "/",
-          model,
+          model: this.#defaultModel,
           systemPrompt,
           messages,
           updatedAt: new Date().toISOString(),
@@ -856,6 +898,8 @@ export class ByokAcpAgent {
           steers: [],
           queued: [],
         };
+        // In order; an option or value the agent does not have is ignored.
+        for (const entry of initial) this.#setConfigValue(session, entry);
         this.#sessions.set(sessionId, session);
         this.#persistSessions();
 
@@ -880,6 +924,7 @@ export class ByokAcpAgent {
             data: { sessionId: p.sessionId },
           });
         }
+        const initial = this.#initialConfigOptions(p.configOptions);
         if (p.systemPrompt !== undefined && p.systemPrompt !== null) {
           const resolved = resolveSessionSystemPrompt(this.#defaultSystemPrompt, p.systemPrompt);
           session.systemPrompt = resolved;
@@ -922,11 +967,47 @@ export class ByokAcpAgent {
           sessionUpdate: "state_update",
           state: session.activeController ? "running" : "idle",
         });
+        let changed = false;
+        for (const entry of initial) {
+          const set = this.#setConfigValue(session, entry);
+          if (set === "model" || set === "effort") changed = true;
+        }
+        if (changed) {
+          session.updatedAt = new Date().toISOString();
+          this.#persistSessions();
+        }
         this.#openSessions.add(session.sessionId);
         this.#emitUsageUpdate(session);
         const res: ResumeSessionResponse = {
           configOptions: this.#buildConfigOptions(session),
         };
+        return res;
+      }
+
+      case "session/options": {
+        const p = params as unknown as SessionOptionsRequest;
+        let session: ByokSessionState | undefined;
+        if (p.sessionId !== undefined && p.sessionId !== null) {
+          session = this.#sessions.get(p.sessionId);
+          if (!session) {
+            throw Object.assign(new Error(`Unknown session "${p.sessionId}"`), {
+              code: -32002,
+              data: { sessionId: p.sessionId },
+            });
+          }
+        }
+        // A session yet to start: the default model, nothing stored and nothing sent.
+        session ??= {
+          sessionId: "",
+          cwd: typeof p.cwd === "string" && p.cwd ? p.cwd : "/",
+          model: this.#defaultModel,
+          messages: [],
+          updatedAt: "",
+          busy: false,
+          steers: [],
+          queued: [],
+        };
+        const res: SessionOptionsResponse = { configOptions: this.#buildConfigOptions(session) };
         return res;
       }
 
@@ -955,28 +1036,14 @@ export class ByokAcpAgent {
             data: { sessionId: p.sessionId },
           });
         }
-        const isModel = p.configId === "model" && p.type === "id" && typeof p.value === "string";
-        const isEffort = p.configId === "effort" && p.type === "id" && typeof p.value === "string";
-        if (isEffort) {
-          const efforts = this.#effortsOf(session.model);
-          if (p.value !== "default" && !efforts?.includes(p.value as string)) {
-            throw Object.assign(new Error(`Effort "${String(p.value)}" is not offered for ${session.model}`), {
-              code: -32602,
-            });
-          }
-          session.effort = p.value === "default" ? undefined : (p.value as string);
+        const set = this.#setConfigValue(session, p);
+        if (set === "refused") {
+          throw Object.assign(new Error(`Effort "${String(p.value)}" is not offered for ${session.model}`), {
+            code: -32602,
+          });
         }
-        if (isModel) {
-          session.model = p.value as string;
-          // An effort the new model doesn't take goes back to the model's default (only when its
-          // levels are known: before the list arrives the pick is kept, and sent once they are).
-          const efforts = this.#effortsOf(session.model);
-          if (session.effort && efforts && !efforts.includes(session.effort)) {
-            session.effort = undefined;
-          }
-        }
-        if (isModel || isEffort) {
-          if (isModel) this.#emitUsageUpdate(session);
+        if (set === "model" || set === "effort") {
+          if (set === "model") this.#emitUsageUpdate(session);
           session.updatedAt = new Date().toISOString();
           const configOptions = this.#buildConfigOptions(session);
           this.#persistSessions();

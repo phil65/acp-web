@@ -33,6 +33,7 @@ type InFlightRequest =
   | { kind: "session_new" }
   | { kind: "session_resume"; sessionId: string }
   | { kind: "session_fork" }
+  | { kind: "session_options" }
   | {
       kind: "set_config_option";
       sessionId: string;
@@ -499,6 +500,22 @@ function rewriteSessionSetupParamsForV1(
     });
   }
 
+  if (Array.isArray(out.configOptions)) {
+    // Initial values: v1 has no `type: "id"` (a value ID has no `type`), and the options made up
+    // here from v1's `models` / `modes` are unknown to the agent.
+    out.configOptions = out.configOptions
+      .filter(
+        (entry) =>
+          !isRecord(entry) ||
+          (entry.configId !== V1_MODEL_CONFIG_ID && entry.configId !== V1_MODE_CONFIG_ID),
+      )
+      .map((entry) => {
+        if (!isRecord(entry) || entry.type !== "id") return entry;
+        const { type: _type, ...rest } = entry;
+        return rest;
+      });
+  }
+
   if (isRecord(out.systemPrompt) && !nativeSystemPrompt) {
     const { systemPrompt, ...rest } = out;
     out = rest;
@@ -773,6 +790,21 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           result: {
             ...(req.kind !== "session_resume" ? { sessionId } : {}),
             configOptions,
+            ...(availableCommands ? { availableCommands } : {}),
+            ...(isRecord(result._meta) ? { _meta: result._meta } : {}),
+          },
+        });
+        return;
+      }
+
+      if (req.kind === "session_options") {
+        // Same shapes as a setup response (`id` -> `configId`, `modes` as a select option).
+        const availableCommands = normalizeAvailableCommands(result.availableCommands);
+        enqueueToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            configOptions: normalizeSessionConfigOptions(result),
             ...(availableCommands ? { availableCommands } : {}),
             ...(isRecord(result._meta) ? { _meta: result._meta } : {}),
           },
@@ -1069,6 +1101,13 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
               antigravitySystemPrompt,
             ),
           } as unknown as JsonRpcMessage);
+          return;
+        }
+
+        if (method === "session/options") {
+          // The request has the same shape in v1; only its result is translated.
+          inFlight.set(msg.id!, { kind: "session_options" });
+          await inner.send(rawMessage);
           return;
         }
 

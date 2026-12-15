@@ -35,6 +35,8 @@ import {
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type ResumeSessionResponse,
+  type SessionConfigOption,
+  type SessionOptionsResponse,
   type SessionUpdate,
   type SessionUpdateNotification,
   type SetSessionConfigOptionResponse,
@@ -87,7 +89,23 @@ export interface NewSessionOptions {
    * Only sent when the agent advertises `capabilities.session.systemPrompt`.
    */
   systemPrompt?: string | SystemPrompt | null;
+  /**
+   * Values for the session's config options (model, mode, ...), applied in order. Sent with the
+   * request when the agent advertises `capabilities.session.options`; for other agents each
+   * entry becomes one `session/set_config_option` after setup. Either way an entry the agent
+   * does not know or accept is ignored: the response's `configOptions` say what the session has.
+   */
   configOptions?: InitialSessionConfigOption[];
+  _meta?: Meta | null;
+}
+
+/** What to ask `session/options` about (`AcpClient.sessionOptions`). */
+export interface SessionOptionsQuery {
+  /** Working directory the session would use. Must be an absolute path (defaults to `"/"`). */
+  cwd?: string;
+  additionalDirectories?: string[];
+  /** An existing session to ask about (what resuming it would return); omit for a new session. */
+  sessionId?: string;
   _meta?: Meta | null;
 }
 
@@ -104,6 +122,7 @@ export interface ResumeSessionOptions {
    * Only sent when the agent advertises `capabilities.session.systemPrompt`.
    */
   systemPrompt?: string | SystemPrompt | null;
+  /** Values for the session's config options; handled as on `NewSessionOptions.configOptions`. */
   configOptions?: InitialSessionConfigOption[];
   _meta?: Meta | null;
 }
@@ -333,6 +352,14 @@ export class AcpClient {
     const caps = this.#initializeResponse?.capabilities?.session?.prompt?.delivery;
     if (!caps) return [];
     return (["steer", "queue"] as const).filter((d) => caps[d] != null);
+  }
+
+  /**
+   * Whether the agent advertised `capabilities.session.options`: it answers `session/options`
+   * and takes initial `configOptions` with session setup. `false` before `initialize()`.
+   */
+  get supportsSessionOptions(): boolean {
+    return this.#initializeResponse?.capabilities?.session?.options != null;
   }
 
   /**
@@ -645,6 +672,52 @@ export class AcpClient {
     return prompt;
   }
 
+  /**
+   * Splits initial config option values by how they reach the agent: with the setup request
+   * (`send`) when it advertises `capabilities.session.options`, else one by one afterwards
+   * (`after`). Two entries for one option are an error either way, as the agent would answer.
+   */
+  #initialConfigOptions(entries: InitialSessionConfigOption[] | undefined): {
+    send?: InitialSessionConfigOption[];
+    after: InitialSessionConfigOption[];
+  } {
+    if (entries === undefined) return { after: [] };
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      if (seen.has(entry.configId)) {
+        throw new AcpError(-32602, `Two initial values for config option "${entry.configId}"`);
+      }
+      seen.add(entry.configId);
+    }
+    return this.supportsSessionOptions ? { send: entries, after: [] } : { after: entries };
+  }
+
+  /**
+   * For an agent without `capabilities.session.options`: sets the initial values with
+   * `session/set_config_option`, in order, and returns `response` with the options the session
+   * has after that. A value the agent refuses is skipped, as it would be in a setup request.
+   */
+  async #applyConfigOptions<T extends { configOptions?: SessionConfigOption[] }>(
+    sessionId: string,
+    response: T,
+    entries: InitialSessionConfigOption[],
+  ): Promise<T> {
+    let configOptions = response.configOptions;
+    for (const entry of entries) {
+      try {
+        const res = await this.request<SetSessionConfigOptionResponse>("session/set_config_option", {
+          sessionId,
+          ...entry,
+        });
+        if (Array.isArray(res?.configOptions)) configOptions = res.configOptions;
+      } catch (err) {
+        // Invalid params: an option or value the agent does not have. Method not found: no options.
+        if (!(err instanceof AcpError) || (err.code !== -32602 && err.code !== -32601)) throw err;
+      }
+    }
+    return configOptions === response.configOptions ? response : { ...response, configOptions };
+  }
+
   /** Performs the ACP v2 `initialize` handshake and caches the agent's response/capabilities. */
   async initialize(): Promise<InitializeResponse> {
     const res = await this.request<InitializeResponse>("initialize", {
@@ -664,16 +737,18 @@ export class AcpClient {
     }
     const mcpServers = this.#buildMcpServers(options.mcpServers);
     const systemPrompt = this.#buildSystemPrompt(options.systemPrompt);
-    return this.request<NewSessionResponse>("session/new", {
+    const initial = this.#initialConfigOptions(options.configOptions);
+    const res = await this.request<NewSessionResponse>("session/new", {
       cwd,
       mcpServers,
       ...(options.additionalDirectories !== undefined
         ? { additionalDirectories: options.additionalDirectories }
         : {}),
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
-      ...(options.configOptions !== undefined ? { configOptions: options.configOptions } : {}),
+      ...(initial.send !== undefined ? { configOptions: initial.send } : {}),
       ...(options._meta !== undefined ? { _meta: options._meta } : {}),
     });
+    return this.#applyConfigOptions(res.sessionId, res, initial.after);
   }
 
   /** Resumes an existing ACP session (`session/resume`). */
@@ -684,7 +759,8 @@ export class AcpClient {
     }
     const mcpServers = this.#buildMcpServers(options.mcpServers);
     const systemPrompt = this.#buildSystemPrompt(options.systemPrompt);
-    return this.request<ResumeSessionResponse>("session/resume", {
+    const initial = this.#initialConfigOptions(options.configOptions);
+    const res = await this.request<ResumeSessionResponse>("session/resume", {
       sessionId: options.sessionId,
       cwd,
       mcpServers,
@@ -693,8 +769,34 @@ export class AcpClient {
         : {}),
       ...(options.replayFrom !== undefined ? { replayFrom: options.replayFrom } : {}),
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
-      ...(options.configOptions !== undefined ? { configOptions: options.configOptions } : {}),
+      ...(initial.send !== undefined ? { configOptions: initial.send } : {}),
       ...(options._meta !== undefined ? { _meta: options._meta } : {}),
+    });
+    return this.#applyConfigOptions(options.sessionId, res, initial.after);
+  }
+
+  /**
+   * Asks which config options (and commands) a session would start with, without creating or
+   * resuming one (`session/options`): for a model or mode picker shown before the first prompt.
+   * With `sessionId`: what resuming that session would return. The result is a snapshot; the
+   * options a session really has are in its setup response. Rejects locally with `AcpError`
+   * `-32601` when the agent did not advertise `capabilities.session.options` (nothing is sent).
+   */
+  sessionOptions(query: SessionOptionsQuery = {}): Promise<SessionOptionsResponse> {
+    if (!this.supportsSessionOptions) {
+      return Promise.reject(new AcpError(-32601, "The agent does not advertise session options"));
+    }
+    const cwd = query.cwd ?? "/";
+    if (!isAbsolutePath(cwd)) {
+      return Promise.reject(new AcpError(-32602, `Session cwd must be an absolute path: "${cwd}"`));
+    }
+    return this.request<SessionOptionsResponse>("session/options", {
+      cwd,
+      ...(query.additionalDirectories !== undefined
+        ? { additionalDirectories: query.additionalDirectories }
+        : {}),
+      ...(query.sessionId !== undefined ? { sessionId: query.sessionId } : {}),
+      ...(query._meta !== undefined ? { _meta: query._meta } : {}),
     });
   }
 

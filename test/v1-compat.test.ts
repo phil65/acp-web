@@ -27,6 +27,8 @@ interface V1MockOptions {
   quota?: boolean;
   /** Emulate native v1 configOptions (using `id` instead of `configId`). */
   nativeConfigOptions?: boolean;
+  /** Advertise `sessionCapabilities.options` and answer `session/options`. */
+  sessionOptions?: boolean;
   onPrompt?: (
     params: RpcMsg,
     notify: (method: string, params: RpcMsg) => void,
@@ -38,6 +40,7 @@ interface V1MockLog {
   methods: string[];
   news: RpcMsg[];
   resumes: RpcMsg[];
+  options: RpcMsg[];
   setConfigOptions: RpcMsg[];
   setModels: RpcMsg[];
   setModes: RpcMsg[];
@@ -52,6 +55,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
     methods: [],
     news: [],
     resumes: [],
+    options: [],
     setConfigOptions: [],
     setModels: [],
     setModes: [],
@@ -154,6 +158,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
               sessionCapabilities: {
                 ...(opts.supportsClose ? { close: {} } : {}),
                 ...(opts.nativeSystemPrompt ? { systemPrompt: {} } : {}),
+                ...(opts.sessionOptions ? { options: {} } : {}),
               },
               ...(opts.quota ? { quota: {}, auth: { status: {}, logout: {} } } : {}),
               ...(opts.antigravitySystemPrompt
@@ -192,6 +197,26 @@ function createV1Agent(opts: V1MockOptions = {}) {
                     { modelId: "claude-opus-5-5", name: "Claude Opus 5.5" },
                   ],
                 },
+                modes: {
+                  currentModeId: currentMode,
+                  availableModes: [
+                    { id: "default", name: "Default" },
+                    { id: "plan", name: "Plan" },
+                  ],
+                },
+              },
+        });
+        return;
+      }
+
+      if (method === "session/options" && opts.sessionOptions) {
+        log.options.push(params);
+        emit({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: opts.nativeConfigOptions
+            ? { configOptions: makeNativeConfigOptions() }
+            : {
                 modes: {
                   currentModeId: currentMode,
                   availableModes: [
@@ -420,6 +445,80 @@ describe("ACP v1 compatibility transport", () => {
     // session/close short-circuited because agent didn't advertise close
     await client.closeSession(session.sessionId);
     expect(log.closes).toHaveLength(0);
+  });
+
+  test("session/options: v1 config options and modes come back in v2's shape", async () => {
+    const native = createV1Agent({ nativeConfigOptions: true, sessionOptions: true });
+    using client = new AcpClient(native.clientTransport);
+    await client.initialize();
+    expect(client.supportsSessionOptions).toBe(true);
+
+    const options = await client.sessionOptions({ cwd: "/work", sessionId: "v1-sess-1" });
+    expect(native.log.options).toEqual([{ cwd: "/work", sessionId: "v1-sess-1" }]);
+    expect(options.configOptions?.map((o) => o.configId)).toEqual(["model", "thought_level", "mode"]);
+    expect(native.log.methods).not.toContain("session/new");
+
+    const legacy = createV1Agent({ sessionOptions: true });
+    using legacyClient = new AcpClient(legacy.clientTransport);
+    await legacyClient.initialize();
+    const fromModes = await legacyClient.sessionOptions();
+    expect(legacy.log.options).toEqual([{ cwd: "/" }]);
+    expect(fromModes.configOptions).toHaveLength(1);
+    expect(fromModes.configOptions?.[0]).toMatchObject({
+      configId: "__v1_mode__",
+      category: "mode",
+      currentValue: "default",
+    });
+  });
+
+  test("initial configOptions for a v1 agent with the capability: no `type: \"id\"`, no made-up options", async () => {
+    const { clientTransport, log } = createV1Agent({ nativeConfigOptions: true, sessionOptions: true });
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+
+    await client.newSession({
+      cwd: "/work",
+      configOptions: [
+        { configId: "model", type: "id", value: "claude-opus-5-5" },
+        { configId: "__v1_mode__", type: "id", value: "plan" },
+        { configId: "fast", type: "boolean", value: true },
+      ],
+    });
+    expect(log.news[0]?.configOptions).toEqual([
+      { configId: "model", value: "claude-opus-5-5" },
+      { configId: "fast", type: "boolean", value: true },
+    ]);
+    expect(log.setConfigOptions).toHaveLength(0);
+
+    await client.resumeSession({
+      sessionId: "v1-sess-1",
+      cwd: "/work",
+      configOptions: [{ configId: "mode", type: "id", value: "plan" }],
+    });
+    expect(log.resumes[0]?.configOptions).toEqual([{ configId: "mode", value: "plan" }]);
+  });
+
+  test("initial configOptions for a v1 agent without the capability are set one by one", async () => {
+    const { clientTransport, log } = createV1Agent(); // v1 `models` / `modes`, no `options`
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    expect(client.supportsSessionOptions).toBe(false);
+    await expect(client.sessionOptions()).rejects.toMatchObject({ code: -32601 });
+    expect(log.methods).not.toContain("session/options");
+
+    const session = await client.newSession({
+      configOptions: [
+        { configId: "__v1_model__", type: "id", value: "claude-opus-5-5" },
+        { configId: "__v1_mode__", type: "id", value: "plan" },
+      ],
+    });
+    expect(log.news[0]).not.toHaveProperty("configOptions");
+    expect(log.setModels).toEqual([{ sessionId: "v1-sess-1", modelId: "claude-opus-5-5" }]);
+    expect(log.setModes).toEqual([{ sessionId: "v1-sess-1", modeId: "plan" }]);
+    const current = Object.fromEntries(
+      (session.configOptions ?? []).map((o) => [o.configId, o.currentValue]),
+    );
+    expect(current).toEqual({ __v1_model__: "claude-opus-5-5", __v1_mode__: "plan" });
   });
 
   test("runs a complete v1 turn: chunks, plan, tool_call + diff, permission, current_mode_update, antigravity systemPrompt, and MCP over ACP", async () => {

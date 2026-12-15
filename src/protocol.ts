@@ -450,6 +450,25 @@ export interface ResumeSessionResponse {
   _meta?: Meta | null;
 }
 
+/**
+ * Parameters of `session/options` (needs `capabilities.session.options`): asks which config
+ * options a session would start with, without creating or resuming one.
+ */
+export interface SessionOptionsRequest {
+  cwd: string;
+  additionalDirectories?: string[];
+  /** An existing session to ask about; omitted or `null` means a new session. */
+  sessionId?: string | null;
+  _meta?: Meta | null;
+}
+
+/** Result of `session/options`: a snapshot; what a session really has is in its setup response. */
+export interface SessionOptionsResponse {
+  configOptions?: SessionConfigOption[];
+  availableCommands?: AvailableCommand[];
+  _meta?: Meta | null;
+}
+
 export interface CloseSessionRequest {
   sessionId: string;
   _meta?: Meta | null;

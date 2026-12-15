@@ -2187,3 +2187,205 @@ describe("prompt delivery review fixes", () => {
     expect(bodies[1]!.messages[2]!.content.length).toBe(3); // tool_result, "one", "two"
   });
 });
+
+describe("Session options (`session/options`, initial `configOptions`)", () => {
+  type Rpc = Record<string, unknown>;
+
+  /** A v2 agent with a `model` option that logs what it gets; `options`: advertise the capability. */
+  function createOptionsAgent(opts: { options: boolean }) {
+    const [clientTransport, agentTransport] = createMemoryTransportPair();
+    const seen: { method: string; params: Rpc }[] = [];
+    let model = "m1";
+    const configOptions = () => [
+      {
+        configId: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: model,
+        options: [
+          { value: "m1", name: "M1" },
+          { value: "m2", name: "M2" },
+        ],
+      },
+    ];
+    const apply = (entries: unknown) => {
+      for (const entry of (entries ?? []) as Rpc[]) {
+        if (entry.configId === "model" && (entry.value === "m1" || entry.value === "m2")) model = entry.value;
+      }
+    };
+    agentTransport.onMessage((raw) => {
+      const msg = raw as unknown as { id?: number; method?: string; params?: Rpc };
+      if (msg.id === undefined || !msg.method) return;
+      const params = msg.params ?? {};
+      seen.push({ method: msg.method, params });
+      const reply = (result: unknown) =>
+        void agentTransport.send({ jsonrpc: "2.0", id: msg.id!, result } as JsonRpcMessage);
+      const fail = (code: number, message: string) =>
+        void agentTransport.send({ jsonrpc: "2.0", id: msg.id!, error: { code, message } } as JsonRpcMessage);
+      switch (msg.method) {
+        case "initialize":
+          return reply({
+            protocolVersion: 2,
+            info: { name: "options-agent", version: "1.0.0" },
+            capabilities: { session: opts.options ? { options: {} } : {} },
+          });
+        case "session/options":
+          return reply({ configOptions: configOptions(), availableCommands: [] });
+        case "session/new":
+          apply(params.configOptions);
+          return reply({ sessionId: "s1", configOptions: configOptions() });
+        case "session/resume":
+          apply(params.configOptions);
+          return reply({ configOptions: configOptions() });
+        case "session/set_config_option":
+          if (params.configId !== "model") return fail(-32602, `Unknown option "${String(params.configId)}"`);
+          if (params.value === "broken") return fail(-32603, "Internal error");
+          apply([params]);
+          return reply({ configOptions: configOptions() });
+        default:
+          return fail(-32601, `Method not found: ${msg.method}`);
+      }
+    });
+    const sent = (method: string) => seen.filter((s) => s.method === method).map((s) => s.params);
+    return { clientTransport, sent };
+  }
+
+  test("an agent with the capability: session/options is asked, initial values go with the setup request", async () => {
+    const { clientTransport, sent } = createOptionsAgent({ options: true });
+    using client = new AcpClient(clientTransport);
+    expect(client.supportsSessionOptions).toBe(false); // before initialize
+    await client.initialize();
+    expect(client.supportsSessionOptions).toBe(true);
+
+    const options = await client.sessionOptions({ cwd: "/work", additionalDirectories: ["/lib"] });
+    expect(sent("session/options")).toEqual([{ cwd: "/work", additionalDirectories: ["/lib"] }]);
+    expect(options.configOptions?.[0]?.currentValue).toBe("m1");
+    expect(sent("session/new")).toHaveLength(0);
+
+    await client.sessionOptions({ sessionId: "s1" });
+    expect(sent("session/options")[1]).toEqual({ cwd: "/", sessionId: "s1" });
+    await expect(client.sessionOptions({ cwd: "relative" })).rejects.toMatchObject({ code: -32602 });
+
+    const entry = { configId: "model", type: "id", value: "m2" } as const;
+    const session = await client.newSession({ cwd: "/work", configOptions: [entry] });
+    expect(sent("session/new")[0]?.configOptions).toEqual([entry]);
+    expect(session.configOptions?.[0]?.currentValue).toBe("m2");
+
+    const back = { configId: "model", type: "id", value: "m1" } as const;
+    const resumed = await client.resumeSession({ sessionId: "s1", cwd: "/work", configOptions: [back] });
+    expect(sent("session/resume")[0]?.configOptions).toEqual([back]);
+    expect(resumed.configOptions?.[0]?.currentValue).toBe("m1");
+    expect(sent("session/set_config_option")).toHaveLength(0);
+  });
+
+  test("an agent without the capability: nothing is sent with setup, the values are set one by one", async () => {
+    const { clientTransport, sent } = createOptionsAgent({ options: false });
+    using client = new AcpClient(clientTransport);
+    await client.initialize();
+    expect(client.supportsSessionOptions).toBe(false);
+    await expect(client.sessionOptions()).rejects.toMatchObject({ code: -32601 });
+    expect(sent("session/options")).toHaveLength(0);
+
+    const session = await client.newSession({
+      cwd: "/work",
+      configOptions: [
+        { configId: "nope", type: "id", value: "x" }, // refused (-32602): skipped
+        { configId: "model", type: "id", value: "m2", _meta: { why: "test" } },
+      ],
+    });
+    expect(sent("session/new")[0]).not.toHaveProperty("configOptions");
+    expect(sent("session/set_config_option")).toEqual([
+      { sessionId: "s1", configId: "nope", type: "id", value: "x" },
+      { sessionId: "s1", configId: "model", type: "id", value: "m2", _meta: { why: "test" } },
+    ]);
+    expect(session.sessionId).toBe("s1");
+    expect(session.configOptions?.[0]?.currentValue).toBe("m2");
+
+    const resumed = await client.resumeSession({
+      sessionId: "s1",
+      cwd: "/work",
+      configOptions: [{ configId: "model", type: "id", value: "m1" }],
+    });
+    expect(sent("session/resume")[0]).not.toHaveProperty("configOptions");
+    expect(resumed.configOptions?.[0]?.currentValue).toBe("m1");
+
+    // No entries: nothing but the setup request. Another failure than a refused value is not hidden.
+    const before = sent("session/set_config_option").length;
+    await client.newSession({ cwd: "/work", configOptions: [] });
+    await client.newSession({ cwd: "/work" });
+    expect(sent("session/set_config_option")).toHaveLength(before);
+    await expect(
+      client.newSession({ cwd: "/work", configOptions: [{ configId: "model", type: "id", value: "broken" }] }),
+    ).rejects.toMatchObject({ code: -32603 });
+  });
+
+  test("two initial values for one option are refused before anything is sent", async () => {
+    for (const options of [true, false]) {
+      const { clientTransport, sent } = createOptionsAgent({ options });
+      using client = new AcpClient(clientTransport);
+      await client.initialize();
+      const twice = [
+        { configId: "model", type: "id", value: "m1" },
+        { configId: "model", type: "id", value: "m2" },
+      ] as const;
+      await expect(client.newSession({ configOptions: [...twice] })).rejects.toMatchObject({ code: -32602 });
+      await expect(
+        client.resumeSession({ sessionId: "s1", configOptions: [...twice] }),
+      ).rejects.toMatchObject({ code: -32602 });
+      expect(sent("session/new")).toHaveLength(0);
+      expect(sent("session/resume")).toHaveLength(0);
+    }
+  });
+
+  test("the BYOK agent advertises the capability, answers session/options and takes initial values", async () => {
+    const transport = createByokTransport({
+      discoverModels: false,
+      apiKey: "test-key",
+      model: "model-a",
+      availableModels: [{ id: "model-a" }, { id: "model-b" }],
+      fetch: async () => makeSseResponse(["[DONE]"]),
+    });
+    using client = new AcpClient(transport);
+    const updates: SessionUpdate[] = [];
+    client.onUpdate((notification) => updates.push(notification.update));
+    const init = await client.initialize();
+    expect(init.capabilities?.session?.options).toEqual({});
+
+    const fresh = await client.sessionOptions();
+    expect(fresh.configOptions?.[0]).toMatchObject({ configId: "model", currentValue: "model-a" });
+    expect((await client.listSessions()).sessions).toHaveLength(0); // no session was made
+
+    const session = await client.newSession({
+      configOptions: [
+        { configId: "unknown", type: "id", value: "x" }, // ignored
+        { configId: "model", type: "id", value: "model-b" },
+      ],
+    });
+    expect(session.configOptions?.[0]?.currentValue).toBe("model-b");
+    const forSession = await client.sessionOptions({ sessionId: session.sessionId });
+    expect(forSession.configOptions?.[0]?.currentValue).toBe("model-b");
+
+    const resumed = await client.resumeSession({
+      sessionId: session.sessionId,
+      configOptions: [{ configId: "model", type: "id", value: "model-a" }],
+    });
+    expect(resumed.configOptions?.[0]?.currentValue).toBe("model-a");
+    // Initial values are reported in the responses, not as `config_option_update`s.
+    expect(updates.some((u) => u.sessionUpdate === "config_option_update")).toBe(false);
+
+    await expect(client.sessionOptions({ sessionId: "missing" })).rejects.toMatchObject({ code: -32002 });
+    // Past the client's own check: the agent refuses malformed and repeated entries itself.
+    const twice = [
+      { configId: "model", type: "id", value: "model-a" },
+      { configId: "model", type: "id", value: "model-b" },
+    ];
+    await expect(client.request("session/new", { cwd: "/", configOptions: twice })).rejects.toMatchObject({
+      code: -32602,
+    });
+    await expect(
+      client.request("session/resume", { sessionId: session.sessionId, cwd: "/", configOptions: [{}] }),
+    ).rejects.toMatchObject({ code: -32602 });
+    expect((await client.listSessions()).sessions).toHaveLength(1);
+  });
+});
