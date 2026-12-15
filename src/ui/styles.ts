@@ -317,6 +317,9 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 .attach { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap; }
 .attach input { accent-color: var(--_accent); margin: 0; }
 .usage { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-page { color: inherit; text-decoration: none; margin-left: -6px; }
+.usage-page:hover { color: var(--_accent); }
+.usage-page[hidden] { display: none; }
 .composer-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
 .lightbox {

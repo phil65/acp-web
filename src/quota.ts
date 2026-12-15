@@ -46,6 +46,24 @@ function percent(used: number, limit: number): number | undefined {
   return limit > 0 ? Math.round((used / limit) * 10000) / 100 : undefined;
 }
 
+/**
+ * A quota pool's usage page (`url`), if it is safe to offer as a link: `http(s)` with a host.
+ * Anything else (`javascript:`, `file:`, relative, unparseable) is `undefined`.
+ */
+export function quotaPoolUrl(pool: Pick<QuotaPool, "url">): string | undefined {
+  if (typeof pool.url !== "string" || !pool.url) return undefined;
+  try {
+    const url = new URL(pool.url);
+    return (url.protocol === "https:" || url.protocol === "http:") && url.hostname ? pool.url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** OpenRouter's pages for the pools `parseOpenRouterQuota` builds. */
+const OPENROUTER_CREDITS_URL = "https://openrouter.ai/settings/credits";
+const OPENROUTER_KEYS_URL = "https://openrouter.ai/settings/keys";
+
 /** Whether `baseUrl` is OpenRouter's API (the only one with a quota endpoint for an API key). */
 export function isOpenRouterUrl(baseUrl: string): boolean {
   try {
@@ -143,7 +161,13 @@ export function parseOpenRouterQuota(key: unknown, credits?: unknown, now: numbe
     meter.unit = "USD";
     // A balance at or below zero gets 402s, even for free models.
     if (remaining !== undefined && remaining <= 0) meter.status = "exceeded";
-    pools.push({ poolId: "credits", label: "Credits", state: poolState([meter]), meters: [meter] });
+    pools.push({
+      poolId: "credits",
+      label: "Credits",
+      state: poolState([meter]),
+      url: OPENROUTER_CREDITS_URL,
+      meters: [meter],
+    });
   }
 
   const budgetPools = new Map<string, QuotaPool>();
@@ -152,7 +176,7 @@ export function parseOpenRouterQuota(key: unknown, credits?: unknown, now: numbe
     const scope = str(b.scope) ?? "budget";
     let pool = budgetPools.get(scope);
     if (!pool) {
-      pool = { poolId: scope, label: SCOPE_LABELS[scope] ?? scope, meters: [] };
+      pool = { poolId: scope, label: SCOPE_LABELS[scope] ?? scope, url: OPENROUTER_KEYS_URL, meters: [] };
       budgetPools.set(scope, pool);
     }
     const interval = str(b.reset_interval);
@@ -173,6 +197,7 @@ export function parseOpenRouterQuota(key: unknown, credits?: unknown, now: numbe
     budgetPools.set("key_limit", {
       poolId: "key_limit",
       label: SCOPE_LABELS.key_limit,
+      url: OPENROUTER_KEYS_URL,
       meters: [usdMeter(interval ?? "total", interval, { limit: keyLimit, remaining: num(k.limit_remaining) })],
     });
   }

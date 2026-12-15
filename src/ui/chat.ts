@@ -23,7 +23,7 @@ import {
 } from "../session-store.js";
 import { createHttpSseTransport, createWebSocketTransport } from "../transports.js";
 import { VERSION } from "../version.js";
-import { formatTurnUsage, usageLine } from "./format.js";
+import { formatTurnUsage, quotaPage, usageLine } from "./format.js";
 import {
   createMarkdownView,
   type HighlightCode,
@@ -599,6 +599,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     return { attachment: a, box, el: h("label", { class: "attach", title: a.title }, box, h("span", { text: a.label })) };
   });
   const usageEl = h("span", { class: "usage" });
+  // The quota pool's usage page (the agent's link): followed only by the user's click, in a new
+  // tab that gets neither the opener nor the referrer.
+  const usagePageEl = h("a", { class: "usage-page", target: "_blank", rel: "noopener noreferrer", text: "↗" });
+  usagePageEl.hidden = true;
   const stopBtn = h("button", { type: "button", text: "Stop" });
   const sendBtn = h("button", { type: "submit", class: "primary", text: "Send" });
   const composer = h(
@@ -611,7 +615,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     h(
       "div",
       { class: "composer-row" },
-      h("div", { class: "composer-extras" }, ...attachBoxes.map((a) => a.el), h("slot", { name: "composer" }), usageEl),
+      h("div", { class: "composer-extras" }, ...attachBoxes.map((a) => a.el), h("slot", { name: "composer" }), usageEl, usagePageEl),
       h("div", { class: "composer-actions" }, stopBtn, sendBtn),
     ),
   );
@@ -1227,6 +1231,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const u = usageLine(snap?.usage ?? null, snap?.context ?? null, snap?.quota?.pools ?? []);
     usageEl.textContent = u.text;
     usageEl.title = u.title;
+    const page = quotaPage(snap?.quota?.pools ?? []);
+    usagePageEl.hidden = !page;
+    if (page) {
+      usagePageEl.href = page.url;
+      usagePageEl.title = `${page.label}: open the usage page (${page.url})`;
+    } else {
+      usagePageEl.removeAttribute("href");
+    }
 
     renderOptions();
     renderConnection();

@@ -1109,6 +1109,11 @@ export interface QuotaPool {
   label?: string | null;
   description?: string | null;
   state?: QuotaPoolState | null;
+  /**
+   * The page where the user sees or manages this pool's usage. It is the agent's content: open
+   * it only when the user asks, and only if it is a web link (`quotaPoolUrl`).
+   */
+  url?: string | null;
   meters: QuotaMeter[];
   _meta?: Meta | null;
 }

@@ -217,6 +217,19 @@ describe("usage line", () => {
     const context = { used: 10, size: 100, cost: null, cumulativeUsage: { totalTokens: 900, inputTokens: 700, outputTokens: 200 } };
     expect(fmt.usageLine(null, context, []).title).toBe("Context: 10 of 100 tokens\nSession tokens so far: ↑700 / ↓200 tokens");
   });
+
+  test("quotaPage: an exhausted pool's page first, web links only", () => {
+    const meters: never[] = [];
+    expect(fmt.quotaPage([])).toBeNull();
+    expect(fmt.quotaPage([{ poolId: "a", meters, url: "javascript:alert(1)" }])).toBeNull();
+    expect(
+      fmt.quotaPage([
+        { poolId: "a", meters },
+        { poolId: "b", label: "B", meters, url: "https://example.com/b" },
+        { poolId: "c", meters, url: "https://example.com/c", state: "exhausted" },
+      ]),
+    ).toEqual({ url: "https://example.com/c", label: "c" });
+  });
 });
 
 describe("settings storage", () => {
@@ -289,6 +302,35 @@ describe("mountAcpChat", () => {
     expect(JSON.stringify(body.messages[1])).toContain("Selected: face 3");
     expect(root.querySelector(".msg-assistant .meta")?.textContent).toContain("↑10 / ↓4 tokens");
     expect(events).toEqual(["acp-connect", "acp-message", "acp-message", "acp-turn-end"]);
+    chat.destroy();
+  });
+
+  test("links a quota pool's usage page next to the usage line, web links only", async () => {
+    let pools: unknown[] = [{ poolId: "plan", label: "Plan", url: "https://example.com/usage", meters: [{ meterId: "m", usedPercent: 40 }] }];
+    const [client, agent] = createMemoryTransportPair();
+    agent.onMessage((msg) => {
+      if (!("method" in msg) || !("id" in msg)) return;
+      const send = (m: JsonRpcMessage) => void agent.send(m);
+      if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: { quota: {} } } });
+      else if (msg.method === "quota/status") send({ jsonrpc: "2.0", id: msg.id, result: { pools } });
+      else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => client,
+    });
+    await chat.connect();
+    const link = () => chat.shadowRoot.querySelector<HTMLAnchorElement>("a.usage-page")!;
+    await until(() => !link().hidden);
+    expect(link().getAttribute("href")).toBe("https://example.com/usage");
+    expect(link().target).toBe("_blank");
+    expect(link().rel).toBe("noopener noreferrer");
+    expect(chat.shadowRoot.querySelector(".usage")!.textContent).toBe("Plan 40%");
+    // A snapshot whose link is not a web link: no link at all.
+    pools = [{ poolId: "plan", label: "Plan", url: "javascript:alert(1)", meters: [{ meterId: "m", usedPercent: 41 }] }];
+    void agent.send({ jsonrpc: "2.0", method: "quota/status_update", params: { pools } });
+    await until(() => link().hidden);
+    expect(link().hasAttribute("href")).toBe(false);
     chat.destroy();
   });
 

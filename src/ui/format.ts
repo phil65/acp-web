@@ -1,4 +1,5 @@
 import type { QuotaMeter, QuotaPool, Usage, UsageState } from "../protocol.js";
+import { quotaPoolUrl } from "../quota.js";
 
 /** 950 -> "950", 12_300 -> "12K", 1_250_000 -> "1.3M". */
 export function formatTokenCount(n: number): string {
@@ -59,6 +60,16 @@ export function formatTurnUsage(u: Usage, unit = "tokens"): string {
   if (u.thoughtTokens) extra.push(`${u.thoughtTokens} reasoning`);
   if (u.cachedReadTokens) extra.push(`${u.cachedReadTokens} cached`);
   return `${tokenCounts(u)} ${unit}${extra.length ? ` (${extra.join(", ")})` : ""}`;
+}
+
+/**
+ * The usage page to offer next to the quota summary: an exhausted pool's, else the first pool
+ * that has one. Web links only (`quotaPoolUrl`).
+ */
+export function quotaPage(pools: readonly QuotaPool[]): { url: string; label: string } | null {
+  const linked = pools.filter((p) => quotaPoolUrl(p));
+  const pool = linked.find((p) => p.state === "exhausted") ?? linked[0];
+  return pool ? { url: quotaPoolUrl(pool)!, label: pool.label ?? pool.poolId } : null;
 }
 
 /**

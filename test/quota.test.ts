@@ -10,6 +10,7 @@ import {
   isOpenRouterUrl,
   openRouterQuotaError,
   parseOpenRouterQuota,
+  quotaPoolUrl,
   QUOTA_EXCEEDED,
   type AcpTransport,
   type FetchLike,
@@ -135,6 +136,7 @@ describe("parseOpenRouterQuota", () => {
         poolId: "credits",
         label: "Credits",
         state: "available",
+        url: "https://openrouter.ai/settings/credits",
         meters: [
           {
             meterId: "balance",
@@ -151,6 +153,7 @@ describe("parseOpenRouterQuota", () => {
         poolId: "key_limit",
         label: "API key limit",
         state: "available",
+        url: "https://openrouter.ai/settings/keys",
         meters: [
           {
             meterId: "weekly",
@@ -230,6 +233,7 @@ describe("parseOpenRouterQuota", () => {
         poolId: "key_limit",
         label: "API key limit",
         state: "exhausted",
+        url: "https://openrouter.ai/settings/keys",
         meters: [
           {
             meterId: "monthly",
@@ -249,12 +253,29 @@ describe("parseOpenRouterQuota", () => {
     expect(parseOpenRouterQuota(null)).toEqual([]);
     expect(parseOpenRouterQuota("nope", 42)).toEqual([]);
     expect(parseOpenRouterQuota({ data: { budgets: [null, 3, { scope: 7 }] } })).toEqual([
-      { poolId: "budget", label: "budget", state: "available", meters: [{ meterId: "total", label: "Limit", unit: "USD" }] },
+      {
+        poolId: "budget",
+        label: "budget",
+        state: "available",
+        url: "https://openrouter.ai/settings/keys",
+        meters: [{ meterId: "total", label: "Limit", unit: "USD" }],
+      },
     ]);
     const [credits] = parseOpenRouterQuota(undefined, { data: { total_credits: 10, total_usage: 10.5 } });
     expect(credits!.state).toBe("exhausted");
     expect(credits!.meters[0]!.remaining).toBe(-0.5);
     expect(credits!.meters[0]!.status).toBe("exceeded");
+  });
+
+  test("quotaPoolUrl offers web links only", () => {
+    expect(quotaPoolUrl({ url: "https://example.com/usage?tab=1" })).toBe("https://example.com/usage?tab=1");
+    expect(quotaPoolUrl({ url: "http://localhost:8080/usage" })).toBe("http://localhost:8080/usage");
+    for (const url of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "/usage", "example.com", "", null, undefined]) {
+      expect(quotaPoolUrl({ url })).toBeUndefined();
+    }
+    // The free-model counter has no page of its own.
+    const free = parseOpenRouterQuota(KEY_WITH_LIMIT, CREDITS, NOW).find((p) => p.poolId === "free_models")!;
+    expect(free.url).toBeUndefined();
   });
 
   test("isOpenRouterUrl", () => {
