@@ -842,7 +842,52 @@ describe("toV1ClientCapabilities", () => {
     const empty = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
     expect(toV1ClientCapabilities(undefined)).toEqual(empty);
     expect(toV1ClientCapabilities({})).toEqual(empty);
-    expect(toV1ClientCapabilities({ elicitation: {}, session: { commands: { skill: {} } } })).toEqual(empty);
+    expect(toV1ClientCapabilities({ session: { commands: { skill: {} } } })).toEqual(empty);
     expect(toV1ClientCapabilities({ auth: { terminal: null } })).toEqual({ ...empty, auth: { terminal: false } });
+  });
+
+  test("keeps capability objects advertised as {} (text-only prompt suggestions)", () => {
+    const empty = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
+    expect(
+      toV1ClientCapabilities({ elicitation: {}, session: { promptSuggestions: {} } }),
+    ).toEqual({ ...empty, elicitation: {}, session: { promptSuggestions: {} } });
+  });
+
+  test("initialize is sent again without the v1 fields when a strict agent rejects them", async () => {
+    const [clientTransport, agentTransport] = createMemoryTransportPair();
+    const seen: RpcMsg[] = [];
+    agentTransport.onMessage((msg) => {
+      const m = msg as unknown as RpcMsg;
+      seen.push(m);
+      if (m.method !== "initialize") return;
+      const params = m.params as RpcMsg;
+      void agentTransport.send(
+        "clientCapabilities" in params || "clientInfo" in params
+          ? ({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Invalid params" } } as JsonRpcMessage)
+          : ({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: { protocolVersion: 2, info: { name: "strict-v2", version: "1" }, capabilities: {} },
+            } as JsonRpcMessage),
+      );
+    });
+    using client = new AcpClient(clientTransport);
+    expect((await client.initialize()).info.name).toBe("strict-v2");
+    expect(seen).toHaveLength(2);
+    expect(Object.keys(seen[1]!.params as RpcMsg).sort()).toEqual(["capabilities", "info", "protocolVersion"]);
+  });
+
+  test("other initialize errors are not retried", async () => {
+    const [clientTransport, agentTransport] = createMemoryTransportPair();
+    let calls = 0;
+    agentTransport.onMessage((msg) => {
+      const m = msg as unknown as RpcMsg;
+      if (m.method !== "initialize") return;
+      calls++;
+      void agentTransport.send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "Auth required" } } as JsonRpcMessage);
+    });
+    using client = new AcpClient(clientTransport);
+    await expect(client.initialize()).rejects.toThrow(/Auth required/);
+    expect(calls).toBe(1);
   });
 });

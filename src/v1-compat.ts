@@ -25,7 +25,11 @@ interface WireMessage extends JsonRecord {
 }
 
 type InFlightRequest =
-  | { kind: "initialize" }
+  | {
+      kind: "initialize";
+      /** The request as the client wrote it, sent again if the agent rejects the v1 fields. */
+      withoutV1Fields?: JsonRpcMessage;
+    }
   | { kind: "session_new" }
   | { kind: "session_resume"; sessionId: string }
   | { kind: "session_fork" }
@@ -520,7 +524,10 @@ function rewriteSessionSetupParamsForV1(
   return out;
 }
 
-/** Copies the capability markers of `raw` that are set (`{}` or an object); `undefined` if none. */
+/**
+ * A capability object of the same shape in v1 and v2: present (even `{}`) or not, with the
+ * sub-capabilities of `keys` that are set (`{}` or an object).
+ */
 function capabilityMarkers(raw: unknown, keys: string[]): JsonRecord | undefined {
   if (!isRecord(raw)) return undefined;
   const out: JsonRecord = {};
@@ -529,7 +536,7 @@ function capabilityMarkers(raw: unknown, keys: string[]): JsonRecord | undefined
     if (marker) out[key] = marker;
   }
   if (isRecord(raw._meta)) out._meta = raw._meta;
-  return Object.keys(out).length > 0 ? out : undefined;
+  return out;
 }
 
 /**
@@ -573,7 +580,8 @@ export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
 /**
  * `initialize` params that both versions understand: the agent's version is unknown until it
  * answers, so v1's `clientCapabilities` and `clientInfo` go along with v2's `capabilities` and
- * `info` (a v2 agent ignores fields it does not know; a v1 agent reads only its own).
+ * `info` (v2 receivers must ignore fields they do not know; a v1 agent reads only its own). An
+ * agent that rejects them anyway (`-32602` / `-32600`) gets the request again without them.
  */
 function withV1InitializeParams(params: JsonRecord): JsonRecord {
   return {
@@ -652,6 +660,17 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
       if (req.kind === "initialize") {
         if ("error" in msg && msg.error !== undefined) {
+          const code = isRecord(msg.error) ? msg.error.code : undefined;
+          const retry = req.withoutV1Fields;
+          if (retry && (code === -32602 || code === -32600)) {
+            // A strict v2 agent refusing the v1 fields: ask again as the client wrote it.
+            inFlight.set(msg.id!, { kind: "initialize" });
+            Promise.resolve(inner.send(retry)).catch(() => {
+              inFlight.delete(msg.id!);
+              enqueueToClient(msg);
+            });
+            return;
+          }
           enqueueToClient(msg);
           return;
         }
@@ -998,7 +1017,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
       if (mode === "pending") {
         if (hasId && method === "initialize") {
-          inFlight.set(msg.id!, { kind: "initialize" });
+          inFlight.set(msg.id!, { kind: "initialize", withoutV1Fields: rawMessage });
           await inner.send({
             ...msg,
             params: withV1InitializeParams(isRecord(msg.params) ? msg.params : {}),
