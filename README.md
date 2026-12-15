@@ -5,7 +5,7 @@
 Build your web app UI once against **ACP v2** — then let users seamlessly choose between:
 
 1. **BYOK in the browser** (`createByokTransport`) — works on static HTML / GitHub Pages with OpenRouter, OpenAI, Anthropic, Gemini, or any OpenAI-compatible CORS API, speaking ACP v2 natively with multi-session history, SSE streaming, reasoning chunks, cancellation, and multi-step tool calling (including wiring any in-browser MCP handler like [`formcad`](https://github.com/phil65/formcad)'s `createMcpHandler()`).
-2. **Remote ACP HTTP/SSE servers** (`createHttpSseTransport`) — connects directly to Streamable HTTP ACP endpoints (like Contexter `/api/acp`).
+2. **Remote ACP HTTP servers** (`createHttpSseTransport`) — connects directly to ACP's Streamable HTTP endpoints (like Contexter `/api/acp`, or any server built on the official SDK's `AcpServer`), with any number of sessions per connection; servers that answer in each POST's response work too.
 3. **Local stdio ACP agents** (`createWebSocketTransport` + `npx acp-web bridge`, or `createStdioTransport` from Node.js / Bun) — connects even a static HTTPS site to local agents (`claude-agent-acp`, `codex`, `gemini`, etc.) over loopback WebSocket with Origin validation, and exposes in-browser tools to them via **MCP over ACP** (`mcp/message`).
 
 ```text
@@ -17,7 +17,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
          ┌─────────────────────┘              │              └──────────────────────┐
          ▼                                    ▼                                     ▼
   createByokTransport()            createHttpSseTransport()            createWebSocketTransport()
-  (in-browser ByokAcpAgent, v2)    (POST + text/event-stream)          (ws://127.0.0.1:4174)
+  (in-browser ByokAcpAgent, v2)    (POST + GET event streams)          (ws://127.0.0.1:4174)
          │                                    │                                     │
          ▼                                    ▼                                     ▼
   OpenRouter / Anthropic /         Remote ACP Server                   npx acp-web bridge
@@ -190,21 +190,37 @@ const { sessionId } = await client.newSession({
 const turn = await client.prompt(sessionId, "Make the plate 60 mm wide.");
 ```
 
-### 3. Connect to a Remote Streamable HTTP/SSE ACP Server
+### 3. Connect to a Remote Streamable HTTP ACP Server
 
 ```ts
 import { AcpClient, createHttpSseTransport } from "acp-web";
 
-const client = new AcpClient(
-  createHttpSseTransport("https://contexter.net/api/acp", {
-    headers: { "X-API-Key": apiKey },
-  }),
-);
+const transport = createHttpSseTransport("https://contexter.net/api/acp", {
+  headers: { Authorization: `Bearer ${apiKey}` },
+});
+const client = new AcpClient(transport);
 
 await client.initialize();
 const { sessionId } = await client.newSession();
 const turn = await client.prompt(sessionId, "Summarize my open project notes.");
+
+client.dispose(); // ends the streams and sends DELETE (which also stops a running turn)
+await transport.closed; // before a Node process exits: the server has the DELETE
 ```
+
+The transport follows ACP's [Streamable HTTP RFD](https://agentclientprotocol.com/rfds/streamable-http-websocket-transport)
+as the official SDK's `AcpServer` speaks it: `initialize` is answered in its POST with an
+`Acp-Connection-Id` header, which every later request carries; other POSTs get an empty 202 and
+their answers come on long-lived `GET` event streams, one for the connection and one per session
+(`Acp-Session-Id`), opened as soon as a session is created or before it is resumed. POSTs go out
+one at a time, in order. ACP cannot resume a dropped stream yet (no event ids; `Last-Event-ID` is
+deferred), so a stream that ends while the transport is open closes the transport with the
+reason (`onClose`), and the client's pending requests and turns reject instead of waiting
+forever: reconnect with a new transport and `resumeSession`. In a browser on another origin the
+server must expose the header (`Access-Control-Expose-Headers: Acp-Connection-Id`). A server
+that answers `initialize` without that header is spoken to the older way: every POST's replies
+come in its own response (JSON, or SSE events dispatched as they arrive), and an
+`Acp-Session-Id` / `Mcp-Session-Id` header it returns is sent back.
 
 ### 4. Connect to a Local Stdio ACP Agent (v2 or v1, with optional `--mcp` injection)
 

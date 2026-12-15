@@ -45,4 +45,5 @@ publishes to npm through Trusted Publishing.
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
 | Agent Client Protocol v2 | https://agentclientprotocol.com | `PROTOCOL_VERSION = 2`, schema v2.0.0-beta.6; v1 through the adapter | `src/protocol.ts`, `src/client.ts`, `src/v1-compat.ts` | https://github.com/agentclientprotocol/agent-client-protocol/releases |
+| ACP Streamable HTTP transport (RFD) | https://agentclientprotocol.com/rfds/streamable-http-websocket-transport | revision of 2026-10-30 (connection + session `GET` streams, 202 POSTs, `DELETE`; no `Last-Event-ID` yet), as `@agentclientprotocol/sdk` 2.14.0's `AcpServer` speaks it; WebSocket upgrade not implemented | `src/transports.ts` (`createHttpSseTransport`) | the RFD's revision history; the SDK's `experimental/http-client` |
 | ACP prompt delivery (unstable RFD) | https://github.com/agentclientprotocol/agent-client-protocol/pull/1261 | steer / queue, `$/cancel_request` | `src/client.ts`, `src/session-store.ts`, `src/byok-agent.ts` | the pull request |

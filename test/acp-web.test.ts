@@ -659,7 +659,7 @@ describe("ACP v2 MCP over ACP & capability gating", () => {
 });
 
 describe("createHttpSseTransport", () => {
-  test("communicates with a Streamable HTTP/SSE ACP v2 server", async () => {
+  test("talks to a server that answers in each POST's response (JSON or SSE)", async () => {
     let seenAuth = "";
     let seenSessionHeader = "";
 
