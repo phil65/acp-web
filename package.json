@@ -80,9 +80,9 @@
     "@happy-dom/global-registrator": "^21.0.4",
     "@pierre/highlights": "0.7.0",
     "@types/bun": "^1.4.5",
-    "@types/node": "^22.20.7",
-    "@types/react": "^19.3.3",
-    "typescript": "^5.9.3"
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
+    "typescript": "^7.0.2"
   },
   "keywords": [
     "acp",
