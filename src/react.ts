@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { ContentBlock } from "./protocol.js";
 import {
   AcpSessionStore,
+  type AcpResumeOptions,
   type AcpSendOptions,
   type AcpSessionSnapshot,
   type AcpSessionStoreOptions,
@@ -16,6 +17,8 @@ export interface UseAcpSessionOptions extends AcpSessionStoreOptions {
 
 export interface UseAcpSessionResult extends AcpSessionSnapshot {
   connect: () => Promise<string>;
+  /** Connects and resumes an existing ACP session (`session/resume`), folding replayed updates. */
+  resume: (sessionId: string, options?: AcpResumeOptions) => Promise<string>;
   /** See `AcpSessionStore.send()`: pass `{ delivery: "steer" | "queue" }` while streaming. */
   send: (content: string | ContentBlock[], options?: AcpSendOptions) => Promise<void>;
   /** Withdraws a pending message by its `pending[].id` (no effect once inserted). */
@@ -82,6 +85,7 @@ export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResul
   return {
     ...snapshot,
     connect: () => store.connect(),
+    resume: (sessionId, resumeOptions) => store.resume(sessionId, resumeOptions),
     send: (content, sendOptions) => store.send(content, sendOptions),
     withdraw: (pendingId) => store.withdraw(pendingId),
     cancel: () => store.cancel(),

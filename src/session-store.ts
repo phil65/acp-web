@@ -4,6 +4,7 @@ import {
   type AcpClientOptions,
   type CollectedToolCall,
   type NewSessionOptions,
+  type ResumeSessionOptions,
   type ToolCallDiff,
 } from "./client.js";
 import {
@@ -71,6 +72,9 @@ export interface AcpSendOptions {
   /** **UNSTABLE** (ACP RFD #1261): `"steer"` or `"queue"` for a message sent while the agent works. */
   delivery?: PromptDelivery;
 }
+
+/** Per-call options for `AcpSessionStore.resume()`, merged over `sessionParams`. */
+export type AcpResumeOptions = Omit<ResumeSessionOptions, "sessionId">;
 
 export interface AcpSessionSnapshot {
   status: AcpSessionStatus;
@@ -311,6 +315,93 @@ export class AcpSessionStore {
   }
 
   /**
+   * Connects to the transport, runs ACP `initialize`, and resumes an existing session
+   * (`session/resume`), folding replayed updates into `messages`, `configOptions`,
+   * `availableCommands`, `usage`, and `status` (`"streaming"` if the session is still running,
+   * `"ready"` if idle).
+   *
+   * Merges `sessionParams` from the store constructor with `options` (per-call `options` win).
+   * Tears down any previous client/session and clears `messages` before replaying.
+   */
+  async resume(sessionId: string, options: AcpResumeOptions = {}): Promise<string> {
+    if (this.#disposed) {
+      throw new Error("AcpSessionStore has been disposed");
+    }
+
+    this.#teardownClient();
+    this.#setState({
+      status: "connecting",
+      sessionId: null,
+      agentInfo: null,
+      agentCapabilities: null,
+      promptDelivery: [],
+      configOptions: [],
+      availableCommands: [],
+      messages: [],
+      pending: [],
+      usage: null,
+      context: null,
+      error: null,
+    });
+
+    const generation = this.#generation;
+    const attempt = {};
+    this.#connectAttempt = attempt;
+    this.#connectPromise = (async () => {
+      await Promise.resolve(); // so `finally` never runs before `#connectPromise` is assigned
+      try {
+        if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
+        const transport = this.#options.createTransport();
+        const client = new AcpClient(transport, this.#options.clientOptions);
+        this.#client = client;
+        client.onQuotaStatus((quota) => {
+          if (this.#client === client) this.#setState({ quota });
+        });
+        // Subscribe before `resumeSession` so every replayed notification folds into state.
+        let sawCommandsUpdate = false;
+        client.onUpdate((n) => {
+          if (n.sessionId === sessionId && this.#client === client) {
+            if (n.update.sessionUpdate === "available_commands_update") sawCommandsUpdate = true;
+            this.#onSessionUpdate(n.update);
+          }
+        });
+
+        const initRes = await client.initialize();
+        if (client.supportsQuota) client.quotaStatus().catch(() => {});
+        const sessRes = await client.resumeSession({
+          ...this.#options.sessionParams,
+          ...options,
+          sessionId,
+        });
+        if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
+
+        this.#setState({
+          status: this.#outstanding > 0 || !this.#agentIdle ? "streaming" : "ready",
+          sessionId,
+          agentInfo: initRes.info ?? null,
+          agentCapabilities: initRes.capabilities ?? null,
+          promptDelivery: client.promptDelivery,
+          configOptions: sessRes.configOptions ?? this.#snapshot.configOptions,
+          availableCommands: sawCommandsUpdate
+            ? this.#snapshot.availableCommands
+            : (sessRes.availableCommands ?? []),
+          error: null,
+        });
+        return sessionId;
+      } catch (err) {
+        if (generation !== this.#generation) throw err;
+        this.#teardownClient();
+        const message = err instanceof Error ? err.message : String(err);
+        this.#setState({ status: "error", error: message });
+        throw err;
+      } finally {
+        if (this.#connectAttempt === attempt) this.#connectPromise = null;
+      }
+    })();
+    return this.#connectPromise;
+  }
+
+  /**
    * Sends a user message (text or multimodal `ContentBlock[]`). It shows in `pending` until the
    * agent inserts it, then moves to `messages` followed by the assistant's reply, streamed in.
    *
@@ -324,9 +415,9 @@ export class AcpSessionStore {
    */
   async send(content: string | ContentBlock[], options: AcpSendOptions = {}): Promise<void> {
     if (this.#disposed) return;
-    // The agent is working while earlier sends are outstanding (sent or connecting, their
-    // turns not ended); `status` alone is "connecting" during the first connect.
-    const working = this.#outstanding > 0;
+    // The agent is working while earlier sends are outstanding or a resumed turn is still running;
+    // `status` alone is "connecting" during the first connect.
+    const working = this.#outstanding > 0 || !this.#agentIdle;
     let delivery: PromptDelivery | undefined;
     if (working && this.#client?.initializeResponse) {
       delivery = this.#pickDelivery(options.delivery, this.#client.promptDelivery);
@@ -403,7 +494,7 @@ export class AcpSessionStore {
     this.#setState(
       error !== null
         ? { status: "error", error }
-        : { status: this.#client ? "ready" : "idle" },
+        : { status: this.#client ? (this.#agentIdle ? "ready" : "streaming") : "idle" },
     );
   }
 
@@ -442,6 +533,37 @@ export class AcpSessionStore {
     } else {
       this.#setState({ pending: this.#pendingView() });
     }
+  }
+
+  /**
+   * A `user_message_chunk` update (typically during `session/resume` or v1 `session/load` replay):
+   * appends chunks into the matching user message (by `messageId`, or the trailing user message
+   * when `messageId` is empty) or starts a new user message.
+   */
+  #onUserMessageChunk(messageId: string, content: ContentBlock): void {
+    const part = userParts([content]);
+    const msgs = this.#snapshot.messages;
+    const matchIdx = messageId
+      ? msgs.findIndex((m) => m.role === "user" && m.id === messageId)
+      : msgs.length > 0 && msgs[msgs.length - 1]!.role === "user"
+        ? msgs.length - 1
+        : -1;
+    if (matchIdx >= 0) {
+      const prev = msgs[matchIdx]!;
+      const nextResources =
+        prev.resources || part.resources
+          ? [...(prev.resources ?? []), ...(part.resources ?? [])]
+          : undefined;
+      const updated: AcpUiMessage = {
+        ...prev,
+        text: prev.text + part.text,
+        images: part.images.length ? [...prev.images, ...part.images] : prev.images,
+        ...(nextResources ? { resources: nextResources } : {}),
+      };
+      this.#setState({ messages: msgs.map((m, i) => (i === matchIdx ? updated : m)) });
+      return;
+    }
+    this.#appendUserMessage(messageId || `msg_${this.#msgSeq++}`, [content]);
   }
 
   /**
@@ -492,6 +614,9 @@ export class AcpSessionStore {
   #onSessionUpdate(u: SessionUpdate): void {
     this.#options.onUpdate?.(u);
     switch (u.sessionUpdate) {
+      case "user_message_chunk":
+        this.#onUserMessageChunk(u.messageId, u.content);
+        break;
       case "user_message":
         this.#onUserMessage(u.messageId, u.content ?? []);
         break;
@@ -673,14 +798,28 @@ export class AcpSessionStore {
             const stopReason = u.stopReason ?? "end_turn";
             this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }));
           }
-          if (usage) this.#setState({ usage });
+          const nextStatus =
+            this.#outstanding === 0 && this.#snapshot.status === "streaming"
+              ? ("ready" as const)
+              : undefined;
+          if (usage || nextStatus) {
+            this.#setState({
+              ...(usage ? { usage } : {}),
+              ...(nextStatus ? { status: nextStatus } : {}),
+            });
+          }
           // The turn is over: anything after it (the next turn) starts a new assistant message.
           this.#stream = null;
           this.#turnUsage = null;
           this.#agentIdle = true;
-        } else if (this.#agentIdle) {
-          this.#agentIdle = false;
-          this.#turnUsage = null;
+        } else {
+          if (this.#agentIdle) {
+            this.#agentIdle = false;
+            this.#turnUsage = null;
+          }
+          if (this.#snapshot.status === "ready") {
+            this.#setState({ status: "streaming" });
+          }
         }
         break;
     }

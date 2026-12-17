@@ -15,6 +15,7 @@ import {
   rejectAllPermissions,
   REQUEST_CANCELLED,
   toolsFromMcpHandler,
+  type AcpTransport,
   type FetchLike,
   type JsonRpcMessage,
   type McpHandlerLike,
@@ -1239,6 +1240,299 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
     expect(store.getSnapshot().status).toBe("idle");
     expect(store.getSnapshot().messages.length).toBe(0);
     unsub();
+  });
+
+  test("resume() folds replayed history (chunks, thoughts, diffs, usage, commands) and supports follow-up sends", async () => {
+    const sentRequests: { method: string; params: unknown }[] = [];
+    let emit!: (msg: Record<string, unknown>) => void;
+
+    const createTransport = (): AcpTransport => ({
+      onMessage(handler) {
+        emit = (msg) => handler(msg as unknown as JsonRpcMessage);
+        return () => {};
+      },
+      send(msg) {
+        const req = msg as { id?: number; method: string; params?: Record<string, unknown> };
+        sentRequests.push({ method: req.method, params: req.params });
+        queueMicrotask(() => {
+          if (req.method === "initialize") {
+            emit({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                protocolVersion: 2,
+                info: { name: "mock-agent", version: "1.0.0" },
+                capabilities: { session: { resume: {} } },
+              },
+            });
+          } else if (req.method === "session/resume") {
+            const sid = String(req.params?.sessionId ?? "sess-1");
+            // Replay turn 1 via chunks, thoughts, tool call with diff, usage, and idle state.
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "user_message_chunk",
+                  messageId: "u1",
+                  content: { type: "text", text: "Fix " },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "user_message_chunk",
+                  messageId: "u1",
+                  content: { type: "text", text: "bug" },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: "state_update", state: "running" },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "agent_thought_chunk",
+                  messageId: "t1",
+                  content: { type: "text", text: "Checking file" },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc1",
+                  name: "edit",
+                  title: "Edit src/a.ts",
+                  status: "completed",
+                  content: [
+                    {
+                      type: "diff",
+                      changes: [{ fromPath: "src/a.ts", toPath: "src/a.ts", kind: "modify" }],
+                      patch: { format: "unified", content: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n" },
+                    },
+                  ],
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "a1",
+                  content: { type: "text", text: "Fixed it." },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "token_usage",
+                  usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17 },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                configOptions: [
+                  {
+                    configId: "model",
+                    name: "Model",
+                    category: "model",
+                    type: "select",
+                    currentValue: "m1",
+                    options: [{ value: "m1", name: "M1" }],
+                  },
+                ],
+                availableCommands: [{ name: "review", description: "Review diff" }],
+              },
+            });
+          } else if (req.method === "session/prompt") {
+            const sid = String(req.params?.sessionId ?? "sess-1");
+            emit({ jsonrpc: "2.0", id: req.id, result: { messageId: "u2" } });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { sessionId: sid, update: { sessionUpdate: "state_update", state: "running" } },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "a2",
+                  content: { type: "text", text: "Follow-up reply." },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+              },
+            });
+          }
+        });
+      },
+      close() {},
+    });
+
+    using store = new AcpSessionStore({
+      createTransport,
+      sessionParams: { cwd: "/workspace" },
+    });
+
+    const sid = await store.resume("sess-42", { replayFrom: { type: "start" } });
+    expect(sid).toBe("sess-42");
+    expect(sentRequests.find((r) => r.method === "session/resume")?.params).toMatchObject({
+      sessionId: "sess-42",
+      cwd: "/workspace",
+      replayFrom: { type: "start" },
+    });
+
+    const snap = store.getSnapshot();
+    expect(snap.status).toBe("ready");
+    expect(snap.sessionId).toBe("sess-42");
+    expect(snap.configOptions[0]?.configId).toBe("model");
+    expect(snap.availableCommands[0]?.name).toBe("review");
+    expect(snap.messages.length).toBe(2);
+    expect(snap.messages[0]!.role).toBe("user");
+    expect(snap.messages[0]!.text).toBe("Fix bug");
+    expect(snap.messages[1]!.role).toBe("assistant");
+    expect(snap.messages[1]!.thoughts).toBe("Checking file");
+    expect(snap.messages[1]!.text).toBe("Fixed it.");
+    expect(snap.messages[1]!.toolCalls[0]?.diffs?.length).toBe(1);
+    expect(snap.messages[1]!.usage).toEqual({ inputTokens: 12, outputTokens: 5, totalTokens: 17 });
+
+    await store.send("Now run tests");
+    const after = store.getSnapshot();
+    expect(after.status).toBe("ready");
+    expect(after.messages.length).toBe(4);
+    expect(after.messages[2]!.text).toBe("Now run tests");
+    expect(after.messages[3]!.text).toBe("Follow-up reply.");
+  });
+
+  test("resume() keeps status streaming for an in-flight turn, supports steering, and settles to ready on idle", async () => {
+    let emit!: (msg: Record<string, unknown>) => void;
+    let promptDeliverySeen: unknown;
+
+    const createTransport = (): AcpTransport => ({
+      onMessage(handler) {
+        emit = (msg) => handler(msg as unknown as JsonRpcMessage);
+        return () => {};
+      },
+      send(msg) {
+        const req = msg as { id?: number; method: string; params?: Record<string, unknown> };
+        queueMicrotask(() => {
+          if (req.method === "initialize") {
+            emit({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                protocolVersion: 2,
+                capabilities: {
+                  session: { resume: {}, prompt: { delivery: { steer: {}, queue: {} } } },
+                },
+              },
+            });
+          } else if (req.method === "session/resume") {
+            const sid = String(req.params?.sessionId);
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { sessionId: sid, update: { sessionUpdate: "state_update", state: "running" } },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "a1",
+                  content: { type: "text", text: "Working..." },
+                },
+              },
+            });
+            emit({ jsonrpc: "2.0", id: req.id, result: {} });
+          } else if (req.method === "session/prompt") {
+            promptDeliverySeen = req.params?.delivery;
+            const sid = String(req.params?.sessionId);
+            emit({ jsonrpc: "2.0", id: req.id, result: { messageId: "u-steer" } });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "a2",
+                  content: { type: "text", text: "Steered done." },
+                },
+              },
+            });
+            emit({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+              },
+            });
+          }
+        });
+      },
+      close() {},
+    });
+
+    using store = new AcpSessionStore({ createTransport });
+    await store.resume("sess-live");
+    expect(store.getSnapshot().status).toBe("streaming");
+    expect(store.getSnapshot().messages[0]?.text).toBe("Working...");
+
+    // Sending while resumed turn is active should automatically pick "steer".
+    await store.send("Also check edge cases");
+    expect(promptDeliverySeen).toBe("steer");
+    expect(store.getSnapshot().status).toBe("ready");
+    expect(store.getSnapshot().messages.some((m) => m.text === "Steered done.")).toBe(true);
   });
 });
 
