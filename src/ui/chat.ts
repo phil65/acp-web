@@ -17,6 +17,7 @@ import type {
 import {
   AcpSessionStore,
   RESOURCE_META_KEY,
+  type AcpResumeOptions,
   type AcpSessionSnapshot,
   type AcpUiMessage,
   type AcpUiResource,
@@ -242,6 +243,14 @@ export interface AcpChat {
   cancel(): Promise<void>;
   /** Clears the conversation and starts a fresh session. */
   newSession(): void;
+  /**
+   * Shows an earlier conversation and goes on with it (ACP `session/resume`): `sessionId` is the
+   * `sessionId` of the `acp-connect` event's snapshot at that time. The agent replays the whole
+   * conversation unless `options.replayFrom` says otherwise; replayed messages, tool calls and turns
+   * fire no events. Rejects when the agent can't resume it (then the chat is empty and the next
+   * message starts a new session).
+   */
+  resume(sessionId: string, options?: AcpResumeOptions): Promise<void>;
   /** Connects ahead of the first message (so the model options show). */
   connect(): Promise<void>;
   open(): void;
@@ -362,6 +371,16 @@ interface ToolView {
   last: CollectedToolCall | null;
 }
 
+/** What a resource without a name is called: the last part of its URI. */
+function uriName(uri: string): string {
+  const last = uri.replace(/[?#].*$/, "").split("/").filter(Boolean).at(-1) ?? uri;
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last;
+  }
+}
+
 interface MessageView {
   el: HTMLElement;
   message: AcpUiMessage | null;
@@ -455,6 +474,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const seenTools = new Map<string, string>();
   const endedTurns = new Set<string>();
   const announced = new Set<string>();
+  /** A resumed session's past is being replayed: it is shown, but it doesn't happen again. */
+  let replaying = false;
+  /** A `resume()` that has not settled: `true` when what waits for it can go on. */
+  let resuming: Promise<boolean> | null = null;
   let lastError: string | null = null;
   /** Ghost-text autocomplete (`ghost` option), once `acp-web/ui/ghost` has loaded. */
   let ghost: GhostChatText | null = null;
@@ -941,6 +964,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     seenTools.clear();
     endedTurns.clear();
     announced.clear();
+    replaying = false;
     lastError = null;
     renderOptions(true);
     render();
@@ -1016,7 +1040,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
             "div",
             { class: "res-list" },
             ...m.resources.map((r) =>
-              h("span", { class: "res-chip", part: "resource-chip", title: r.uri, text: r.name ?? pageTools.resources.get(r.uri)?.name ?? r.uri }),
+              h("span", { class: "res-chip", part: "resource-chip", title: r.uri, text: r.name ?? pageTools.resources.get(r.uri)?.name ?? uriName(r.uri) }),
             ),
           )
         : null,
@@ -1116,8 +1140,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
     }
     const before = seenTools.get(tc.toolCallId);
-    if (before === undefined) emit("acp-tool-call", { toolCall: tc });
-    if (before !== tc.status && (tc.status === "completed" || tc.status === "failed")) emit("acp-tool-result", { toolCall: tc });
+    if (before === undefined && !replaying) emit("acp-tool-call", { toolCall: tc });
+    if (!replaying && before !== tc.status && (tc.status === "completed" || tc.status === "failed")) emit("acp-tool-result", { toolCall: tc });
     seenTools.set(tc.toolCallId, tc.status);
   }
 
@@ -1144,6 +1168,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     view.meta!.hidden = !m.usage;
     if (ended && !endedTurns.has(m.id)) {
       endedTurns.add(m.id);
+      if (replaying) return;
       emit("acp-message", { message: m });
       emit("acp-turn-end", { message: m, stopReason: m.stopReason });
     }
@@ -1166,8 +1191,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         views.set(m.id, view);
         if (m.role === "user" && !announced.has(m.id)) {
           announced.add(m.id);
-          emit("acp-message", { message: m });
+          if (!replaying) emit("acp-message", { message: m });
         }
+      } else if (m.role === "user" && view.message !== m) {
+        // A replayed message may come in pieces.
+        const el = userView(m, null);
+        view.el.replaceWith(el);
+        view.el = el;
+        view.message = m;
       }
       if (m.role === "assistant") {
         const streaming = snap?.status === "streaming" && i === messages.length - 1 && m.stopReason === undefined;
@@ -1346,9 +1377,18 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       ],
       resources: outgoing.map((r) => ({ uri: r.uri, name: r.name })),
     };
-    if (!store) preparing = shown;
+    if (!store || resuming) preparing = shown;
     render();
     scrollToEnd();
+    if (resuming) {
+      if (!(await resuming)) {
+        if (preparing === shown) preparing = null;
+        return;
+      }
+      // Failing has cleared the chat; the message is still to be sent.
+      preparing = shown;
+      render();
+    }
     const gen = generation;
     let s: AcpSessionStore;
     try {
@@ -1806,7 +1846,37 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     newSession() {
       disposeStore();
     },
+    async resume(sessionId, resumeOptions) {
+      if (destroyed) return;
+      disposeStore();
+      const gen = generation;
+      const attempt = (async () => {
+        const s = await ensureStore();
+        if (gen !== generation) throw new ConnectionReset();
+        replaying = true;
+        await s.resume(sessionId, { replayFrom: { type: "start" }, ...resumeOptions });
+        if (gen !== generation) throw new ConnectionReset();
+        render();
+      })().finally(() => {
+        if (gen === generation) replaying = false;
+      });
+      // A message sent meanwhile waits: it goes to this session or, when that fails, to a new one.
+      const settled = attempt.then(
+        () => true,
+        () => {
+          if (gen !== generation) return false;
+          disposeStore();
+          return true;
+        },
+      );
+      resuming = settled;
+      await settled;
+      if (resuming === settled) resuming = null;
+      scrollToEnd();
+      await attempt;
+    },
     async connect() {
+      await resuming;
       const s = await ensureStore();
       await s.connect();
     },

@@ -21,7 +21,7 @@ mock.module(fileURLToPath(highlightsCoreUrl), () => {
   };
 });
 
-const { createMemoryTransportPair } = await import("../src/index.js");
+const { AcpSessionStore, createMemoryTransportPair } = await import("../src/index.js");
 const ui = await import("../src/ui/index.js");
 const md = await import("../src/ui/markdown.js");
 const fmt = await import("../src/ui/format.js");
@@ -480,6 +480,123 @@ describe("mountAcpChat", () => {
     expect(answer).toBeNull();
   });
 
+  test("resume() shows an earlier conversation without repeating its events, and goes on with it", async () => {
+    const requests: { method: string; params?: Record<string, unknown> }[] = [];
+    const makeTransport = () => {
+      const [client, agent] = createMemoryTransportPair();
+      agent.onMessage((msg) => {
+        const { id, method, params } = msg as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (!method || id === undefined) return;
+        requests.push({ method, params });
+        const update = (u: Record<string, unknown>) =>
+          void agent.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params?.sessionId, update: u } } as JsonRpcMessage);
+        const reply = (result: unknown) => void agent.send({ jsonrpc: "2.0", id, result } as JsonRpcMessage);
+        const say = (n: number, text: string) => {
+          update({ sessionUpdate: "agent_message_chunk", messageId: `a${n}`, content: { type: "text", text } });
+          update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+        };
+        if (method === "initialize") reply({ protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities: { session: { resume: {} } } });
+        else if (method === "session/new") reply({ sessionId: "fresh", configOptions: [] });
+        else if (method === "session/resume") {
+          if (params?.sessionId !== "old")
+            return void agent.send({ jsonrpc: "2.0", id, error: { code: -32002, message: "No such session" } } as JsonRpcMessage);
+          // An embedded resource comes back as text, from Codex in one chunk, from Claude in two.
+          const context = (uri: string) => `<context ref="${uri}">\nselected: door\n</context>`;
+          for (const text of ["Paint the ", "door red", `page://a/The%20door\n${context("page://a/The%20door")}`, "page://b", `\n${context("page://b")}`])
+            update({ sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text } });
+          update({ sessionUpdate: "tool_call_update", toolCallId: "t1", title: "paint", status: "completed", content: [] });
+          say(1, "It is red.");
+          reply({ configOptions: [] });
+        } else if (method === "session/prompt") {
+          update({ sessionUpdate: "user_message", messageId: `u${id}`, content: params?.prompt });
+          reply({ messageId: `u${id}` });
+          update({ sessionUpdate: "state_update", state: "running" });
+          say(id, "Now blue.");
+        }
+      });
+      return client;
+    };
+    const el = host();
+    const events: string[] = [];
+    for (const name of ["acp-connect", "acp-message", "acp-tool-call", "acp-tool-result", "acp-turn-end"])
+      el.addEventListener(name, () => events.push(name));
+    const chat = mountAcpChat(el, {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: makeTransport,
+    });
+    await chat.resume("old");
+    expect(requests.find((r) => r.method === "session/resume")?.params).toMatchObject({ sessionId: "old", replayFrom: { type: "start" } });
+    const shown = () => chat.shadowRoot.querySelector(".messages")!.textContent!;
+    expect(shown()).toContain("Paint the door red");
+    expect(shown()).not.toContain("selected: door");
+    expect(shown()).not.toContain("page://");
+    expect([...chat.shadowRoot.querySelectorAll(".res-chip")].map((c) => c.textContent)).toEqual(["The door", "b"]);
+    await until(() => shown().includes("It is red."));
+    expect(events).toEqual(["acp-connect"]);
+
+    // The same session goes on, and what happens now fires events again.
+    await chat.send("Make it blue");
+    expect(requests.filter((r) => r.method === "session/new")).toHaveLength(0);
+    expect(requests.at(-1)?.params?.sessionId).toBe("old");
+    expect(events).toEqual(["acp-connect", "acp-message", "acp-message", "acp-turn-end"]);
+
+    // One the agent doesn't have any more: an empty chat that starts over.
+    await expect(chat.resume("gone")).rejects.toThrow("No such session");
+    expect(chat.store).toBeNull();
+    expect(shown()).not.toContain("door red");
+    await chat.send("Hello");
+    expect(requests.at(-1)?.params?.sessionId).toBe("fresh");
+
+    // Sent while it is resuming: to that session, or to a new one when there is none.
+    const prompted = () => requests.filter((r) => r.method === "session/prompt").at(-1)!.params!;
+    const back = chat.resume("old");
+    await chat.send("Still there?");
+    await back;
+    expect(prompted().sessionId).toBe("old");
+    expect(JSON.stringify(prompted().prompt)).toContain("Still there?");
+    const lost = chat.resume("gone").catch((e: Error) => e.message);
+    await chat.send("Anybody?");
+    expect(await lost).toContain("No such session");
+    expect(prompted().sessionId).toBe("fresh");
+    expect(shown()).toContain("Anybody?");
+
+    // Another conversation takes its place: the first one must not come back.
+    const replaced = chat.resume("old").then(() => "resumed", () => "replaced");
+    chat.newSession();
+    expect(await replaced).toBe("replaced");
+    expect(shown()).not.toContain("door red");
+    chat.destroy();
+  });
+
+  test("a replayed message keeps what the person wrote about its resources", async () => {
+    const context = (uri: string) => `<context ref="${uri}">\nx\n</context>`;
+    const replay = async (chunks: string[]) => {
+      const [client, agent] = createMemoryTransportPair();
+      agent.onMessage((msg) => {
+        const { id, method } = msg as { id?: number; method?: string };
+        if (method === "session/resume")
+          for (const text of chunks)
+            void agent.send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { sessionId: "s", update: { sessionUpdate: "user_message_chunk", messageId: "u", content: { type: "text", text } } },
+            } as JsonRpcMessage);
+        if (id !== undefined) void agent.send({ jsonrpc: "2.0", id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} } } as JsonRpcMessage);
+      });
+      const store = new AcpSessionStore({ createTransport: () => client });
+      await store.resume("s");
+      const [message] = store.getSnapshot().messages;
+      store.dispose();
+      return [message!.text, (message!.resources ?? []).map((r) => r.uri)];
+    };
+    expect(await replay(["See p://a", `p://a\n${context("p://a")}`])).toEqual(["See p://a", ["p://a"]]);
+    expect(await replay(["See", "p://a\n", context("p://a")])).toEqual(["See", ["p://a"]]);
+    // Typed by a person, or two in one: nothing is thrown away.
+    expect(await replay(["What is ", context("this")])).toEqual([`What is ${context("this")}`, []]);
+    const two = `p://a\n${context("p://a")}\nand\np://b\n${context("p://b")}`;
+    expect(await replay([two])).toEqual([two, []]);
+  });
+
   test("an agent without MCP over ACP gets a visible notice, an event and toolsAvailable false", async () => {
     const agent = mockAgent({}, async (send, id) => finish(send, id, "hi"));
     const el = host();
@@ -817,6 +934,13 @@ describe("prompts and resources", () => {
       (await server.handleRequest({ jsonrpc: "2.0", id: 1, method, params }))!;
     const init = (await call("initialize")).result as { capabilities: Record<string, unknown> };
     expect(init.capabilities).toEqual({ tools: {}, prompts: {}, resources: {} });
+    expect((await call("server/discover")).result).toMatchObject({
+      resultType: "complete",
+      ttlMs: 0,
+      cacheScope: "private",
+      supportedVersions: ["2026-07-28"],
+      capabilities: { tools: {}, prompts: {}, resources: {} },
+    });
     expect((await call("prompts/list")).result).toEqual({
       prompts: [
         {

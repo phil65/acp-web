@@ -168,6 +168,22 @@ function userParts(blocks: readonly ContentBlock[]): {
   return { text: texts.join("\n"), images, ...(resources.length ? { resources } : {}) };
 }
 
+/**
+ * How the Claude and Codex adapters replay an embedded resource: as text, its URI and then
+ * `<context ref="URI">…</context>`, in one chunk or two (then the URI ends the text `before`).
+ * Gives the URI and the text without it; `null` for anything else, so what a person wrote stays.
+ */
+const REPLAYED_RESOURCE = /^\s*(?:(\S+)\n)?<context ref="([^"]+)">\n((?:(?!<\/context>)[\s\S])*)<\/context>\s*$/;
+
+function replayedResource(content: ContentBlock, before: string): { uri: string; before: string } | null {
+  const match = content.type === "text" ? REPLAYED_RESOURCE.exec(content.text) : null;
+  if (!match) return null;
+  const uri = match[2]!;
+  if (match[1] !== undefined) return match[1] === uri ? { uri, before } : null;
+  const text = before.trimEnd();
+  return text.endsWith(uri) ? { uri, before: text.slice(0, -uri.length) } : null;
+}
+
 function collectToolImages(toolCalls: readonly CollectedToolCall[]): { data: string; mimeType: string }[] {
   const out: { data: string; mimeType: string }[] = [];
   for (const tc of toolCalls) {
@@ -541,13 +557,14 @@ export class AcpSessionStore {
    * when `messageId` is empty) or starts a new user message.
    */
   #onUserMessageChunk(messageId: string, content: ContentBlock): void {
-    const part = userParts([content]);
     const msgs = this.#snapshot.messages;
     const matchIdx = messageId
       ? msgs.findIndex((m) => m.role === "user" && m.id === messageId)
       : msgs.length > 0 && msgs[msgs.length - 1]!.role === "user"
         ? msgs.length - 1
         : -1;
+    const replayed = replayedResource(content, msgs[matchIdx]?.text ?? "");
+    const part = replayed ? { text: "", images: [], resources: [{ uri: replayed.uri }] } : userParts([content]);
     if (matchIdx >= 0) {
       const prev = msgs[matchIdx]!;
       const nextResources =
@@ -556,7 +573,7 @@ export class AcpSessionStore {
           : undefined;
       const updated: AcpUiMessage = {
         ...prev,
-        text: prev.text + part.text,
+        text: replayed ? replayed.before : prev.text + part.text,
         images: part.images.length ? [...prev.images, ...part.images] : prev.images,
         ...(nextResources ? { resources: nextResources } : {}),
       };

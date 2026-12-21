@@ -132,7 +132,7 @@ const MCP_CONTENT = new Set(["text", "image", "audio", "resource", "resource_lin
 /**
  * A small in-browser MCP server over mutable lists of page tools, prompts and resources:
  * `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`
- * (plus `initialize` and `ping`), for the BYOK agent and, over ACP (`mcp/message`), any agent.
+ * (plus `initialize`, `server/discover` and `ping`), for the BYOK agent and, over ACP (`mcp/message`), any agent.
  */
 export function createPageToolServer(name = "page"): McpHandlerLike & {
   tools: Map<string, PageTool>;
@@ -160,6 +160,17 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
             protocolVersion: (req.params?.protocolVersion as string | undefined) ?? "2025-06-18",
             capabilities: { tools: {}, prompts: {}, resources: {} },
             serverInfo: { name, version: "1.0.0" },
+          });
+        case "server/discover":
+          // MCP 2026-07-28 has no `initialize`: clients ask this first, and some drop a server whose
+          // answer lacks `resultType`, `ttlMs` or `cacheScope`. The lists can change at any time.
+          return reply(req.id, {
+            resultType: "complete",
+            ttlMs: 0,
+            cacheScope: "private",
+            supportedVersions: ["2026-07-28"],
+            capabilities: { tools: {}, prompts: {}, resources: {} },
+            _meta: { "io.modelcontextprotocol/serverInfo": { name, version: "1.0.0" } },
           });
         case "ping":
           return reply(req.id, {});

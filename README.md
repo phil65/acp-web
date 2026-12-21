@@ -480,13 +480,22 @@ chat.open();
 | `emptyState`, `starterPrompts`, `placeholder`, `title`, `badge` | text |
 | `closable`, `open`, `theme`, `styles`, `allowRemoteImages` | layout and look |
 
-Methods: `send(text)`, `cancel()`, `newSession()`, `connect()`, `open()`, `close()`, `toggle()`,
+Methods: `send(text)`, `cancel()`, `newSession()`, `resume(sessionId)`, `connect()`, `open()`, `close()`, `toggle()`,
 `setSystemPrompt()`, `addTool()`, `addPrompt()`, `addResource()`, `updateSettings()`,
 `showSettings()`, `setFetch()`, `focus()`, `destroy()`; `store` is the current `AcpSessionStore`.
 Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp-tool-result`,
 `acp-turn-end`, `acp-error`, `acp-connect`, `acp-tools-unavailable`, `acp-prompt-run`,
 `acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`, and with `ghost`
 `acp-ghost-suggestion` (`{ text, source }`) and `acp-ghost-accepted` (`{ text, source, partial }`).
+
+**Going on with a conversation.** Keep the session's id when the chat connects, and resume it later,
+e.g. after a reload. The agent has to support `session/resume`; the replayed past fires no events:
+
+```ts
+el.addEventListener("acp-connect", (e) => localStorage.setItem("chat", e.detail.snapshot.sessionId));
+const last = localStorage.getItem("chat");
+if (last) await chat.resume(last).catch(() => {}); // gone: the next message starts a new session
+```
 
 **Prompts and resources.** Page prompts and resources are MCP prompts and resources of the same
 in-browser MCP server as the page tools, and the composer offers them:
