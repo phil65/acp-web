@@ -578,7 +578,7 @@ export function createGhostText(params: GhostTextParams): GhostText {
     const before = input.value;
     const end = before.length;
     input.setSelectionRange(end, end);
-    let done = false;
+    let done: boolean;
     try {
       // Keeps the browser's undo history; fires `input` itself.
       done = typeof document.execCommand === "function" && document.execCommand("insertText", false, part);

@@ -2379,7 +2379,7 @@ function toAnthropicMessages(history: OpenAiChatMessage[]): {
       }
       if (Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
-          let input: Record<string, unknown> = {};
+          let input: Record<string, unknown>;
           try {
             input = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
           } catch {
@@ -2455,7 +2455,7 @@ function toGeminiContents(history: OpenAiChatMessage[]): {
       if (Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
           toolIdToName.set(tc.id, tc.function.name);
-          let args: Record<string, unknown> = {};
+          let args: Record<string, unknown>;
           try {
             args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
           } catch {

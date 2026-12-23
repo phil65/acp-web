@@ -25,7 +25,7 @@ const { AcpSessionStore, createMemoryTransportPair } = await import("../src/inde
 const ui = await import("../src/ui/index.js");
 const md = await import("../src/ui/markdown.js");
 const fmt = await import("../src/ui/format.js");
-const { mountAcpChat, defineAcpChatElement, createMarkdownView, safeMarkdownUrl, loadSettings, saveSettings, defaultSettings, renderDiffView } = ui;
+const { mountAcpChat, defineAcpChatElement, createMarkdownView, safeMarkdownUrl, loadSettings, defaultSettings, renderDiffView } = ui;
 
 function sse(chunks: (object | "[DONE]")[]): Response {
   const encoder = new TextEncoder();

@@ -380,7 +380,7 @@ describe("ACP v2 MCP over ACP & capability gating", () => {
     const agentSeenNewSessions: Record<string, unknown>[] = [];
     const agentSeenResumes: Record<string, unknown>[] = [];
     const mcpResponses = new Map<number, JsonRpcMessage>();
-    let pendingResolvers = new Map<number, (msg: JsonRpcMessage) => void>();
+    const pendingResolvers = new Map<number, (msg: JsonRpcMessage) => void>();
 
     const callClient = (id: number, method: string, params: Record<string, unknown>) =>
       new Promise<JsonRpcMessage>((resolve) => {
@@ -1584,7 +1584,6 @@ describe("review fixes", () => {
       ]);
     };
     let sessionId = "";
-    let client!: AcpClient;
     const transport = createByokTransport({
       discoverModels: false,
       apiKey: "k",
@@ -1602,7 +1601,7 @@ describe("review fixes", () => {
         },
       ],
     });
-    client = new AcpClient(transport);
+    const client: AcpClient = new AcpClient(transport);
     try {
       await client.initialize();
       sessionId = (await client.newSession()).sessionId;

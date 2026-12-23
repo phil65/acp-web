@@ -652,8 +652,8 @@ export function Chat() {
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
 | `acp-web/ui/ghost` | Browser | `createGhostText` (ghost text for any textarea), `byokGhostSource`, `builtinGhostSource`, `requestByokSuggestion`, `DEFAULT_GHOST_MODELS`; loaded by `acp-web/ui` only with its `ghost` option |
-| `acp-web/bridge` | Node.js 20+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
-| `acp-web/stdio` | Node.js 20+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
+| `acp-web/bridge` | Node.js 22+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
+| `acp-web/stdio` | Node.js 22+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
 
 ## Development
 

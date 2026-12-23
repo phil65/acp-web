@@ -1336,7 +1336,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         // a failed capture just isn't attached
       }
     }
-    let context: string | ChatContextResource | null | undefined = null;
+    let context: string | ChatContextResource | null | undefined;
     try {
       context = await options.getContext?.();
     } catch {

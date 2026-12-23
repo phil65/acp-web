@@ -10,6 +10,7 @@ import {
   type SessionUpdateNotification,
 } from "../src/index.js";
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- tests read arbitrary params
 type Rpc = Record<string, unknown> & { id?: number | string; method?: string; params?: any };
 
 /** A stream's messages, kept until a receiver attaches (as the official SDK's server does). */
@@ -552,7 +553,9 @@ function body(signal: AbortSignal | undefined, chunks: string[] = []) {
       signal?.addEventListener("abort", () => {
         try {
           c.error(abortError());
-        } catch {}
+        } catch {
+          // already closed
+        }
       });
     },
     cancel() {
@@ -846,7 +849,10 @@ describe("createHttpSseTransport with replies in the POST's response", () => {
         },
       ];
       // CRLF line ends, the CR and LF in separate writes
-      for (const event of events) res.write(`data: ${JSON.stringify(event)}\r\n\r`), res.write("\n");
+      for (const event of events) {
+        res.write(`data: ${JSON.stringify(event)}\r\n\r`);
+        res.write("\n");
+      }
       res.end();
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

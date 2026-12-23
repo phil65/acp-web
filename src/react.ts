@@ -69,6 +69,8 @@ export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResul
     return () => {
       mountedRef.current--;
       setTimeout(() => {
+        // A mount counter, not a DOM node: read it late on purpose
+        // eslint-disable-next-line react-hooks/exhaustive-deps
         if (mountedRef.current === 0 || storeRef.current?.store !== store) store.dispose();
       }, 0);
     };

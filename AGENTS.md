@@ -8,7 +8,8 @@ Usage: `README.md`; ideas not built yet: `docs/roadmap.md`.
 
 ```bash
 bun install
-bun run test:all         # build, type check, Bun tests, Node smoke test, npm pack test (what CI runs)
+bun run test:all         # format check, lint, build, type check, Bun tests, Node smoke test, npm pack test (what CI runs)
+bun run fmt              # bun fmt; typecheck is bun check, tsc only builds dist/ and checks the packed package
 bun test test/ui.test.ts # one file
 ```
 

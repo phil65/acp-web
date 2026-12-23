@@ -69,6 +69,7 @@ const SAFE_LINK = /^(?:https?|mailto|tel):/i;
  */
 export function safeMarkdownUrl(url: string, key: "href" | "src", allowRemoteImages = false): string | null {
   // Control characters and spaces are ignored by URL parsers: "java\tscript:" is "javascript:".
+  // eslint-disable-next-line no-control-regex
   const compact = url.replace(/[\u0000- \u007f-\u009f]/g, "");
   if (key === "src") return allowRemoteImages && /^https?:/i.test(compact) ? url : null;
   if (compact.startsWith("//") || compact.startsWith("\\") || compact.startsWith("/\\")) return null;
