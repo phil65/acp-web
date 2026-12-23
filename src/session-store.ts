@@ -157,7 +157,8 @@ function userParts(blocks: readonly ContentBlock[]): {
       else texts.push(b.text);
     } else if (b.type === "image") {
       images.push({ data: b.data, mimeType: b.mimeType });
-      if (meta && typeof meta.uri === "string") resources.push({ uri: meta.uri, ...(name ? { name } : {}), mimeType: b.mimeType });
+      if (meta && typeof meta.uri === "string")
+        resources.push({ uri: meta.uri, ...(name ? { name } : {}), mimeType: b.mimeType });
     } else if (b.type === "resource") {
       const mimeType = b.resource.mimeType ?? undefined;
       resources.push({ uri: b.resource.uri, ...(name ? { name } : {}), ...(mimeType ? { mimeType } : {}) });
@@ -398,9 +399,7 @@ export class AcpSessionStore {
           agentCapabilities: initRes.capabilities ?? null,
           promptDelivery: client.promptDelivery,
           configOptions: sessRes.configOptions ?? this.#snapshot.configOptions,
-          availableCommands: sawCommandsUpdate
-            ? this.#snapshot.availableCommands
-            : (sessRes.availableCommands ?? []),
+          availableCommands: sawCommandsUpdate ? this.#snapshot.availableCommands : (sessRes.availableCommands ?? []),
           error: null,
         });
         return sessionId;
@@ -440,8 +439,7 @@ export class AcpSessionStore {
       if (!delivery) return;
     }
 
-    const blocks: ContentBlock[] =
-      typeof content === "string" ? [{ type: "text", text: content }] : content;
+    const blocks: ContentBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : content;
     const entry: PendingSend = {
       id: `msg_${this.#msgSeq++}`,
       blocks,
@@ -568,9 +566,7 @@ export class AcpSessionStore {
     if (matchIdx >= 0) {
       const prev = msgs[matchIdx]!;
       const nextResources =
-        prev.resources || part.resources
-          ? [...(prev.resources ?? []), ...(part.resources ?? [])]
-          : undefined;
+        prev.resources || part.resources ? [...(prev.resources ?? []), ...(part.resources ?? [])] : undefined;
       const updated: AcpUiMessage = {
         ...prev,
         text: replayed ? replayed.before : prev.text + part.text,
@@ -700,10 +696,7 @@ export class AcpSessionStore {
           const replacedContent =
             u.content !== undefined
               ? (u.content ?? [])
-                  .filter(
-                    (item): item is { type: "content"; content: ContentBlock } =>
-                      item.type === "content",
-                  )
+                  .filter((item): item is { type: "content"; content: ContentBlock } => item.type === "content")
                   .map((item) => item.content)
               : undefined;
           const replacedDiffs =
@@ -716,10 +709,7 @@ export class AcpSessionStore {
             updatedTools[idx] = {
               ...prev,
               name: nextName,
-              title:
-                u.title !== undefined
-                  ? (u.title ?? nextName ?? prev.toolCallId)
-                  : prev.title,
+              title: u.title !== undefined ? (u.title ?? nextName ?? prev.toolCallId) : prev.title,
               kind: u.kind !== undefined ? u.kind : prev.kind,
               status: u.status !== undefined ? (u.status ?? "pending") : prev.status,
               rawInput: u.rawInput !== undefined ? u.rawInput : prev.rawInput,
@@ -764,7 +754,13 @@ export class AcpSessionStore {
               const prev = updatedTools[idx]!;
               updatedTools[idx] = { ...prev, diffs: [...(prev.diffs ?? []), diff] };
             } else {
-              updatedTools.push({ toolCallId: u.toolCallId, title: u.toolCallId, status: "in_progress", content: [], diffs: [diff] });
+              updatedTools.push({
+                toolCallId: u.toolCallId,
+                title: u.toolCallId,
+                status: "in_progress",
+                content: [],
+                diffs: [diff],
+              });
             }
             return { ...m, toolCalls: updatedTools };
           });
@@ -816,9 +812,7 @@ export class AcpSessionStore {
             this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }));
           }
           const nextStatus =
-            this.#outstanding === 0 && this.#snapshot.status === "streaming"
-              ? ("ready" as const)
-              : undefined;
+            this.#outstanding === 0 && this.#snapshot.status === "streaming" ? ("ready" as const) : undefined;
           if (usage || nextStatus) {
             this.#setState({
               ...(usage ? { usage } : {}),
@@ -869,9 +863,7 @@ export class AcpSessionStore {
   /** Convenience shortcut for switching the active model via `session/set_config_option`. */
   async setModel(modelId: string): Promise<void> {
     await this.connect();
-    const modelOpt = this.#snapshot.configOptions.find(
-      (opt) => opt.type === "select" && opt.category === "model",
-    );
+    const modelOpt = this.#snapshot.configOptions.find((opt) => opt.type === "select" && opt.category === "model");
     return this.setConfigOption(modelOpt?.configId ?? "model", modelId);
   }
 

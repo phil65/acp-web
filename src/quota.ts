@@ -152,8 +152,7 @@ export function parseOpenRouterQuota(key: unknown, credits?: unknown, now: numbe
   const totalCredits = num(c.total_credits);
   const totalUsage = num(c.total_usage);
   if (totalCredits !== undefined || totalUsage !== undefined) {
-    const remaining =
-      totalCredits !== undefined && totalUsage !== undefined ? totalCredits - totalUsage : undefined;
+    const remaining = totalCredits !== undefined && totalUsage !== undefined ? totalCredits - totalUsage : undefined;
     const meter: QuotaMeter = { meterId: "balance", label: "Balance" };
     setIf(
       meter,

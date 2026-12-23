@@ -166,11 +166,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
     if (allowOrigins.includes(origin)) return true;
     try {
       const parsed = new URL(origin);
-      if (
-        parsed.hostname === "localhost" ||
-        parsed.hostname === "127.0.0.1" ||
-        parsed.hostname === "[::1]"
-      ) {
+      if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]") {
         return true;
       }
     } catch {
@@ -362,9 +358,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
             SESSION_SETUP_METHODS.has(parsed.method)
           ) {
             const params = (parsed.params ?? {}) as Record<string, unknown>;
-            const existing = Array.isArray(params.mcpServers)
-              ? (params.mcpServers as { name?: string }[])
-              : [];
+            const existing = Array.isArray(params.mcpServers) ? (params.mcpServers as { name?: string }[]) : [];
             const existingNames = new Set(existing.map((s) => s?.name).filter(Boolean));
             const merged = [...existing];
             const useV1StdioShape = parsed.method === "session/load" || agentProtocol === "v1";
@@ -375,9 +369,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
                 name: srv.name,
                 command: srv.command,
                 args: srv.args ?? [],
-                env: srv.env
-                  ? Object.entries(srv.env).map(([name, value]) => ({ name, value }))
-                  : [],
+                env: srv.env ? Object.entries(srv.env).map(([name, value]) => ({ name, value })) : [],
               };
               merged.push(entry as { name?: string });
             }

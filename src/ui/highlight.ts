@@ -130,7 +130,10 @@ export function createLazyHighlighter(options: HighlightOptions = {}): LazyHighl
   for (const id of langs) aliases.set(id, id);
   const loaded = new Set<string>(); // fence names that highlight now
   const loading = new Map<string, Promise<void>>();
-  let base: Promise<{ core: { createHighlighter(o: unknown): Promise<HighlighterInstance> }; themes: Theme[] } | null> | null = null;
+  let base: Promise<{
+    core: { createHighlighter(o: unknown): Promise<HighlighterInstance> };
+    themes: Theme[];
+  } | null> | null = null;
   let highlighter: HighlighterInstance | null = null;
   let themeNames = { light: "", dark: "" };
   const languages: Language[] = [];

@@ -25,7 +25,15 @@ const { AcpSessionStore, createMemoryTransportPair } = await import("../src/inde
 const ui = await import("../src/ui/index.js");
 const md = await import("../src/ui/markdown.js");
 const fmt = await import("../src/ui/format.js");
-const { mountAcpChat, defineAcpChatElement, createMarkdownView, safeMarkdownUrl, loadSettings, defaultSettings, renderDiffView } = ui;
+const {
+  mountAcpChat,
+  defineAcpChatElement,
+  createMarkdownView,
+  safeMarkdownUrl,
+  loadSettings,
+  defaultSettings,
+  renderDiffView,
+} = ui;
 
 function sse(chunks: (object | "[DONE]")[]): Response {
   const encoder = new TextEncoder();
@@ -137,7 +145,11 @@ describe("markdown rendering", () => {
     assertInert(el);
     const a = el.querySelector("a")!;
     expect(a.getAttribute("title")).toBe('x" onclick="alert(1)');
-    expect(Array.from(a.attributes).map((x) => x.name).sort()).toEqual(["data-markdown", "href", "rel", "target", "title"]);
+    expect(
+      Array.from(a.attributes)
+        .map((x) => x.name)
+        .sort(),
+    ).toEqual(["data-markdown", "href", "rel", "target", "title"]);
   });
 
   test("images in the Markdown are not loaded unless allowed", async () => {
@@ -146,13 +158,23 @@ describe("markdown rendering", () => {
     const allowed = document.createElement("div");
     const view = createMarkdownView(allowed, { allowRemoteImages: true });
     view.update("![x](https://cdn.example/p.png) ![y](data:image/png;base64,AAAA)", false);
-    expect(Array.from(allowed.querySelectorAll("img")).map((i) => i.getAttribute("src"))).toEqual(["https://cdn.example/p.png"]);
+    expect(Array.from(allowed.querySelectorAll("img")).map((i) => i.getAttribute("src"))).toEqual([
+      "https://cdn.example/p.png",
+    ]);
   });
 
   test("HTML split across stream chunks stays inert at every step", async () => {
     const el = document.createElement("div");
     const view = createMarkdownView(el);
-    const chunks = ["Hello <im", "g src=x on", "error=alert(1)> and <scr", "ipt>alert(2)</sc", "ript> [x](javas", "cript:alert(3)) **do", "ne**"];
+    const chunks = [
+      "Hello <im",
+      "g src=x on",
+      "error=alert(1)> and <scr",
+      "ipt>alert(2)</sc",
+      "ript> [x](javas",
+      "cript:alert(3)) **do",
+      "ne**",
+    ];
     let text = "";
     for (const chunk of chunks) {
       text += chunk;
@@ -216,8 +238,15 @@ describe("usage line", () => {
   });
 
   test("the tooltip has the session's token total", () => {
-    const context = { used: 10, size: 100, cost: null, cumulativeUsage: { totalTokens: 900, inputTokens: 700, outputTokens: 200 } };
-    expect(fmt.usageLine(null, context, []).title).toBe("Context: 10 of 100 tokens\nSession tokens so far: ↑700 / ↓200 tokens");
+    const context = {
+      used: 10,
+      size: 100,
+      cost: null,
+      cumulativeUsage: { totalTokens: 900, inputTokens: 700, outputTokens: 200 },
+    };
+    expect(fmt.usageLine(null, context, []).title).toBe(
+      "Context: 10 of 100 tokens\nSession tokens so far: ↑700 / ↓200 tokens",
+    );
   });
 
   test("quotaPage: an exhausted pool's page first, web links only", () => {
@@ -273,7 +302,8 @@ describe("mountAcpChat", () => {
     const seen: Record<string, unknown>[] = [];
     const el = host();
     const events: string[] = [];
-    for (const name of ["acp-message", "acp-turn-end", "acp-connect"]) el.addEventListener(name, () => events.push(name));
+    for (const name of ["acp-message", "acp-turn-end", "acp-connect"])
+      el.addEventListener(name, () => events.push(name));
     const chat = mountAcpChat(el, {
       storage,
       systemPrompt: () => "Be brief.",
@@ -308,12 +338,19 @@ describe("mountAcpChat", () => {
   });
 
   test("links a quota pool's usage page next to the usage line, web links only", async () => {
-    let pools: unknown[] = [{ poolId: "plan", label: "Plan", url: "https://example.com/usage", meters: [{ meterId: "m", usedPercent: 40 }] }];
+    let pools: unknown[] = [
+      { poolId: "plan", label: "Plan", url: "https://example.com/usage", meters: [{ meterId: "m", usedPercent: 40 }] },
+    ];
     const [client, agent] = createMemoryTransportPair();
     agent.onMessage((msg) => {
       if (!("method" in msg) || !("id" in msg)) return;
       const send = (m: JsonRpcMessage) => void agent.send(m);
-      if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: { quota: {} } } });
+      if (msg.method === "initialize")
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: { quota: {} } },
+        });
       else if (msg.method === "quota/status") send({ jsonrpc: "2.0", id: msg.id, result: { pools } });
       else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
     });
@@ -329,7 +366,9 @@ describe("mountAcpChat", () => {
     expect(link().rel).toBe("noopener noreferrer");
     expect(chat.shadowRoot.querySelector(".usage")!.textContent).toBe("Plan 40%");
     // A snapshot whose link is not a web link: no link at all.
-    pools = [{ poolId: "plan", label: "Plan", url: "javascript:alert(1)", meters: [{ meterId: "m", usedPercent: 41 }] }];
+    pools = [
+      { poolId: "plan", label: "Plan", url: "javascript:alert(1)", meters: [{ meterId: "m", usedPercent: 41 }] },
+    ];
     void agent.send({ jsonrpc: "2.0", method: "quota/status_update", params: { pools } });
     await until(() => link().hidden);
     expect(link().hasAttribute("href")).toBe(false);
@@ -341,18 +380,31 @@ describe("mountAcpChat", () => {
     const el = host();
     const toolEvents: string[] = [];
     el.addEventListener("acp-tool-call", (e) => toolEvents.push(`call:${(e as CustomEvent).detail.toolCall.title}`));
-    el.addEventListener("acp-tool-result", (e) => toolEvents.push(`result:${(e as CustomEvent).detail.toolCall.status}`));
+    el.addEventListener("acp-tool-result", (e) =>
+      toolEvents.push(`result:${(e as CustomEvent).detail.toolCall.status}`),
+    );
     const seen: Record<string, unknown>[] = [];
     const chat = mountAcpChat(el, {
       storage,
-      toolRenderers: { set_color: ({ toolCall, element }) => (element.textContent = `color: ${JSON.stringify(toolCall.rawInput)}`) },
+      toolRenderers: {
+        set_color: ({ toolCall, element }) => (element.textContent = `color: ${JSON.stringify(toolCall.rawInput)}`),
+      },
       fetch: byokFetch(
         [
           [
             {
               choices: [
                 {
-                  delta: { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "set_color", arguments: '{"color":"red"}' } }] },
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "c1",
+                        type: "function",
+                        function: { name: "set_color", arguments: '{"color":"red"}' },
+                      },
+                    ],
+                  },
                   finish_reason: "tool_calls",
                 },
               ],
@@ -388,7 +440,10 @@ describe("mountAcpChat", () => {
   });
 
   /** A mock ACP v2 agent over a memory transport; `caps` are its session capabilities. */
-  function mockAgent(caps: Record<string, unknown>, onPrompt: (send: (m: JsonRpcMessage) => void, id: unknown, ask: () => Promise<JsonRpcMessage>) => Promise<void>) {
+  function mockAgent(
+    caps: Record<string, unknown>,
+    onPrompt: (send: (m: JsonRpcMessage) => void, id: unknown, ask: () => Promise<JsonRpcMessage>) => Promise<void>,
+  ) {
     const [client, agent] = createMemoryTransportPair();
     const seenNew: Record<string, unknown>[] = [];
     let nextId = 100;
@@ -401,7 +456,15 @@ describe("mountAcpChat", () => {
       }
       if (!("method" in msg) || !("id" in msg)) return;
       if (msg.method === "initialize") {
-        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "mock", title: "Mock Agent", version: "1" }, capabilities: { session: caps } } });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "mock", title: "Mock Agent", version: "1" },
+            capabilities: { session: caps },
+          },
+        });
       } else if (msg.method === "session/new") {
         seenNew.push(msg.params as Record<string, unknown>);
         send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
@@ -432,9 +495,20 @@ describe("mountAcpChat", () => {
   }
 
   const finish = (send: (m: JsonRpcMessage) => void, id: unknown, text: string) => {
-    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text } } } });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text } },
+      },
+    });
     send({ jsonrpc: "2.0", id: id as number, result: { messageId: "u1" } });
-    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } } });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } },
+    });
   };
 
   test("permission requests show in the chat and answer with the user's choice", async () => {
@@ -457,7 +531,9 @@ describe("mountAcpChat", () => {
     expect(buttons.map((b) => b.textContent)).toEqual(["Allow once", "Reject"]);
     buttons[1]!.click();
     await sending;
-    expect((answer as unknown as { result: unknown }).result).toEqual({ outcome: { outcome: "selected", optionId: "no" } });
+    expect((answer as unknown as { result: unknown }).result).toEqual({
+      outcome: { outcome: "selected", optionId: "no" },
+    });
     expect(root.querySelector(".permission")).toBeNull();
     chat.destroy();
   });
@@ -489,22 +565,47 @@ describe("mountAcpChat", () => {
         if (!method || id === undefined) return;
         requests.push({ method, params });
         const update = (u: Record<string, unknown>) =>
-          void agent.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params?.sessionId, update: u } } as JsonRpcMessage);
+          void agent.send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: params?.sessionId, update: u },
+          } as JsonRpcMessage);
         const reply = (result: unknown) => void agent.send({ jsonrpc: "2.0", id, result } as JsonRpcMessage);
         const say = (n: number, text: string) => {
           update({ sessionUpdate: "agent_message_chunk", messageId: `a${n}`, content: { type: "text", text } });
           update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
         };
-        if (method === "initialize") reply({ protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities: { session: { resume: {} } } });
+        if (method === "initialize")
+          reply({
+            protocolVersion: 2,
+            info: { name: "mock", version: "1" },
+            capabilities: { session: { resume: {} } },
+          });
         else if (method === "session/new") reply({ sessionId: "fresh", configOptions: [] });
         else if (method === "session/resume") {
           if (params?.sessionId !== "old")
-            return void agent.send({ jsonrpc: "2.0", id, error: { code: -32002, message: "No such session" } } as JsonRpcMessage);
+            return void agent.send({
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32002, message: "No such session" },
+            } as JsonRpcMessage);
           // An embedded resource comes back as text, from Codex in one chunk, from Claude in two.
           const context = (uri: string) => `<context ref="${uri}">\nselected: door\n</context>`;
-          for (const text of ["Paint the ", "door red", `page://a/The%20door\n${context("page://a/The%20door")}`, "page://b", `\n${context("page://b")}`])
+          for (const text of [
+            "Paint the ",
+            "door red",
+            `page://a/The%20door\n${context("page://a/The%20door")}`,
+            "page://b",
+            `\n${context("page://b")}`,
+          ])
             update({ sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text } });
-          update({ sessionUpdate: "tool_call_update", toolCallId: "t1", title: "paint", status: "completed", content: [] });
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "t1",
+            title: "paint",
+            status: "completed",
+            content: [],
+          });
           say(1, "It is red.");
           reply({ configOptions: [] });
         } else if (method === "session/prompt") {
@@ -525,7 +626,10 @@ describe("mountAcpChat", () => {
       createTransport: makeTransport,
     });
     await chat.resume("old");
-    expect(requests.find((r) => r.method === "session/resume")?.params).toMatchObject({ sessionId: "old", replayFrom: { type: "start" } });
+    expect(requests.find((r) => r.method === "session/resume")?.params).toMatchObject({
+      sessionId: "old",
+      replayFrom: { type: "start" },
+    });
     const shown = () => chat.shadowRoot.querySelector(".messages")!.textContent!;
     expect(shown()).toContain("Paint the door red");
     expect(shown()).not.toContain("selected: door");
@@ -561,7 +665,10 @@ describe("mountAcpChat", () => {
     expect(shown()).toContain("Anybody?");
 
     // Another conversation takes its place: the first one must not come back.
-    const replaced = chat.resume("old").then(() => "resumed", () => "replaced");
+    const replaced = chat.resume("old").then(
+      () => "resumed",
+      () => "replaced",
+    );
     chat.newSession();
     expect(await replaced).toBe("replaced");
     expect(shown()).not.toContain("door red");
@@ -579,9 +686,17 @@ describe("mountAcpChat", () => {
             void agent.send({
               jsonrpc: "2.0",
               method: "session/update",
-              params: { sessionId: "s", update: { sessionUpdate: "user_message_chunk", messageId: "u", content: { type: "text", text } } },
+              params: {
+                sessionId: "s",
+                update: { sessionUpdate: "user_message_chunk", messageId: "u", content: { type: "text", text } },
+              },
             } as JsonRpcMessage);
-        if (id !== undefined) void agent.send({ jsonrpc: "2.0", id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} } } as JsonRpcMessage);
+        if (id !== undefined)
+          void agent.send({
+            jsonrpc: "2.0",
+            id,
+            result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} },
+          } as JsonRpcMessage);
       });
       const store = new AcpSessionStore({ createTransport: () => client });
       await store.resume("s");
@@ -630,7 +745,9 @@ describe("mountAcpChat", () => {
     await chat.connect();
     expect(chat.toolsAvailable).toBe(true);
     expect(chat.shadowRoot.querySelector(".notice")).toBeNull();
-    expect((agent.seenNew[0]!.mcpServers as { type: string; name: string }[]).map((s) => [s.type, s.name])).toEqual([["acp", "page"]]);
+    expect((agent.seenNew[0]!.mcpServers as { type: string; name: string }[]).map((s) => [s.type, s.name])).toEqual([
+      ["acp", "page"],
+    ]);
     chat.destroy();
   });
 
@@ -680,7 +797,9 @@ describe("mountAcpChat", () => {
 
 describe("code highlighting (@pierre/highlights, optional)", () => {
   const codeAnswer = (lang: string, code: string) =>
-    byokFetch([[{ choices: [{ delta: { content: "```" + lang + "\n" + code + "\n```\n" }, finish_reason: "stop" }] }, "[DONE]"]]);
+    byokFetch([
+      [{ choices: [{ delta: { content: "```" + lang + "\n" + code + "\n```\n" }, finish_reason: "stop" }] }, "[DONE]"],
+    ]);
   const keyStorage = () => memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-test" }) });
   const code = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector(".msg-assistant pre code");
 
@@ -710,7 +829,11 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
   });
 
   test("an unknown language and a failing load leave the code plain", async () => {
-    const unknown = mountAcpChat(host(), { storage: keyStorage(), highlight: true, fetch: codeAnswer("brainfuck", "+++[>++<-]") });
+    const unknown = mountAcpChat(host(), {
+      storage: keyStorage(),
+      highlight: true,
+      fetch: codeAnswer("brainfuck", "+++[>++<-]"),
+    });
     await unknown.send("code");
     await until(() => code(unknown));
     await new Promise((r) => setTimeout(r, 100));
@@ -721,7 +844,13 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
     let loads = 0;
     const failing = mountAcpChat(host(), {
       storage: keyStorage(),
-      highlight: { langs: ["python"], load: async () => { loads++; throw new Error("offline"); } },
+      highlight: {
+        langs: ["python"],
+        load: async () => {
+          loads++;
+          throw new Error("offline");
+        },
+      },
       fetch: codeAnswer("py", "print('hi')"),
     });
     await failing.send("code");
@@ -778,7 +907,9 @@ describe("diff view", () => {
       "const b = '<img src=x onerror=alert(1)>';",
       "- a removed line that looks like a header",
     ]);
-    expect(first.querySelector(".diff-line.add .diff-code")!.textContent).toBe("const b = '<script>alert(2)</script>';");
+    expect(first.querySelector(".diff-line.add .diff-code")!.textContent).toBe(
+      "const b = '<script>alert(2)</script>';",
+    );
     expect((first as HTMLDetailsElement).open).toBe(true);
   });
 
@@ -789,27 +920,61 @@ describe("diff view", () => {
     expect(el.querySelector("b")).toBeNull();
     const long = document.createElement("div");
     const lines = Array.from({ length: 200 }, (_, i) => `+line ${i}`);
-    renderDiffView({ type: "diff", changes: [], patch: { format: "git_patch", content: `--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,200 @@\n${lines.join("\n")}` } }, long);
+    renderDiffView(
+      {
+        type: "diff",
+        changes: [],
+        patch: { format: "git_patch", content: `--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,200 @@\n${lines.join("\n")}` },
+      },
+      long,
+    );
     expect((long.querySelector(".diff-file") as HTMLDetailsElement).open).toBe(false);
     // Wrong hunk counts: the next file header still starts a new file.
     const wrong = document.createElement("div");
-    renderDiffView({ type: "diff", changes: [], patch: { format: "git_patch", content: "diff --git a/a b/a\n@@ -1,9 +1,9 @@\n-a\n+b\ndiff --git a/c b/c\n@@ -1 +1 @@\n-c\n+d" } }, wrong);
+    renderDiffView(
+      {
+        type: "diff",
+        changes: [],
+        patch: {
+          format: "git_patch",
+          content: "diff --git a/a b/a\n@@ -1,9 +1,9 @@\n-a\n+b\ndiff --git a/c b/c\n@@ -1 +1 @@\n-c\n+d",
+        },
+      },
+      wrong,
+    );
     expect(Array.from(wrong.querySelectorAll(".diff-file .diff-path")).map((p) => p.textContent)).toEqual(["a", "c"]);
     expect(long.querySelectorAll(".diff-line.add").length).toBe(200);
   });
 
   test("diff content of a tool call shows in its card; renderDiff replaces the view", async () => {
-    const diff = { type: "diff", changes: [{ operation: "modify", path: "a.ts" }], patch: { format: "git_patch", content: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" } };
+    const diff = {
+      type: "diff",
+      changes: [{ operation: "modify", path: "a.ts" }],
+      patch: { format: "git_patch", content: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" },
+    };
     const [client, agent] = createMemoryTransportPair();
     agent.onMessage((msg) => {
       if (!("method" in msg) || !("id" in msg)) return;
       const send = (m: JsonRpcMessage) => void agent.send(m);
-      const update = (u: unknown) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
-      if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} } });
+      const update = (u: unknown) =>
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
+      if (msg.method === "initialize")
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} },
+        });
       else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
       else if (msg.method === "session/prompt") {
         send({ jsonrpc: "2.0", id: msg.id, result: { messageId: "u1" } });
-        update({ sessionUpdate: "tool_call_update", toolCallId: "t1", title: "Edit a.ts", kind: "edit", status: "completed", content: [diff] });
+        update({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "t1",
+          title: "Edit a.ts",
+          kind: "edit",
+          status: "completed",
+          content: [diff],
+        });
         update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
       }
     });
@@ -828,12 +993,34 @@ describe("diff view", () => {
     agent2.onMessage((msg) => {
       if (!("method" in msg) || !("id" in msg)) return;
       const send = (m: JsonRpcMessage) => void agent2.send(m);
-      if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} } });
+      if (msg.method === "initialize")
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} },
+        });
       else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
       else if (msg.method === "session/prompt") {
         send({ jsonrpc: "2.0", id: msg.id, result: { messageId: "u1" } });
-        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "tool_call_update", toolCallId: "t1", title: "Edit", status: "completed", content: [diff] } } });
-        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } } });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "s1",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "t1",
+              title: "Edit",
+              status: "completed",
+              content: [diff],
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "s1", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } },
+        });
       }
     });
     const custom = mountAcpChat(host(), {
@@ -853,26 +1040,41 @@ describe("diff view", () => {
 
 describe("prompts and resources", () => {
   const { fillPromptTemplate, renderPagePrompt, createPageToolServer } = ui;
-  const httpStorage = () => memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) });
+  const httpStorage = () =>
+    memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) });
 
   /** A mock ACP v2 agent that records each prompt and answers "ok"; may announce slash commands. */
   function promptAgent(caps: Record<string, unknown>, commands?: Record<string, unknown>[]) {
     const [client, agent] = createMemoryTransportPair();
     const prompts: Record<string, unknown>[][] = [];
     const send = (m: JsonRpcMessage) => void agent.send(m);
-    const update = (u: Record<string, unknown>) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
+    const update = (u: Record<string, unknown>) =>
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
     agent.onMessage((msg) => {
       if (!("method" in msg) || !("id" in msg)) return;
       if (msg.method === "initialize") {
-        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "mock", title: "Mock Agent", version: "1" }, capabilities: { session: caps } } });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 2,
+            info: { name: "mock", title: "Mock Agent", version: "1" },
+            capabilities: { session: caps },
+          },
+        });
       } else if (msg.method === "session/new") {
         send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
-        if (commands) setTimeout(() => update({ sessionUpdate: "available_commands_update", availableCommands: commands }), 0);
+        if (commands)
+          setTimeout(() => update({ sessionUpdate: "available_commands_update", availableCommands: commands }), 0);
       } else if (msg.method === "session/prompt") {
         const prompt = (msg.params as { prompt: Record<string, unknown>[] }).prompt;
         prompts.push(prompt);
         update({ sessionUpdate: "user_message", messageId: `u${prompts.length}`, content: prompt });
-        update({ sessionUpdate: "agent_message_chunk", messageId: `a${prompts.length}`, content: { type: "text", text: "ok" } });
+        update({
+          sessionUpdate: "agent_message_chunk",
+          messageId: `a${prompts.length}`,
+          content: { type: "text", text: "ok" },
+        });
         send({ jsonrpc: "2.0", id: msg.id, result: { messageId: `u${prompts.length}` } });
         update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
       }
@@ -882,7 +1084,9 @@ describe("prompts and resources", () => {
 
   const composerInput = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector("textarea")!;
   const menuItems = (chat: { shadowRoot: ShadowRoot }) =>
-    Array.from(chat.shadowRoot.querySelectorAll(".menu:not([hidden]) .menu-item")).map((el) => el.querySelector(".menu-name")!.textContent);
+    Array.from(chat.shadowRoot.querySelectorAll(".menu:not([hidden]) .menu-item")).map(
+      (el) => el.querySelector(".menu-name")!.textContent,
+    );
   /** Types `text` (caret at the end, or at `caret`) as an input event would. */
   const type = (chat: { shadowRoot: ShadowRoot }, text: string, caret = text.length) => {
     const input = composerInput(chat);
@@ -913,23 +1117,38 @@ describe("prompts and resources", () => {
   };
 
   test("fillPromptTemplate and renderPagePrompt", async () => {
-    expect(fillPromptTemplate(review.template, { file: "a.ts" }, review.arguments)).toBe("Review a.ts. Focus: . Keep {braces}.");
+    expect(fillPromptTemplate(review.template, { file: "a.ts" }, review.arguments)).toBe(
+      "Review a.ts. Focus: . Keep {braces}.",
+    );
     expect(fillPromptTemplate("{x}{x} {y}", { x: "1", y: "<b>" })).toBe("11 <b>");
     expect(await renderPagePrompt(review, { file: "b.ts", focus: "names" })).toEqual([
       { type: "text", text: "Review b.ts. Focus: names. Keep {braces}." },
     ]);
     const blocks = await renderPagePrompt(
-      { name: "f", template: async (a) => [{ type: "text", text: `hi ${a.who}` }, { type: "image", data: "AAAA", mimeType: "image/png" }] },
+      {
+        name: "f",
+        template: async (a) => [
+          { type: "text", text: `hi ${a.who}` },
+          { type: "image", data: "AAAA", mimeType: "image/png" },
+        ],
+      },
       { who: "you" },
     );
-    expect(blocks).toEqual([{ type: "text", text: "hi you" }, { type: "image", data: "AAAA", mimeType: "image/png" }]);
+    expect(blocks).toEqual([
+      { type: "text", text: "hi you" },
+      { type: "image", data: "AAAA", mimeType: "image/png" },
+    ]);
   });
 
   test("the page MCP server answers prompts/* and resources/*", async () => {
     const server = createPageToolServer();
     server.prompts.set("review", review);
     server.resources.set(recipe.uri, recipe);
-    server.resources.set("page://bytes", { uri: "page://bytes", name: "Bytes", read: () => new Uint8Array([1, 2, 255]) });
+    server.resources.set("page://bytes", {
+      uri: "page://bytes",
+      name: "Bytes",
+      read: () => new Uint8Array([1, 2, 255]),
+    });
     const call = async (method: string, params: Record<string, unknown> = {}) =>
       (await server.handleRequest({ jsonrpc: "2.0", id: 1, method, params }))!;
     const init = (await call("initialize")).result as { capabilities: Record<string, unknown> };
@@ -946,7 +1165,10 @@ describe("prompts and resources", () => {
         {
           name: "review",
           description: "Review a file",
-          arguments: [{ name: "file", description: "Path", required: true }, { name: "focus", description: "What to look at" }],
+          arguments: [
+            { name: "file", description: "Path", required: true },
+            { name: "focus", description: "What to look at" },
+          ],
         },
       ],
     });
@@ -958,7 +1180,12 @@ describe("prompts and resources", () => {
     expect((await call("prompts/get", { name: "nope" })).error?.code).toBe(-32602);
     expect((await call("resources/list")).result).toEqual({
       resources: [
-        { uri: "page://recipe", name: "Current recipe", description: "The recipe on screen", mimeType: "text/markdown" },
+        {
+          uri: "page://recipe",
+          name: "Current recipe",
+          description: "The recipe on screen",
+          mimeType: "text/markdown",
+        },
         { uri: "page://bytes", name: "Bytes" },
       ],
     });
@@ -982,10 +1209,19 @@ describe("prompts and resources", () => {
 
   test("the / menu lists page prompts and agent commands, filters and inserts commands", async () => {
     const agent = promptAgent({}, [
-      { type: "command", name: "compact", description: "Compact the context", input: { type: "text", hint: "instructions" } },
+      {
+        type: "command",
+        name: "compact",
+        description: "Compact the context",
+        input: { type: "text", hint: "instructions" },
+      },
       { type: "command", name: "review-pr", description: "Review a pull request" },
     ]);
-    const chat = mountAcpChat(host(), { storage: httpStorage(), createTransport: () => agent.transport, prompts: [review, summary] });
+    const chat = mountAcpChat(host(), {
+      storage: httpStorage(),
+      createTransport: () => agent.transport,
+      prompts: [review, summary],
+    });
     await chat.connect();
     await until(() => chat.store!.getSnapshot().availableCommands.length === 2);
     type(chat, "/");
@@ -1032,7 +1268,11 @@ describe("prompts and resources", () => {
     const el = host();
     const runs: unknown[] = [];
     el.addEventListener("acp-prompt-run", (e) => runs.push((e as CustomEvent).detail));
-    const chat = mountAcpChat(el, { storage: httpStorage(), createTransport: () => agent.transport, prompts: [summary] });
+    const chat = mountAcpChat(el, {
+      storage: httpStorage(),
+      createTransport: () => agent.transport,
+      prompts: [summary],
+    });
     chat.addPrompt(review);
     type(chat, "/sum");
     key(chat, "Enter");
@@ -1047,7 +1287,10 @@ describe("prompts and resources", () => {
     expect(form.hasAttribute("hidden")).toBe(false);
     const inputs = Array.from(form.querySelectorAll("input"));
     expect(inputs.map((i) => i.getAttribute("aria-label"))).toEqual(["file", "focus"]);
-    expect(Array.from(form.querySelectorAll(".field > span")).map((s) => s.textContent)).toEqual(["file", "focus (optional)"]);
+    expect(Array.from(form.querySelectorAll(".field > span")).map((s) => s.textContent)).toEqual([
+      "file",
+      "focus (optional)",
+    ]);
     // A required argument left empty: not sent, the field is marked.
     key(chat, "Enter", inputs[1]!);
     expect(inputs[0]!.hasAttribute("aria-invalid")).toBe(true);
@@ -1068,8 +1311,16 @@ describe("prompts and resources", () => {
     expect(agent.prompts[2]).toEqual([{ type: "text", text: "Explain fillets and chamfers." }]);
     expect(runs).toEqual([
       { name: "summarize", arguments: {}, content: [{ type: "text", text: "Summarize this page." }] },
-      { name: "review", arguments: { file: "src/<main>.ts", focus: "" }, content: [{ type: "text", text: "Review src/<main>.ts. Focus: . Keep {braces}." }] },
-      { name: "explain", arguments: { topic: "fillets and chamfers" }, content: [{ type: "text", text: "Explain fillets and chamfers." }] },
+      {
+        name: "review",
+        arguments: { file: "src/<main>.ts", focus: "" },
+        content: [{ type: "text", text: "Review src/<main>.ts. Focus: . Keep {braces}." }],
+      },
+      {
+        name: "explain",
+        arguments: { topic: "fillets and chamfers" },
+        content: [{ type: "text", text: "Explain fillets and chamfers." }],
+      },
     ]);
     // Cancel closes the form without sending.
     type(chat, "/review");
@@ -1084,7 +1335,11 @@ describe("prompts and resources", () => {
     const el = host();
     const attachedEvents: string[] = [];
     el.addEventListener("acp-resource-attached", (e) => attachedEvents.push((e as CustomEvent).detail.resource.uri));
-    const chat = mountAcpChat(el, { storage: httpStorage(), createTransport: () => promptAgent({}).transport, resources: [recipe] });
+    const chat = mountAcpChat(el, {
+      storage: httpStorage(),
+      createTransport: () => promptAgent({}).transport,
+      resources: [recipe],
+    });
     chat.addResource({ uri: "page://selection", name: "Selection", read: () => "face 3" });
     type(chat, "look at @");
     expect(menuItems(chat)).toEqual(["Current recipe", "Selection"]);
@@ -1092,7 +1347,10 @@ describe("prompts and resources", () => {
     expect(menuItems(chat)).toEqual(["Selection"]);
     key(chat, "Enter");
     expect(composerInput(chat).value).toBe("look at  and more");
-    const chips = () => Array.from(chat.shadowRoot.querySelectorAll(".res-chips .res-chip")).map((c) => c.querySelector(".res-name")!.textContent);
+    const chips = () =>
+      Array.from(chat.shadowRoot.querySelectorAll(".res-chips .res-chip")).map(
+        (c) => c.querySelector(".res-name")!.textContent,
+      );
     expect(chips()).toEqual(["Selection"]);
     // An attached resource is not offered again.
     type(chat, "@");
@@ -1126,8 +1384,16 @@ describe("prompts and resources", () => {
     await until(() => agent.prompts.length === 1);
     expect(agent.prompts[0]).toEqual([
       { type: "text", text: "double it" },
-      { type: "resource", resource: { uri: "page://selection", mimeType: "text/plain", text: "face 3" }, _meta: { "acp-web/resource": { uri: "page://selection", name: "Selection" } } },
-      { type: "resource", resource: { uri: "page://recipe", mimeType: "text/markdown", text: "# Pancakes\n\n2 eggs" }, _meta: { "acp-web/resource": { uri: "page://recipe", name: "Current recipe" } } },
+      {
+        type: "resource",
+        resource: { uri: "page://selection", mimeType: "text/plain", text: "face 3" },
+        _meta: { "acp-web/resource": { uri: "page://selection", name: "Selection" } },
+      },
+      {
+        type: "resource",
+        resource: { uri: "page://recipe", mimeType: "text/markdown", text: "# Pancakes\n\n2 eggs" },
+        _meta: { "acp-web/resource": { uri: "page://recipe", name: "Current recipe" } },
+      },
     ]);
     expect(fallbacks).toEqual([]);
     expect(chat.shadowRoot.querySelector(".notice")).toBeNull();
@@ -1135,7 +1401,10 @@ describe("prompts and resources", () => {
     await until(() => chat.shadowRoot.querySelector(".msg-list .msg-user"));
     const user = chat.shadowRoot.querySelector(".msg-list .msg-user")!;
     expect(user.querySelector(".text")?.textContent).toBe("double it");
-    expect(Array.from(user.querySelectorAll(".res-chip")).map((c) => c.textContent)).toEqual(["Selection", "Current recipe"]);
+    expect(Array.from(user.querySelectorAll(".res-chip")).map((c) => c.textContent)).toEqual([
+      "Selection",
+      "Current recipe",
+    ]);
     expect(chat.shadowRoot.querySelectorAll(".res-chips .res-chip")).toHaveLength(0);
     chat.destroy();
   });
@@ -1165,9 +1434,23 @@ describe("prompts and resources", () => {
     const meta = (uri: string, name: string) => ({ "acp-web/resource": { uri, name } });
     expect(agent.prompts[0]).toEqual([
       { type: "text", text: "what now" },
-      { type: "text", text: "[Resource: Selection <page://selection>]\nface 3", _meta: meta("page://selection", "Selection") },
-      { type: "text", text: "[Resource: Current recipe <page://recipe>]\n# Pancakes\n\n2 eggs", _meta: meta("page://recipe", "Current recipe") },
-      { type: "image", data: "iVBORw==", mimeType: "image/png", uri: "page://shot", _meta: meta("page://shot", "Shot") },
+      {
+        type: "text",
+        text: "[Resource: Selection <page://selection>]\nface 3",
+        _meta: meta("page://selection", "Selection"),
+      },
+      {
+        type: "text",
+        text: "[Resource: Current recipe <page://recipe>]\n# Pancakes\n\n2 eggs",
+        _meta: meta("page://recipe", "Current recipe"),
+      },
+      {
+        type: "image",
+        data: "iVBORw==",
+        mimeType: "image/png",
+        uri: "page://shot",
+        _meta: meta("page://shot", "Shot"),
+      },
     ]);
     expect(fallbacks.map((f) => [f.uri, f.source, f.sentAs])).toEqual([
       ["page://broken", "resource", "omitted"],
@@ -1186,7 +1469,11 @@ describe("prompts and resources", () => {
     await until(() => chat.shadowRoot.querySelector(".msg-list .msg-user"));
     const user = chat.shadowRoot.querySelector(".msg-list .msg-user")!;
     expect(user.querySelector(".text")?.textContent).toBe("what now");
-    expect(Array.from(user.querySelectorAll(".res-chip")).map((c) => c.textContent)).toEqual(["Selection", "Current recipe", "Shot"]);
+    expect(Array.from(user.querySelectorAll(".res-chip")).map((c) => c.textContent)).toEqual([
+      "Selection",
+      "Current recipe",
+      "Shot",
+    ]);
     // The context's notice shows once; the event comes every turn.
     await until(() => chat.store!.getSnapshot().status === "ready");
     await chat.send("again");
@@ -1206,26 +1493,46 @@ describe("prompts and resources", () => {
     key(chat, "Enter");
     await chat.send("double it");
     const body = seen[0] as { messages: { role: string; content: unknown }[] };
-    expect(body.messages.at(-1)).toEqual({ role: "user", content: "double it\n[Resource page://recipe (text/markdown)]\n# Pancakes\n\n2 eggs" });
+    expect(body.messages.at(-1)).toEqual({
+      role: "user",
+      content: "double it\n[Resource page://recipe (text/markdown)]\n# Pancakes\n\n2 eggs",
+    });
     expect(chat.shadowRoot.querySelector(".notice")).toBeNull();
     chat.destroy();
   });
 
   test("a string from getContext still goes as text", async () => {
     const agent = promptAgent({ prompt: { embeddedContext: {} } });
-    const chat = mountAcpChat(host(), { storage: httpStorage(), createTransport: () => agent.transport, getContext: () => "Selected: face 3" });
+    const chat = mountAcpChat(host(), {
+      storage: httpStorage(),
+      createTransport: () => agent.transport,
+      getContext: () => "Selected: face 3",
+    });
     await chat.send("hi");
-    expect(agent.prompts[0]).toEqual([{ type: "text", text: "hi" }, { type: "text", text: "Selected: face 3" }]);
+    expect(agent.prompts[0]).toEqual([
+      { type: "text", text: "hi" },
+      { type: "text", text: "Selected: face 3" },
+    ]);
     chat.destroy();
   });
 
   test("prompt and resource text is set as text, never as HTML", async () => {
     const evil = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
-    const agent = promptAgent({ prompt: { embeddedContext: {} } }, [{ type: "command", name: "x", description: evil, input: { type: "text", hint: evil } }]);
+    const agent = promptAgent({ prompt: { embeddedContext: {} } }, [
+      { type: "command", name: "x", description: evil, input: { type: "text", hint: evil } },
+    ]);
     const chat = mountAcpChat(host(), {
       storage: httpStorage(),
       createTransport: () => agent.transport,
-      prompts: [{ name: "p", title: evil, description: evil, arguments: [{ name: "a", description: evil, required: true }], template: `${evil}{a}` }],
+      prompts: [
+        {
+          name: "p",
+          title: evil,
+          description: evil,
+          arguments: [{ name: "a", description: evil, required: true }],
+          template: `${evil}{a}`,
+        },
+      ],
       resources: [{ uri: `page://${evil}`, name: evil, title: evil, description: evil, read: () => evil }],
     });
     await chat.connect();

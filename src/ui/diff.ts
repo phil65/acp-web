@@ -27,7 +27,11 @@ const FOLD_LINES = 120;
 /** At most this many lines of one file are shown. */
 const MAX_FILE_LINES = 1500;
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
@@ -90,7 +94,8 @@ function splitPatch(patch: string): PatchFile[] {
       continue;
     }
     if (line.startsWith("--- ")) {
-      const file: PatchFile = current && !(current as PatchFile).lines.some((l) => l.startsWith("@@")) ? current : start("");
+      const file: PatchFile =
+        current && !(current as PatchFile).lines.some((l) => l.startsWith("@@")) ? current : start("");
       const from = line.slice(4).replace(/^a\//, "").replace(/\t.*$/, "");
       if (!file.path && from !== "/dev/null") file.path = from;
       continue;
@@ -100,7 +105,12 @@ function splitPatch(patch: string): PatchFile[] {
       if (current && to !== "/dev/null") (current as PatchFile).path = to;
       continue;
     }
-    if (/^(index |new file mode|deleted file mode|old mode|new mode|similarity index|rename from|rename to|copy from|copy to)/.test(line)) continue;
+    if (
+      /^(index |new file mode|deleted file mode|old mode|new mode|similarity index|rename from|rename to|copy from|copy to)/.test(
+        line,
+      )
+    )
+      continue;
     (current ?? start("")).lines.push(line);
   }
   return files;
@@ -144,11 +154,16 @@ function fileView(path: string, lines: string[], open: boolean, options: DiffVie
   const added = lines.filter((l) => l.startsWith("+")).length;
   const removed = lines.filter((l) => l.startsWith("-")).length;
   const summary = el("summary");
-  summary.append(el("span", "diff-path", path || "(patch)"), el("span", "diff-stat add", `+${added}`), el("span", "diff-stat del", `−${removed}`));
+  summary.append(
+    el("span", "diff-path", path || "(patch)"),
+    el("span", "diff-stat add", `+${added}`),
+    el("span", "diff-stat del", `−${removed}`),
+  );
   const body = el("div", "diff-body");
   const language = languageOf(path);
   for (const line of lines.slice(0, MAX_FILE_LINES)) body.append(lineView(line, language, options));
-  if (lines.length > MAX_FILE_LINES) body.append(el("div", "diff-line note", `… ${lines.length - MAX_FILE_LINES} more lines`));
+  if (lines.length > MAX_FILE_LINES)
+    body.append(el("div", "diff-line note", `… ${lines.length - MAX_FILE_LINES} more lines`));
   details.append(summary, body);
   return details;
 }
@@ -186,7 +201,9 @@ export function renderDiffView(diff: ToolCallDiff | V1Diff, element: HTMLElement
   // ACP v1: the old and new text, no patch.
   const v1 = diff as V1Diff;
   if (v1.oldText == null) {
-    const lines = String(v1.newText ?? "").split("\n").map((l) => `+${l}`);
+    const lines = String(v1.newText ?? "")
+      .split("\n")
+      .map((l) => `+${l}`);
     element.append(fileView(v1.path, lines, lines.length <= FOLD_LINES, options));
     return;
   }

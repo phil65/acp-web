@@ -270,7 +270,16 @@ describe("parseOpenRouterQuota", () => {
   test("quotaPoolUrl offers web links only", () => {
     expect(quotaPoolUrl({ url: "https://example.com/usage?tab=1" })).toBe("https://example.com/usage?tab=1");
     expect(quotaPoolUrl({ url: "http://localhost:8080/usage" })).toBe("http://localhost:8080/usage");
-    for (const url of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "/usage", "example.com", "", null, undefined]) {
+    for (const url of [
+      "javascript:alert(1)",
+      "data:text/html,x",
+      "file:///etc/passwd",
+      "/usage",
+      "example.com",
+      "",
+      null,
+      undefined,
+    ]) {
       expect(quotaPoolUrl({ url })).toBeUndefined();
     }
     // Parse as URLs on their own, but as an href on an https page they are relative to it.
@@ -321,7 +330,10 @@ describe("openRouterQuotaError", () => {
     ).toBeUndefined();
     expect(
       openRouterQuotaError({
-        error: { code: 402, metadata: { limit_source: "openrouter_in_flight_budget", reason: "in_flight_budget_exhausted" } },
+        error: {
+          code: 402,
+          metadata: { limit_source: "openrouter_in_flight_budget", reason: "in_flight_budget_exhausted" },
+        },
       }),
     ).toBeUndefined();
     expect(openRouterQuotaError({ error: { code: 429, message: "Rate limit exceeded" } })).toBeUndefined();
@@ -353,7 +365,11 @@ function mockAgent(
     if (!("method" in msg) || !("id" in msg)) return;
     const req = msg as JsonRpcRequest;
     if (req.method === "initialize") {
-      send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities } });
+      send({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities },
+      });
       return;
     }
     const result = onRequest(req, send);

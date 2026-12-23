@@ -1,10 +1,5 @@
 #!/usr/bin/env node
-import {
-  claudeApiKeyWarning,
-  parseMcpCliSpec,
-  startAcpBridge,
-  type AcpBridgeMcpServer,
-} from "./bridge.js";
+import { claudeApiKeyWarning, parseMcpCliSpec, startAcpBridge, type AcpBridgeMcpServer } from "./bridge.js";
 
 function printHelp(): void {
   console.log(`acp-web — Browser ACP client & local stdio-to-WebSocket ACP bridge

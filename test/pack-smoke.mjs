@@ -112,14 +112,17 @@ import { ByokAcpAgent } from "acp-web/byok";
 console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport, createWebSocketTransport);
 `,
   );
-  execFileSync(
-    "bun",
-    ["build", "browser-entry.js", "--target=browser", "--outfile=browser-bundle.js"],
-    { cwd: consumerDir, stdio: "pipe" },
-  );
+  execFileSync("bun", ["build", "browser-entry.js", "--target=browser", "--outfile=browser-bundle.js"], {
+    cwd: consumerDir,
+    stdio: "pipe",
+  });
   const bundleText = readFileSync(join(consumerDir, "browser-bundle.js"), "utf8");
   assert.equal(bundleText.includes("node:http"), false, "Browser bundle must not reference node:http");
-  assert.equal(bundleText.includes("node:child_process"), false, "Browser bundle must not reference node:child_process");
+  assert.equal(
+    bundleText.includes("node:child_process"),
+    false,
+    "Browser bundle must not reference node:child_process",
+  );
   assert.equal(bundleText.includes("node:crypto"), false, "Browser bundle must not reference node:crypto");
   console.log(`PASS: Browser bundle clean (${(bundleText.length / 1024).toFixed(1)} KB, zero node:* imports)`);
   // Only acp-web/ui may pull in the Markdown renderer.
@@ -130,20 +133,27 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
     join(consumerDir, "ui-entry.js"),
     `import { mountAcpChat } from "acp-web/ui";\nconsole.log(mountAcpChat);\n`,
   );
-  execFileSync(
-    "bun",
-    ["build", "ui-entry.js", "--target=browser", "--splitting", "--minify", "--outdir=ui-out"],
-    { cwd: consumerDir, stdio: "pipe" },
-  );
+  execFileSync("bun", ["build", "ui-entry.js", "--target=browser", "--splitting", "--minify", "--outdir=ui-out"], {
+    cwd: consumerDir,
+    stdio: "pipe",
+  });
   const uiFiles = readdirSync(join(consumerDir, "ui-out"));
-  const sizes = uiFiles.map((f) => `${f} ${(readFileSync(join(consumerDir, "ui-out", f)).length / 1024).toFixed(1)} KB`);
+  const sizes = uiFiles.map(
+    (f) => `${f} ${(readFileSync(join(consumerDir, "ui-out", f)).length / 1024).toFixed(1)} KB`,
+  );
   assert.ok(uiFiles.length >= 2, "words should be a separate chunk");
   console.log(`PASS: UI browser bundle (${sizes.join(", ")})`);
   // Ghost text (the `ghost` option) is a chunk of its own, loaded only when the option is set.
   const uiEntry = readFileSync(join(consumerDir, "ui-out", "ui-entry.js"), "utf8");
   assert.equal(uiEntry.includes("LanguageModel"), false, "the default UI bundle must not include acp-web/ui/ghost");
-  assert.equal(uiEntry.includes("acp-ghost-suggestion"), false, "the default UI bundle must not include acp-web/ui/ghost");
-  const ghostChunk = uiFiles.find((f) => readFileSync(join(consumerDir, "ui-out", f), "utf8").includes("acp-ghost-suggestion"));
+  assert.equal(
+    uiEntry.includes("acp-ghost-suggestion"),
+    false,
+    "the default UI bundle must not include acp-web/ui/ghost",
+  );
+  const ghostChunk = uiFiles.find((f) =>
+    readFileSync(join(consumerDir, "ui-out", f), "utf8").includes("acp-ghost-suggestion"),
+  );
   assert.ok(ghostChunk && ghostChunk !== "ui-entry.js", "acp-web/ui/ghost should be its own chunk");
   console.log(`PASS: ghost text is a lazy chunk (${ghostChunk})`);
 

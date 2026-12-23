@@ -110,12 +110,7 @@ export interface SkillReferenceContent {
 }
 
 export type ContentBlock =
-  | TextContent
-  | ImageContent
-  | AudioContent
-  | ResourceLinkContent
-  | EmbeddedResourceContent
-  | SkillReferenceContent;
+  TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResourceContent | SkillReferenceContent;
 
 // -----------------------------------------------------------------------------
 // Initialization & Capabilities (ACP v2)
@@ -291,9 +286,7 @@ export interface MessageMcpRequest {
   _meta?: Meta | null;
 }
 
-export type MessageMcpResponse =
-  | { result: unknown; _meta?: Meta | null }
-  | { error: McpError; _meta?: Meta | null };
+export type MessageMcpResponse = { result: unknown; _meta?: Meta | null } | { error: McpError; _meta?: Meta | null };
 
 export interface MessageMcpNotification {
   serverId: string;
@@ -307,13 +300,7 @@ export interface MessageMcpNotification {
 // Session Configuration Options & Commands (ACP v2)
 // -----------------------------------------------------------------------------
 
-export type SessionConfigOptionCategory =
-  | "mode"
-  | "model"
-  | "model_config"
-  | "speed"
-  | "thought_level"
-  | string;
+export type SessionConfigOptionCategory = "mode" | "model" | "model_config" | "speed" | "thought_level" | string;
 
 export interface SessionConfigSelectOption {
   value: string;
@@ -329,9 +316,7 @@ export interface SessionConfigSelectGroup {
   _meta?: Meta | null;
 }
 
-export type SessionConfigSelectOptions =
-  | SessionConfigSelectOption[]
-  | SessionConfigSelectGroup[];
+export type SessionConfigSelectOptions = SessionConfigSelectOption[] | SessionConfigSelectGroup[];
 
 interface SessionConfigOptionBase {
   configId: string;
@@ -352,22 +337,14 @@ export interface SessionConfigBooleanOptionItem extends SessionConfigOptionBase 
   currentValue: boolean;
 }
 
-export type SessionConfigOption =
-  | SessionConfigSelectOptionItem
-  | SessionConfigBooleanOptionItem;
+export type SessionConfigOption = SessionConfigSelectOptionItem | SessionConfigBooleanOptionItem;
 
-export type InitialSessionConfigOption = (
-  | { type: "id"; value: string }
-  | { type: "boolean"; value: boolean }
-) & {
+export type InitialSessionConfigOption = ({ type: "id"; value: string } | { type: "boolean"; value: boolean }) & {
   configId: string;
   _meta?: Meta | null;
 };
 
-export type SetSessionConfigOptionRequest = (
-  | { type: "id"; value: string }
-  | { type: "boolean"; value: boolean }
-) & {
+export type SetSessionConfigOptionRequest = ({ type: "id"; value: string } | { type: "boolean"; value: boolean }) & {
   sessionId: string;
   configId: string;
   _meta?: Meta | null;
@@ -533,12 +510,7 @@ export interface CancelSessionNotification {
 // Permissions (ACP v2)
 // -----------------------------------------------------------------------------
 
-export type PermissionOptionKind =
-  | "allow_once"
-  | "allow_always"
-  | "reject_once"
-  | "reject_always"
-  | string;
+export type PermissionOptionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always" | string;
 
 export interface PermissionOption {
   optionId: string;
@@ -572,8 +544,7 @@ export interface RequestPermissionRequest {
 }
 
 export type RequestPermissionOutcome =
-  | { outcome: "cancelled"; _meta?: Meta | null }
-  | { outcome: "selected"; optionId: string; _meta?: Meta | null };
+  { outcome: "cancelled"; _meta?: Meta | null } | { outcome: "selected"; optionId: string; _meta?: Meta | null };
 
 export interface RequestPermissionResponse {
   outcome: RequestPermissionOutcome;
@@ -713,14 +684,7 @@ export interface CompleteElicitationNotification {
 // Session Updates (streaming notifications from agent -> client, ACP v2)
 // -----------------------------------------------------------------------------
 
-export type StopReason =
-  | "end_turn"
-  | "max_tokens"
-  | "max_turn_requests"
-  | "refusal"
-  | "cancelled"
-  | "error"
-  | string;
+export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "error" | string;
 
 /**
  * **UNSTABLE** (ACP token usage): token counts, of model calls (`token_usage`) or of a running
@@ -775,13 +739,7 @@ export interface TokenUsageUpdate {
   _meta?: Meta | null;
 }
 
-const USAGE_COUNTS = [
-  "inputTokens",
-  "outputTokens",
-  "thoughtTokens",
-  "cachedReadTokens",
-  "cachedWriteTokens",
-] as const;
+const USAGE_COUNTS = ["inputTokens", "outputTokens", "thoughtTokens", "cachedReadTokens", "cachedWriteTokens"] as const;
 
 /**
  * Adds the usage of new model calls (`token_usage`) to a sum (`null` before the first one).
@@ -804,26 +762,9 @@ export interface Cost {
 }
 
 export type ToolKind =
-  | "read"
-  | "edit"
-  | "delete"
-  | "move"
-  | "search"
-  | "execute"
-  | "think"
-  | "fetch"
-  | "switch_mode"
-  | "other"
-  | string;
+  "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "switch_mode" | "other" | string;
 
-export type ToolCallStatus =
-  | "pending"
-  | "in_progress"
-  | "paused"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | string;
+export type ToolCallStatus = "pending" | "in_progress" | "paused" | "completed" | "failed" | "cancelled" | string;
 
 export interface ToolCallLocation {
   path: string;
@@ -903,11 +844,7 @@ export interface IdleStateUpdate {
   _meta?: Meta | null;
 }
 
-export type StateUpdate =
-  | RunningStateUpdate
-  | IdleStateUpdate
-  | RequiresActionStateUpdate
-  | UnknownStateUpdate;
+export type StateUpdate = RunningStateUpdate | IdleStateUpdate | RequiresActionStateUpdate | UnknownStateUpdate;
 
 export interface PlanEntry {
   content: string;
@@ -962,8 +899,7 @@ export function applyUsageUpdate(
   prev: UsageState | null,
   update: Omit<UsageUpdate, "sessionUpdate">,
 ): UsageState | null {
-  const pick = <T>(next: T | null | undefined, old: T | null): T | null =>
-    next === undefined ? old : next;
+  const pick = <T>(next: T | null | undefined, old: T | null): T | null => (next === undefined ? old : next);
   const used = pick(update.used, prev?.used ?? null);
   const size = pick(update.size, prev?.size ?? null);
   const cost = pick(update.cost, prev?.cost ?? null);

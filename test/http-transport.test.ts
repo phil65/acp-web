@@ -87,8 +87,7 @@ async function startStreamableServer(opts: { strictSessions?: boolean; endClosed
       entry.resolve(msg);
       return;
     }
-    const reply = (box: Mailbox, result: unknown) =>
-      box.push({ jsonrpc: "2.0", id: msg.id, result });
+    const reply = (box: Mailbox, result: unknown) => box.push({ jsonrpc: "2.0", id: msg.id, result });
     switch (msg.method) {
       case "session/new": {
         const sid = `sess_${++sessions}`;
@@ -286,10 +285,7 @@ describe("createHttpSseTransport over Streamable HTTP", () => {
       expect([a.sessionId, b.sessionId]).toEqual(["sess_1", "sess_2"]);
       expect((await client.listSessions()).sessions).toEqual([]);
 
-      const [ta, tb] = await Promise.all([
-        client.prompt(a.sessionId, "a"),
-        client.prompt(b.sessionId, "b"),
-      ]);
+      const [ta, tb] = await Promise.all([client.prompt(a.sessionId, "a"), client.prompt(b.sessionId, "b")]);
       expect(ta.text).toBe("a1 a2 a3 a4 ");
       expect(tb.text).toBe("b1 b2 b3 b4 ");
       expect(chunks.get("sess_1")).toEqual(["a1 ", "a2 ", "a3 ", "a4 "]);
@@ -305,11 +301,7 @@ describe("createHttpSseTransport over Streamable HTTP", () => {
       const later = server.log.posts.filter((p) => p.method !== "initialize");
       expect(later.every((p) => p.connection === "conn_1")).toBe(true);
       expect(server.log.posts.find((p) => p.method === "initialize")?.connection).toBeUndefined();
-      expect(server.log.gets.map((g) => g.session ?? "connection").sort()).toEqual([
-        "connection",
-        "sess_1",
-        "sess_2",
-      ]);
+      expect(server.log.gets.map((g) => g.session ?? "connection").sort()).toEqual(["connection", "sess_1", "sess_2"]);
       // The client answers the agent's request on the session (the 2nd prompt of sess_1)
       const response = server.log.posts.find((p) => p.method === undefined);
       expect(response?.session).toBe("sess_1");
@@ -668,7 +660,9 @@ describe("Streamable HTTP: close() at each await", () => {
     const sent = transport.send(initialize);
     (await f.next(isPost("initialize"))).answer.resolve(initAnswer(1));
     const get = await f.next(isGet());
-    get.answer.resolve(new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }));
+    get.answer.resolve(
+      new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }),
+    );
     await sent;
     const first = transport.send({ jsonrpc: "2.0", id: 2, method: "session/list", params: {} });
     const second = transport.send({ jsonrpc: "2.0", id: 3, method: "session/list", params: {} });
@@ -694,7 +688,9 @@ describe("Streamable HTTP: close() at each await", () => {
     const sent = transport.send(initialize);
     (await f.next(isPost("initialize"))).answer.resolve(initAnswer(1));
     const get = await f.next(isGet());
-    get.answer.resolve(new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }));
+    get.answer.resolve(
+      new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }),
+    );
     await sent;
     gate = deferred();
     const list = transport.send({ jsonrpc: "2.0", id: 2, method: "session/list", params: {} });
@@ -734,7 +730,9 @@ describe("Streamable HTTP: waiting", () => {
     const list = transport.send({ jsonrpc: "2.0", id: 2, method: "session/list", params: {} });
     await settle();
     expect(f.calls.some((c) => c.body?.method === "session/list")).toBe(false);
-    get.answer.resolve(new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }));
+    get.answer.resolve(
+      new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }),
+    );
     await sent;
     (await f.next(isPost("session/list"))).answer.resolve(new Response(null, { status: 202 }));
     await list;
@@ -747,7 +745,9 @@ describe("Streamable HTTP: waiting", () => {
     const sent = transport.send(initialize);
     (await f.next(isPost("initialize"))).answer.resolve(initAnswer(1));
     const get = await f.next(isGet());
-    get.answer.resolve(new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }));
+    get.answer.resolve(
+      new Response(body(get.call.signal).stream, { headers: { "content-type": "text/event-stream" } }),
+    );
     await sent;
     const resume = transport.send({
       jsonrpc: "2.0",

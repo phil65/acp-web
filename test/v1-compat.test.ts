@@ -117,8 +117,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
   const emit = (msg: RpcMsg) => {
     void agentTransport.send(msg as unknown as JsonRpcMessage);
   };
-  const notify = (method: string, params: RpcMsg) =>
-    emit({ jsonrpc: "2.0", method, params });
+  const notify = (method: string, params: RpcMsg) => emit({ jsonrpc: "2.0", method, params });
   const requestClient = (method: string, params: RpcMsg) =>
     new Promise<RpcMsg>((resolve) => {
       const id = agentReqId++;
@@ -162,9 +161,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
                 ...(opts.sessionOptions ? { options: {} } : {}),
               },
               ...(opts.quota ? { quota: {}, auth: { status: {}, logout: {} } } : {}),
-              ...(opts.antigravitySystemPrompt
-                ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
-                : {}),
+              ...(opts.antigravitySystemPrompt ? { _meta: { antigravity: { systemPrompt: { append: true } } } } : {}),
             },
             authMethods: [{ id: "oauth-personal", name: "Google", description: "OAuth" }],
           },
@@ -294,9 +291,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
       }
 
       if (method === "session/prompt") {
-        const outcome = opts.onPrompt
-          ? await opts.onPrompt(params, notify, requestClient)
-          : { stopReason: "end_turn" };
+        const outcome = opts.onPrompt ? await opts.onPrompt(params, notify, requestClient) : { stopReason: "end_turn" };
         if ("__error" in outcome && outcome.__error) {
           emit({ jsonrpc: "2.0", id: msg.id, error: outcome.__error });
         } else {
@@ -342,12 +337,8 @@ describe("ACP v1 helpers", () => {
     expect(formatRpcErrorDetail("Internal error", { details: "OAuth token expired" })).toBe(
       "Internal error: OAuth token expired",
     );
-    expect(formatRpcErrorDetail("Internal error", "Rate limit exceeded")).toBe(
-      "Internal error: Rate limit exceeded",
-    );
-    expect(formatRpcErrorDetail("Auth required", { message: "Auth required" })).toBe(
-      "Auth required",
-    );
+    expect(formatRpcErrorDetail("Internal error", "Rate limit exceeded")).toBe("Internal error: Rate limit exceeded");
+    expect(formatRpcErrorDetail("Auth required", { message: "Auth required" })).toBe("Auth required");
     expect(formatRpcErrorDetail("Internal error", undefined)).toBe("Internal error");
   });
 });
@@ -375,11 +366,7 @@ describe("ACP v1 compatibility transport", () => {
 
     const session = await client.newSession();
     expect(session.sessionId).toBe("v1-sess-1");
-    expect(session.configOptions?.map((o) => o.configId)).toEqual([
-      "model",
-      "thought_level",
-      "mode",
-    ]);
+    expect(session.configOptions?.map((o) => o.configId)).toEqual(["model", "thought_level", "mode"]);
     expect(session.availableCommands).toEqual([
       {
         type: "command",
@@ -400,10 +387,7 @@ describe("ACP v1 compatibility transport", () => {
     const opusThought = updated.configOptions.find((o) => o.configId === "thought_level");
     expect(opusThought?.type).toBe("select");
     if (opusThought?.type === "select") {
-      expect(opusThought.options.map((o) => ("value" in o ? o.value : ""))).toEqual([
-        "low",
-        "high",
-      ]);
+      expect(opusThought.options.map((o) => ("value" in o ? o.value : ""))).toEqual(["low", "high"]);
     }
 
     await client.closeSession(session.sessionId);
@@ -427,21 +411,13 @@ describe("ACP v1 compatibility transport", () => {
     expect(modelOpt?.configId).toBe("__v1_model__");
     expect(modeOpt?.configId).toBe("__v1_mode__");
 
-    const afterModel = await client.setConfigOption(
-      session.sessionId,
-      "__v1_model__",
-      "claude-opus-5-5",
-    );
+    const afterModel = await client.setConfigOption(session.sessionId, "__v1_model__", "claude-opus-5-5");
     expect(log.setModels).toEqual([{ sessionId: "v1-sess-1", modelId: "claude-opus-5-5" }]);
-    expect(afterModel.configOptions.find((o) => o.configId === "__v1_model__")?.currentValue).toBe(
-      "claude-opus-5-5",
-    );
+    expect(afterModel.configOptions.find((o) => o.configId === "__v1_model__")?.currentValue).toBe("claude-opus-5-5");
 
     const afterMode = await client.setConfigOption(session.sessionId, "__v1_mode__", "plan");
     expect(log.setModes).toEqual([{ sessionId: "v1-sess-1", modeId: "plan" }]);
-    expect(afterMode.configOptions.find((o) => o.configId === "__v1_mode__")?.currentValue).toBe(
-      "plan",
-    );
+    expect(afterMode.configOptions.find((o) => o.configId === "__v1_mode__")?.currentValue).toBe("plan");
 
     // session/close short-circuited because agent didn't advertise close
     await client.closeSession(session.sessionId);
@@ -472,7 +448,7 @@ describe("ACP v1 compatibility transport", () => {
     });
   });
 
-  test("initial configOptions for a v1 agent with the capability: no `type: \"id\"`, no made-up options", async () => {
+  test('initial configOptions for a v1 agent with the capability: no `type: "id"`, no made-up options', async () => {
     const { clientTransport, log } = createV1Agent({ nativeConfigOptions: true, sessionOptions: true });
     using client = new AcpClient(clientTransport);
     await client.initialize();
@@ -533,9 +509,7 @@ describe("ACP v1 compatibility transport", () => {
     expect(log.news[0]).not.toHaveProperty("configOptions");
     expect(log.setModels).toEqual([{ sessionId: "v1-sess-1", modelId: "claude-opus-5-5" }]);
     expect(log.setModes).toEqual([{ sessionId: "v1-sess-1", modeId: "plan" }]);
-    const current = Object.fromEntries(
-      (session.configOptions ?? []).map((o) => [o.configId, o.currentValue]),
-    );
+    const current = Object.fromEntries((session.configOptions ?? []).map((o) => [o.configId, o.currentValue]));
     expect(current).toEqual({ __v1_model__: "claude-opus-5-5", __v1_mode__: "plan" });
   });
 
@@ -556,9 +530,9 @@ describe("ACP v1 compatibility transport", () => {
       onPrompt: async (params, notify, requestClient) => {
         const sessionId = String(params.sessionId);
         // Call the client's MCP-over-ACP server declared on session/new!
-        const acpServer = (
-          log.news[0]?.mcpServers as { type?: string; name?: string; serverId?: string }[]
-        )?.find((s) => s.type === "acp");
+        const acpServer = (log.news[0]?.mcpServers as { type?: string; name?: string; serverId?: string }[])?.find(
+          (s) => s.type === "acp",
+        );
         expect(acpServer?.name).toBe("cad");
         const mcpResp = await requestClient("mcp/message", {
           serverId: acpServer!.serverId,
@@ -650,8 +624,8 @@ describe("ACP v1 compatibility transport", () => {
     // Antigravity systemPrompt.append rewritten into _meta and stripped from top-level
     expect(log.news[0]).not.toHaveProperty("systemPrompt");
     expect(
-      (log.news[0]?._meta as { antigravity?: { systemPrompt?: { append?: string } } })?.antigravity
-        ?.systemPrompt?.append,
+      (log.news[0]?._meta as { antigravity?: { systemPrompt?: { append?: string } } })?.antigravity?.systemPrompt
+        ?.append,
     ).toBe("Be concise.");
     // v2 stdio server stripped `type: "stdio"` for v1 agent, while acp server kept `type: "acp"`
     const sentServers = log.news[0]?.mcpServers as Record<string, unknown>[];
@@ -689,9 +663,7 @@ describe("ACP v1 compatibility transport", () => {
         entries: [{ content: "Read file", priority: "high", status: "in_progress" }],
       },
     });
-    const diffUpdate = updates.find(
-      (u) => u.sessionUpdate === "tool_call_update" && u.status === "completed",
-    );
+    const diffUpdate = updates.find((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed");
     expect(diffUpdate?.sessionUpdate === "tool_call_update" && diffUpdate.content).toEqual([
       { type: "diff", changes: [{ operation: "modify", path: "/notes.md" }] },
     ]);
@@ -959,9 +931,7 @@ describe("ACP v1 compatibility transport", () => {
 
     // v2 `type: "id"` is NOT stripped when speaking to a real v2 agent
     await client.setConfigOption("s1", "model", "m2");
-    const setReq = seenRequests.find(
-      (m) => "method" in m && m.method === "session/set_config_option",
-    );
+    const setReq = seenRequests.find((m) => "method" in m && m.method === "session/set_config_option");
     expect(setReq && "params" in setReq && setReq.params).toEqual({
       sessionId: "s1",
       configId: "model",
@@ -1058,9 +1028,7 @@ describe("toV1ClientCapabilities", () => {
   });
 
   test("keeps capability objects advertised as {} (text-only prompt suggestions)", () => {
-    expect(
-      toV1ClientCapabilities({ elicitation: {}, session: { promptSuggestions: {} } }),
-    ).toEqual({
+    expect(toV1ClientCapabilities({ elicitation: {}, session: { promptSuggestions: {} } })).toEqual({
       ...EMPTY_V1_CAPS,
       elicitation: {},
       session: { tokenUsage: {}, promptSuggestions: {} },
@@ -1098,7 +1066,11 @@ describe("toV1ClientCapabilities", () => {
       const m = msg as unknown as RpcMsg;
       if (m.method !== "initialize") return;
       calls++;
-      void agentTransport.send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "Auth required" } } as JsonRpcMessage);
+      void agentTransport.send({
+        jsonrpc: "2.0",
+        id: m.id,
+        error: { code: -32000, message: "Auth required" },
+      } as JsonRpcMessage);
     });
     using client = new AcpClient(clientTransport);
     await expect(client.initialize()).rejects.toThrow(/Auth required/);

@@ -107,9 +107,7 @@ export function usageLine(
     parts.push(summary);
     for (const pool of pools) {
       const name = pool.label ?? pool.poolId;
-      const meters = (pool.meters ?? [])
-        .map((m) => `${m.label ?? m.meterId}: ${describeMeter(m)}`)
-        .filter(Boolean);
+      const meters = (pool.meters ?? []).map((m) => `${m.label ?? m.meterId}: ${describeMeter(m)}`).filter(Boolean);
       const state = pool.state && pool.state !== "available" ? ` (${pool.state})` : "";
       const detail = meters.length ? meters.join("; ") : (pool.description ?? "");
       titles.push(`${name}${state}${detail ? ` — ${detail}` : ""}`);

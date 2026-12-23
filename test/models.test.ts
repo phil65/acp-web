@@ -120,9 +120,9 @@ describe("parseModelList", () => {
     ).toEqual([{ id: "v/m", contextLength: 128000 }]);
     expect(isChatModel(parseModelList([{ id: "v/x", architecture: { output_modalities: [] } }])[0]!)).toBe(false);
     // A null or empty id falls back to Gemini's name; "models/" alone is no id.
-    expect(parseModelList([{ id: null, name: "models/gemini-x", displayName: "Gemini X" }, { name: "models/" }])).toEqual([
-      { id: "gemini-x", name: "Gemini X" },
-    ]);
+    expect(
+      parseModelList([{ id: null, name: "models/gemini-x", displayName: "Gemini X" }, { name: "models/" }]),
+    ).toEqual([{ id: "gemini-x", name: "Gemini X" }]);
   });
 });
 
@@ -309,7 +309,13 @@ describe("BYOK model discovery", () => {
       fetches++;
       return new Response(JSON.stringify({ data: [VERCEL_ENTRY, OPENROUTER_ENTRY] }));
     };
-    const opts = { apiKey: "k", model: "alibaba/qwen-3-14b", baseUrl: "https://ai-gateway.vercel.sh/v1", storage, fetch };
+    const opts = {
+      apiKey: "k",
+      model: "alibaba/qwen-3-14b",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      storage,
+      fetch,
+    };
     {
       using client = new AcpClient(createByokTransport(opts));
       await client.initialize();
@@ -320,10 +326,7 @@ describe("BYOK model discovery", () => {
     using client = new AcpClient(createByokTransport(opts));
     await client.initialize();
     const session = await client.newSession({});
-    expect(flatValues(modelOption(session.configOptions))).toEqual([
-      "alibaba/qwen-3-14b",
-      "anthropic/claude-sonnet-4",
-    ]);
+    expect(flatValues(modelOption(session.configOptions))).toEqual(["alibaba/qwen-3-14b", "anthropic/claude-sonnet-4"]);
     expect(fetches).toBe(1);
   });
 
@@ -568,9 +571,7 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     cachedWriteTokens: 0,
   };
   function total(calls: number) {
-    const sum = Object.fromEntries(
-      Object.entries(CALL).map(([k, v]) => [k, v * calls]),
-    ) as typeof CALL;
+    const sum = Object.fromEntries(Object.entries(CALL).map(([k, v]) => [k, v * calls])) as typeof CALL;
     return { ...sum, models: [{ model: MODEL.id, usage: sum }] };
   }
 
@@ -578,9 +579,7 @@ describe("BYOK usage and cost (ACP usage_update)", () => {
     let calls = 0;
     const fetch: FetchLike = async (url) => {
       if (String(url).endsWith("/models")) {
-        return listModels
-          ? new Response(JSON.stringify({ data: [MODEL] }))
-          : new Response("no list", { status: 404 });
+        return listModels ? new Response(JSON.stringify({ data: [MODEL] })) : new Response("no list", { status: 404 });
       }
       calls++;
       const chunks = [

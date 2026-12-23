@@ -36,19 +36,8 @@ import {
   type SystemPrompt,
   type Usage,
 } from "./protocol.js";
-import {
-  describeModel,
-  fetchModelList,
-  isChatModel,
-  type ModelInfo,
-  type ModelSource,
-} from "./models.js";
-import {
-  fetchOpenRouterQuota,
-  isOpenRouterUrl,
-  openRouterQuotaError,
-  type QuotaSource,
-} from "./quota.js";
+import { describeModel, fetchModelList, isChatModel, type ModelInfo, type ModelSource } from "./models.js";
+import { fetchOpenRouterQuota, isOpenRouterUrl, openRouterQuotaError, type QuotaSource } from "./quota.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
 
@@ -67,9 +56,7 @@ export async function toolsFromMcpHandler(
     params: {},
   });
   if (!listResp || listResp.error) {
-    throw new Error(
-      `Failed to list tools from MCP handler: ${listResp?.error?.message ?? "empty response"}`,
-    );
+    throw new Error(`Failed to list tools from MCP handler: ${listResp?.error?.message ?? "empty response"}`);
   }
   const toolsList = (listResp.result as { tools?: unknown[] } | undefined)?.tools;
   if (!Array.isArray(toolsList)) return [];
@@ -116,11 +103,7 @@ export async function toolsFromMcpHandler(
               const rec = item as Record<string, unknown>;
               if (rec.type === "text" && typeof rec.text === "string") {
                 blocks.push({ type: "text", text: rec.text });
-              } else if (
-                rec.type === "image" &&
-                typeof rec.data === "string" &&
-                typeof rec.mimeType === "string"
-              ) {
+              } else if (rec.type === "image" && typeof rec.data === "string" && typeof rec.mimeType === "string") {
                 blocks.push({ type: "image", data: rec.data, mimeType: rec.mimeType });
               }
             }
@@ -138,9 +121,7 @@ export async function toolsFromMcpHandler(
 // OpenAI-compatible wire types (internal to the BYOK shim)
 // -----------------------------------------------------------------------------
 
-export type ChatMessageContentPart =
-  | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string } };
+export type ChatMessageContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
 
 export interface OpenAiToolCall {
   id: string;
@@ -363,8 +344,7 @@ export class ByokAcpAgent {
     this.#mcpHandlers = [...(options.mcpHandlers ?? [])];
     this.#availableModels = options.availableModels ?? [];
     const discover = options.discoverModels ?? this.#availableModels.length === 0;
-    this.#modelSource =
-      typeof discover === "function" ? discover : discover ? (o) => fetchModelList(o) : null;
+    this.#modelSource = typeof discover === "function" ? discover : discover ? (o) => fetchModelList(o) : null;
     this.#cacheModelList = discover === true;
     this.#modelFilter = options.modelFilter ?? isChatModel;
     this.#modelListTtlMs = options.modelListTtlMs ?? DEFAULT_MODEL_LIST_TTL_MS;
@@ -376,8 +356,7 @@ export class ByokAcpAgent {
     this.#storageKey = options.storageKey ?? "acp-web:byok";
     this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
     const quota = options.quota ?? (this.#provider === "openai" && isOpenRouterUrl(this.#baseUrl));
-    this.#quotaSource =
-      typeof quota === "function" ? quota : quota ? (o) => fetchOpenRouterQuota(o) : null;
+    this.#quotaSource = typeof quota === "function" ? quota : quota ? (o) => fetchOpenRouterQuota(o) : null;
 
     this.#restoreSessions();
   }
@@ -686,10 +665,7 @@ export class ByokAcpAgent {
 
   /** The model's info from the provider's list or `availableModels`. */
   #modelInfo(modelId: string): ModelInfo | undefined {
-    return (
-      this.#discoveredModels?.find((m) => m.id === modelId) ??
-      this.#availableModels.find((m) => m.id === modelId)
-    );
+    return this.#discoveredModels?.find((m) => m.id === modelId) ?? this.#availableModels.find((m) => m.id === modelId);
   }
 
   /** Effort levels the model accepts, when its list says so (OpenRouter), over the OpenAI wire. */
@@ -707,20 +683,14 @@ export class ByokAcpAgent {
    * clears a window shown for an earlier model.
    */
   #emitUsageUpdate(session: ByokSessionState): void {
-    if (
-      session.contextUsed === undefined &&
-      session.costUsd === undefined &&
-      session.tokenTotals === undefined
-    ) {
+    if (session.contextUsed === undefined && session.costUsd === undefined && session.tokenTotals === undefined) {
       return;
     }
     this.#emitUpdate(session.sessionId, {
       sessionUpdate: "usage_update",
       ...(session.contextUsed !== undefined ? { used: session.contextUsed } : {}),
       size: this.#modelInfo(session.model)?.contextLength || null,
-      ...(session.costUsd !== undefined
-        ? { cost: { amount: roundCost(session.costUsd), currency: "USD" } }
-        : {}),
+      ...(session.costUsd !== undefined ? { cost: { amount: roundCost(session.costUsd), currency: "USD" } } : {}),
       ...(session.tokenTotals ? { cumulativeUsage: session.tokenTotals } : {}),
     });
   }
@@ -788,9 +758,7 @@ export class ByokAcpAgent {
             : {}),
           ...(typeof snap.costUsd === "number" ? { costUsd: snap.costUsd } : {}),
           ...(typeof snap.contextUsed === "number" ? { contextUsed: snap.contextUsed } : {}),
-          ...(typeof snap.tokenTotals?.totalTokens === "number"
-            ? { tokenTotals: snap.tokenTotals }
-            : {}),
+          ...(typeof snap.tokenTotals?.totalTokens === "number" ? { tokenTotals: snap.tokenTotals } : {}),
           systemPrompt: snap.systemPrompt,
           busy: false,
           steers: [],
@@ -832,10 +800,7 @@ export class ByokAcpAgent {
         }
         this.#send({ jsonrpc: "2.0", id: req.id, result });
       } catch (err) {
-        const code =
-          typeof (err as { code?: unknown })?.code === "number"
-            ? (err as { code: number }).code
-            : -32603;
+        const code = typeof (err as { code?: unknown })?.code === "number" ? (err as { code: number }).code : -32603;
         const data = (err as { data?: unknown })?.data;
         const message = err instanceof Error ? err.message : String(err);
         this.#send({
@@ -1113,10 +1078,9 @@ export class ByokAcpAgent {
       });
     }
     if (!this.#apiKey) {
-      throw Object.assign(
-        new Error("Missing API key for ByokAcpAgent. Provide options.apiKey or call setApiKey()."),
-        { code: -32001 },
-      );
+      throw Object.assign(new Error("Missing API key for ByokAcpAgent. Provide options.apiKey or call setApiKey()."), {
+        code: -32001,
+      });
     }
     const blocks = Array.isArray(params.prompt) ? params.prompt : [];
     if (blocks.length === 0) {
@@ -1367,9 +1331,7 @@ export class ByokAcpAgent {
               blocksOut = [
                 {
                   type: "text",
-                  text: `Tool "${tc.function.name}" threw: ${
-                    err instanceof Error ? err.message : String(err)
-                  }`,
+                  text: `Tool "${tc.function.name}" threw: ${err instanceof Error ? err.message : String(err)}`,
                 },
               ];
             }
@@ -1434,10 +1396,7 @@ export class ByokAcpAgent {
       if (controller.signal.aborted || isAbortError(err)) {
         stopReason = "cancelled";
       } else {
-        const code =
-          typeof (err as { code?: unknown })?.code === "number"
-            ? (err as { code: number }).code
-            : -32603;
+        const code = typeof (err as { code?: unknown })?.code === "number" ? (err as { code: number }).code : -32603;
         const message = err instanceof Error ? err.message : String(err);
         let data = (err as { data?: unknown })?.data;
         if (code === QUOTA_EXCEEDED) {
@@ -1660,9 +1619,7 @@ export class ByokAcpAgent {
         content: { type: "text", text },
       });
     }
-    const rawToolCalls = Array.isArray(msg.tool_calls)
-      ? (msg.tool_calls as OpenAiToolCall[])
-      : [];
+    const rawToolCalls = Array.isArray(msg.tool_calls) ? (msg.tool_calls as OpenAiToolCall[]) : [];
     const usage =
       data.usage && typeof data.usage === "object"
         ? parseOpenAiUsage(data.usage as Record<string, unknown>)
@@ -1782,11 +1739,7 @@ export class ByokAcpAgent {
             messageId,
             content: { type: "text", text: delta.text },
           });
-        } else if (
-          delta.type === "thinking_delta" &&
-          typeof delta.thinking === "string" &&
-          delta.thinking
-        ) {
+        } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
           this.#emitUpdate(session.sessionId, {
             sessionUpdate: "agent_thought_chunk",
             messageId: thoughtId,
@@ -1842,9 +1795,7 @@ export class ByokAcpAgent {
       text,
       toolCalls,
       finishReason,
-      usage: hasUsage
-        ? { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens }
-        : undefined,
+      usage: hasUsage ? { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } : undefined,
     };
   }
 
@@ -1939,19 +1890,16 @@ export class ByokAcpAgent {
     };
 
     const modelPath = encodeURIComponent(session.model.replace(/^models\//, ""));
-    const response = await this.#fetch(
-      `${this.#baseUrl}/models/${modelPath}:streamGenerateContent?alt=sse`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-goog-api-key": this.#apiKey,
-          ...this.#headers,
-        },
-        body: JSON.stringify(body),
-        signal,
+    const response = await this.#fetch(`${this.#baseUrl}/models/${modelPath}:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": this.#apiKey,
+        ...this.#headers,
       },
-    );
+      body: JSON.stringify(body),
+      signal,
+    });
 
     if (!response.ok) throw await apiError("Gemini API error", response);
 
@@ -1964,14 +1912,10 @@ export class ByokAcpAgent {
     const consumeGeminiChunk = (parsed: Record<string, unknown>) => {
       const meta = parsed.usageMetadata as Record<string, unknown> | undefined;
       if (meta && typeof meta === "object") {
-        const inputTokens =
-          typeof meta.promptTokenCount === "number" ? meta.promptTokenCount : 0;
-        const outputTokens =
-          typeof meta.candidatesTokenCount === "number" ? meta.candidatesTokenCount : 0;
+        const inputTokens = typeof meta.promptTokenCount === "number" ? meta.promptTokenCount : 0;
+        const outputTokens = typeof meta.candidatesTokenCount === "number" ? meta.candidatesTokenCount : 0;
         const totalTokens =
-          typeof meta.totalTokenCount === "number"
-            ? meta.totalTokenCount
-            : inputTokens + outputTokens;
+          typeof meta.totalTokenCount === "number" ? meta.totalTokenCount : inputTokens + outputTokens;
         if (
           typeof meta.promptTokenCount === "number" ||
           typeof meta.candidatesTokenCount === "number" ||
@@ -1986,8 +1930,7 @@ export class ByokAcpAgent {
       const cand = candidates[0]!;
       if (typeof cand.finishReason === "string") {
         const fr = cand.finishReason;
-        finishReason =
-          fr === "MAX_TOKENS" ? "length" : fr === "SAFETY" ? "content_filter" : "stop";
+        finishReason = fr === "MAX_TOKENS" ? "length" : fr === "SAFETY" ? "content_filter" : "stop";
       }
       const content = cand.content as { parts?: Record<string, unknown>[] } | undefined;
       if (!Array.isArray(content?.parts)) return;
@@ -2126,10 +2069,12 @@ function groupModelChoices(
     if (!group) groups.set(vendor, (group = []));
     group.push(choice);
   }
-  return [...groups.entries()]
-    .sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)))
-    // Models without a vendor prefix get a group id no vendor can have (ids have no "/" there).
-    .map(([vendor, options]) => ({ groupId: vendor || "/", name: vendor || "Other", options }));
+  return (
+    [...groups.entries()]
+      .sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)))
+      // Models without a vendor prefix get a group id no vendor can have (ids have no "/" there).
+      .map(([vendor, options]) => ({ groupId: vendor || "/", name: vendor || "Other", options }))
+  );
 }
 
 function resolveSessionSystemPrompt(
@@ -2164,9 +2109,7 @@ function resolveSessionSystemPrompt(
   return defaultPrompt ? `${defaultPrompt}\n\n${combined}` : combined;
 }
 
-function openAiContentToContentBlocks(
-  content: string | ChatMessageContentPart[] | null,
-): ContentBlock[] {
+function openAiContentToContentBlocks(content: string | ChatMessageContentPart[] | null): ContentBlock[] {
   if (typeof content === "string") {
     return content ? [{ type: "text", text: content }] : [];
   }
@@ -2249,11 +2192,7 @@ async function apiError(label: string, response: Response): Promise<Error> {
 type StepUsage = Usage & { inputTokens: number; outputTokens: number; costUsd?: number };
 
 /** Adds a model call to a session's running total and to its model's part of it. */
-function addToTotals(
-  totals: CumulativeUsage | undefined,
-  call: Usage,
-  model: string,
-): CumulativeUsage {
+function addToTotals(totals: CumulativeUsage | undefined, call: Usage, model: string): CumulativeUsage {
   const models = [...(totals?.models ?? [])];
   const at = models.findIndex((m) => m.model === model);
   const entry = { model, usage: addUsage(at >= 0 ? models[at]!.usage : null, call) };
@@ -2316,9 +2255,9 @@ function mapFinishReason(reason?: string): StopReason {
 function isAbortError(err: unknown): boolean {
   return Boolean(
     err &&
-      typeof err === "object" &&
-      ((err as { name?: string }).name === "AbortError" ||
-        String((err as { message?: string }).message ?? "").includes("aborted")),
+    typeof err === "object" &&
+    ((err as { name?: string }).name === "AbortError" ||
+      String((err as { message?: string }).message ?? "").includes("aborted")),
   );
 }
 
@@ -2481,9 +2420,7 @@ function toGeminiContents(history: OpenAiChatMessage[]): {
   }
 
   return {
-    ...(systemParts.length > 0
-      ? { systemInstruction: { parts: [{ text: systemParts.join("\n\n") }] } }
-      : {}),
+    ...(systemParts.length > 0 ? { systemInstruction: { parts: [{ text: systemParts.join("\n\n") }] } } : {}),
     contents,
   };
 }

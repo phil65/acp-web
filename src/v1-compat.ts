@@ -158,10 +158,7 @@ function normalizeMcpCapabilities(raw: unknown): JsonRecord | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function normalizeInitializeResult(
-  result: JsonRecord,
-  antigravitySystemPrompt: boolean,
-): JsonRecord {
+function normalizeInitializeResult(result: JsonRecord, antigravitySystemPrompt: boolean): JsonRecord {
   const caps = isRecord(result.agentCapabilities)
     ? result.agentCapabilities
     : isRecord(result.capabilities)
@@ -172,9 +169,7 @@ function normalizeInitializeResult(
     : isRecord(caps.session_capabilities)
       ? caps.session_capabilities
       : {};
-  const promptCaps = normalizePromptCapabilities(
-    caps.promptCapabilities ?? caps.prompt_capabilities,
-  );
+  const promptCaps = normalizePromptCapabilities(caps.promptCapabilities ?? caps.prompt_capabilities);
   const mcpCaps = normalizeMcpCapabilities(caps.mcpCapabilities ?? caps.mcp_capabilities);
 
   const systemPromptCap = isRecord(sessionCaps.systemPrompt)
@@ -213,21 +208,14 @@ function normalizeInitializeResult(
   const authMethods = Array.isArray(result.authMethods)
     ? result.authMethods.filter(isRecord).map((method) => {
         const methodId =
-          typeof method.methodId === "string"
-            ? method.methodId
-            : typeof method.id === "string"
-              ? method.id
-              : "default";
-        const name =
-          typeof method.name === "string" && method.name ? method.name : methodId;
+          typeof method.methodId === "string" ? method.methodId : typeof method.id === "string" ? method.id : "default";
+        const name = typeof method.name === "string" && method.name ? method.name : methodId;
         const type = method.type === "terminal" ? "terminal" : "agent";
         return {
           type,
           methodId,
           name,
-          ...(typeof method.description === "string"
-            ? { description: method.description }
-            : {}),
+          ...(typeof method.description === "string" ? { description: method.description } : {}),
           ...(isRecord(method._meta) ? { _meta: method._meta } : {}),
         };
       })
@@ -273,9 +261,7 @@ function normalizeSelectOptions(options: unknown): JsonRecord[] | null {
       normalized.push({
         value: entry.value,
         name: typeof entry.name === "string" ? entry.name : entry.value,
-        ...(typeof entry.description === "string"
-          ? { description: entry.description }
-          : {}),
+        ...(typeof entry.description === "string" ? { description: entry.description } : {}),
       });
     }
   }
@@ -288,28 +274,19 @@ function normalizeConfigOptions(raw: unknown): JsonRecord[] {
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const configId =
-      typeof entry.configId === "string"
-        ? entry.configId
-        : typeof entry.id === "string"
-          ? entry.id
-          : null;
+      typeof entry.configId === "string" ? entry.configId : typeof entry.id === "string" ? entry.id : null;
     if (!configId) continue;
     const name = typeof entry.name === "string" ? entry.name : configId;
     const base: JsonRecord = {
       configId,
       name,
-      ...(typeof entry.description === "string"
-        ? { description: entry.description }
-        : {}),
+      ...(typeof entry.description === "string" ? { description: entry.description } : {}),
       ...(typeof entry.category === "string" ? { category: entry.category } : {}),
       ...(isRecord(entry._meta) ? { _meta: entry._meta } : {}),
     };
     if (entry.type === "boolean" && typeof entry.currentValue === "boolean") {
       result.push({ ...base, type: "boolean", currentValue: entry.currentValue });
-    } else if (
-      (entry.type === "select" || entry.type === undefined) &&
-      typeof entry.currentValue === "string"
-    ) {
+    } else if ((entry.type === "select" || entry.type === undefined) && typeof entry.currentValue === "string") {
       const options = normalizeSelectOptions(entry.options);
       if (options) {
         result.push({
@@ -333,11 +310,7 @@ function normalizeSessionConfigOptions(result: JsonRecord): JsonRecord[] {
   const options = normalizeConfigOptions(result.configOptions);
 
   const hasModel = options.some((o) => o.category === "model");
-  if (
-    !hasModel &&
-    isRecord(result.models) &&
-    Array.isArray(result.models.availableModels)
-  ) {
+  if (!hasModel && isRecord(result.models) && Array.isArray(result.models.availableModels)) {
     const choices = result.models.availableModels
       .filter(isRecord)
       .filter((m) => typeof m.modelId === "string")
@@ -348,9 +321,7 @@ function normalizeSessionConfigOptions(result: JsonRecord): JsonRecord[] {
       }));
     if (choices.length > 0) {
       const currentValue =
-        typeof result.models.currentModelId === "string"
-          ? result.models.currentModelId
-          : choices[0]!.value;
+        typeof result.models.currentModelId === "string" ? result.models.currentModelId : choices[0]!.value;
       options.push({
         configId: V1_MODEL_CONFIG_ID,
         name: "Model",
@@ -374,9 +345,7 @@ function normalizeSessionConfigOptions(result: JsonRecord): JsonRecord[] {
       }));
     if (choices.length > 0) {
       const currentValue =
-        typeof result.modes.currentModeId === "string"
-          ? result.modes.currentModeId
-          : choices[0]!.value;
+        typeof result.modes.currentModeId === "string" ? result.modes.currentModeId : choices[0]!.value;
       options.push({
         configId: V1_MODE_CONFIG_ID,
         name: "Mode",
@@ -419,11 +388,7 @@ function normalizeToolCallContent(content: unknown): unknown {
   return content.map((item) => {
     if (!isRecord(item)) return item;
     // ACP v1 diff: { type: "diff", path, oldText?, newText } -> v2: { type: "diff", changes: [{ operation, path }] }
-    if (
-      item.type === "diff" &&
-      !Array.isArray(item.changes) &&
-      typeof item.path === "string"
-    ) {
+    if (item.type === "diff" && !Array.isArray(item.changes) && typeof item.path === "string") {
       return {
         type: "diff",
         changes: [
@@ -441,22 +406,16 @@ function normalizeToolCallContent(content: unknown): unknown {
 function normalizeUsage(raw: unknown): JsonRecord | undefined {
   if (!isRecord(raw)) return undefined;
   const inputTokens =
-    typeof raw.inputTokens === "number" &&
-    Number.isInteger(raw.inputTokens) &&
-    raw.inputTokens >= 0
+    typeof raw.inputTokens === "number" && Number.isInteger(raw.inputTokens) && raw.inputTokens >= 0
       ? raw.inputTokens
       : null;
   const outputTokens =
-    typeof raw.outputTokens === "number" &&
-    Number.isInteger(raw.outputTokens) &&
-    raw.outputTokens >= 0
+    typeof raw.outputTokens === "number" && Number.isInteger(raw.outputTokens) && raw.outputTokens >= 0
       ? raw.outputTokens
       : null;
   // Only the total is required; without it, input plus output is the total.
   const totalTokens =
-    typeof raw.totalTokens === "number" &&
-    Number.isInteger(raw.totalTokens) &&
-    raw.totalTokens >= 0
+    typeof raw.totalTokens === "number" && Number.isInteger(raw.totalTokens) && raw.totalTokens >= 0
       ? raw.totalTokens
       : inputTokens !== null && outputTokens !== null
         ? inputTokens + outputTokens
@@ -466,9 +425,7 @@ function normalizeUsage(raw: unknown): JsonRecord | undefined {
     ...(inputTokens !== null ? { inputTokens } : {}),
     ...(outputTokens !== null ? { outputTokens } : {}),
     totalTokens,
-    ...(typeof raw.thoughtTokens === "number" && raw.thoughtTokens >= 0
-      ? { thoughtTokens: raw.thoughtTokens }
-      : {}),
+    ...(typeof raw.thoughtTokens === "number" && raw.thoughtTokens >= 0 ? { thoughtTokens: raw.thoughtTokens } : {}),
     ...(typeof raw.cachedReadTokens === "number" && raw.cachedReadTokens >= 0
       ? { cachedReadTokens: raw.cachedReadTokens }
       : {}),
@@ -482,9 +439,7 @@ function extractSystemPromptText(systemPrompt: JsonRecord): string {
   if (!Array.isArray(systemPrompt.content)) return "";
   return systemPrompt.content
     .filter(isRecord)
-    .map((block) =>
-      block.type === "text" && typeof block.text === "string" ? block.text : "",
-    )
+    .map((block) => (block.type === "text" && typeof block.text === "string" ? block.text : ""))
     .filter(Boolean)
     .join("\n\n");
 }
@@ -517,9 +472,7 @@ function rewriteSessionSetupParamsForV1(
     // here from v1's `models` / `modes` are unknown to the agent.
     out.configOptions = out.configOptions
       .filter(
-        (entry) =>
-          !isRecord(entry) ||
-          (entry.configId !== V1_MODEL_CONFIG_ID && entry.configId !== V1_MODE_CONFIG_ID),
+        (entry) => !isRecord(entry) || (entry.configId !== V1_MODEL_CONFIG_ID && entry.configId !== V1_MODE_CONFIG_ID),
       )
       .map((entry) => {
         if (!isRecord(entry) || entry.type !== "id") return entry;
@@ -593,11 +546,7 @@ export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
   const elicitation = capabilityMarkers(caps.elicitation, ["form", "url"]);
   if (elicitation) out.elicitation = elicitation;
   if (isRecord(caps.session)) {
-    const promptSuggestions = capabilityMarkers(caps.session.promptSuggestions, [
-      "image",
-      "audio",
-      "embeddedContext",
-    ]);
+    const promptSuggestions = capabilityMarkers(caps.session.promptSuggestions, ["image", "audio", "embeddedContext"]);
     out.session = {
       tokenUsage: {},
       ...(promptSuggestions ? { promptSuggestions } : {}),
@@ -735,8 +684,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
         if (isRecord(msg.error)) {
           const code = typeof msg.error.code === "number" ? msg.error.code : -32603;
-          const rawMessage =
-            typeof msg.error.message === "string" ? msg.error.message : "Agent error";
+          const rawMessage = typeof msg.error.message === "string" ? msg.error.message : "Agent error";
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",
@@ -758,8 +706,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         }
 
         const result = isRecord(msg.result) ? msg.result : {};
-        const stopReason =
-          typeof result.stopReason === "string" ? result.stopReason : "end_turn";
+        const stopReason = typeof result.stopReason === "string" ? result.stopReason : "end_turn";
         const usage = normalizeUsage(result.usage);
         enqueueToClient({
           jsonrpc: "2.0",
@@ -784,17 +731,9 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
       const result = isRecord(msg.result) ? msg.result : {};
 
-      if (
-        req.kind === "session_new" ||
-        req.kind === "session_resume" ||
-        req.kind === "session_fork"
-      ) {
+      if (req.kind === "session_new" || req.kind === "session_resume" || req.kind === "session_fork") {
         const sessionId =
-          req.kind === "session_resume"
-            ? req.sessionId
-            : typeof result.sessionId === "string"
-              ? result.sessionId
-              : "";
+          req.kind === "session_resume" ? req.sessionId : typeof result.sessionId === "string" ? result.sessionId : "";
         const configOptions = normalizeSessionConfigOptions(result);
         const availableCommands = normalizeAvailableCommands(result.availableCommands);
         if (sessionId) {
@@ -844,10 +783,8 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         const normalized = normalizeConfigOptions(result.configOptions);
         const synthetic = session.configOptions.filter(
           (opt) =>
-            (opt.configId === V1_MODEL_CONFIG_ID &&
-              !normalized.some((n) => n.category === "model")) ||
-            (opt.configId === V1_MODE_CONFIG_ID &&
-              !normalized.some((n) => n.category === "mode")),
+            (opt.configId === V1_MODEL_CONFIG_ID && !normalized.some((n) => n.category === "model")) ||
+            (opt.configId === V1_MODE_CONFIG_ID && !normalized.some((n) => n.category === "mode")),
         );
         session.configOptions = [...normalized, ...synthetic];
         enqueueToClient({
@@ -878,15 +815,8 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         const update = msg.params.update;
         const kind = update.sessionUpdate;
 
-        if (
-          kind === "agent_message_chunk" ||
-          kind === "agent_thought_chunk" ||
-          kind === "user_message_chunk"
-        ) {
-          const messageId =
-            typeof update.messageId === "string"
-              ? update.messageId
-              : `v1-${kind}-${session.turnSeq}`;
+        if (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk") {
+          const messageId = typeof update.messageId === "string" ? update.messageId : `v1-${kind}-${session.turnSeq}`;
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",
@@ -904,9 +834,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
               update: {
                 ...update,
                 sessionUpdate: "tool_call_update",
-                ...(update.content !== undefined
-                  ? { content: normalizeToolCallContent(update.content) }
-                  : {}),
+                ...(update.content !== undefined ? { content: normalizeToolCallContent(update.content) } : {}),
               },
             },
           });
@@ -941,8 +869,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
               ...msg.params,
               update: {
                 ...update,
-                availableCommands:
-                  normalizeAvailableCommands(update.availableCommands) ?? [],
+                availableCommands: normalizeAvailableCommands(update.availableCommands) ?? [],
               },
             },
           });
@@ -953,10 +880,8 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           const normalized = normalizeConfigOptions(update.configOptions);
           const synthetic = session.configOptions.filter(
             (opt) =>
-              (opt.configId === V1_MODEL_CONFIG_ID &&
-                !normalized.some((n) => n.category === "model")) ||
-              (opt.configId === V1_MODE_CONFIG_ID &&
-                !normalized.some((n) => n.category === "mode")),
+              (opt.configId === V1_MODEL_CONFIG_ID && !normalized.some((n) => n.category === "model")) ||
+              (opt.configId === V1_MODE_CONFIG_ID && !normalized.some((n) => n.category === "mode")),
           );
           session.configOptions = [...normalized, ...synthetic];
           enqueueToClient({
@@ -974,9 +899,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           const hasMode = session.configOptions.some((opt) => opt.category === "mode");
           if (!hasMode) return;
           session.configOptions = session.configOptions.map((opt) =>
-            opt.category === "mode"
-              ? { ...opt, currentValue: update.currentModeId }
-              : opt,
+            opt.category === "mode" ? { ...opt, currentValue: update.currentModeId } : opt,
           );
           enqueueToClient({
             jsonrpc: "2.0",
@@ -1015,9 +938,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
                 type: "tool_call",
                 toolCall: {
                   ...toolCall,
-                  ...(toolCall.content !== undefined
-                    ? { content: normalizeToolCallContent(toolCall.content) }
-                    : {}),
+                  ...(toolCall.content !== undefined ? { content: normalizeToolCallContent(toolCall.content) } : {}),
                 },
               }
             : undefined);
@@ -1028,9 +949,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           params: {
             sessionId: params.sessionId,
             title,
-            ...(typeof params.description === "string"
-              ? { description: params.description }
-              : {}),
+            ...(typeof params.description === "string" ? { description: params.description } : {}),
             ...(subject ? { subject } : {}),
             options: params.options,
             ...(isRecord(params._meta) ? { _meta: params._meta } : {}),
@@ -1084,11 +1003,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           inFlight.set(msg.id!, { kind: "session_new" });
           await inner.send({
             ...msg,
-            params: rewriteSessionSetupParamsForV1(
-              params,
-              nativeSystemPrompt,
-              antigravitySystemPrompt,
-            ),
+            params: rewriteSessionSetupParamsForV1(params, nativeSystemPrompt, antigravitySystemPrompt),
           } as unknown as JsonRpcMessage);
           return;
         }
@@ -1098,11 +1013,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           inFlight.set(msg.id!, { kind: "session_resume", sessionId });
           await inner.send({
             ...msg,
-            params: rewriteSessionSetupParamsForV1(
-              params,
-              nativeSystemPrompt,
-              antigravitySystemPrompt,
-            ),
+            params: rewriteSessionSetupParamsForV1(params, nativeSystemPrompt, antigravitySystemPrompt),
           } as unknown as JsonRpcMessage);
           return;
         }
@@ -1111,11 +1022,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           inFlight.set(msg.id!, { kind: "session_fork" });
           await inner.send({
             ...msg,
-            params: rewriteSessionSetupParamsForV1(
-              params,
-              nativeSystemPrompt,
-              antigravitySystemPrompt,
-            ),
+            params: rewriteSessionSetupParamsForV1(params, nativeSystemPrompt, antigravitySystemPrompt),
           } as unknown as JsonRpcMessage);
           return;
         }
@@ -1245,9 +1152,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       };
     },
 
-    onClose: inner.onClose
-      ? (handler) => inner.onClose!(handler)
-      : undefined,
+    onClose: inner.onClose ? (handler) => inner.onClose!(handler) : undefined,
 
     close() {
       if (closed) return;

@@ -104,7 +104,10 @@ export function missingPromptArguments(prompt: PagePrompt, args: Record<string, 
 
 /** Fills in a page prompt: its message as ACP content blocks. */
 export async function renderPagePrompt(prompt: PagePrompt, args: Record<string, string>): Promise<ContentBlock[]> {
-  const out = typeof prompt.template === "function" ? await prompt.template(args) : fillPromptTemplate(prompt.template, args, prompt.arguments);
+  const out =
+    typeof prompt.template === "function"
+      ? await prompt.template(args)
+      : fillPromptTemplate(prompt.template, args, prompt.arguments);
   if (typeof out === "string") return [{ type: "text", text: out }];
   if (!isContentBlocks(out)) throw new Error(`Prompt ${prompt.name} returned neither text nor content blocks`);
   return out;
@@ -147,7 +150,11 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
     id: id ?? null,
     result,
   });
-  const fail = (id: string | number, code: number, message: string): McpResponse => ({ jsonrpc: "2.0", id, error: { code, message } });
+  const fail = (id: string | number, code: number, message: string): McpResponse => ({
+    jsonrpc: "2.0",
+    id,
+    error: { code, message },
+  });
   return {
     tools,
     prompts,

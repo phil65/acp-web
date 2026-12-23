@@ -355,7 +355,9 @@ describe("ghost text: sources", () => {
       if (String(url).endsWith("/models")) return new NativeResponse(JSON.stringify({ data: [] }), { status: 200 });
       const body = JSON.parse(String(init?.body ?? "{}"));
       requests.push({ url: String(url), body, init: init ?? {} });
-      return new NativeResponse(JSON.stringify({ choices: [{ message: { content: " box red\nmore" } }] }), { status: 200 });
+      return new NativeResponse(JSON.stringify({ choices: [{ message: { content: " box red\nmore" } }] }), {
+        status: 200,
+      });
     };
     const storage = memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-or-test", ghostText: true }) });
     const chat = mountAcpChat(host(), { storage, fetch, ghost: { source: "byok", debounceMs: 10 } });
@@ -385,9 +387,18 @@ describe("ghost text: sources", () => {
       return new NativeResponse(JSON.stringify({ choices: [{ message: { content: " ok" } }] }), { status: 200 });
     };
     const storage = memoryStorage({
-      "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example/acp", apiKey: "sk", ghostText: true }),
+      "acp-web:chat:v1": JSON.stringify({
+        mode: "http",
+        httpUrl: "https://agent.example/acp",
+        apiKey: "sk",
+        ghostText: true,
+      }),
     });
-    const chat = mountAcpChat(host(), { storage, fetch, ghost: { source: "byok", debounceMs: 10, model: "my/model", maxTokens: 12 } });
+    const chat = mountAcpChat(host(), {
+      storage,
+      fetch,
+      ghost: { source: "byok", debounceMs: 10, model: "my/model", maxTokens: 12 },
+    });
     await until(() => chat.shadowRoot.querySelector(".ghost-mirror"));
     type(chat, "hello there");
     await new Promise((r) => setTimeout(r, 60));
@@ -409,7 +420,12 @@ describe("ghost text: sources", () => {
       return new NativeResponse(JSON.stringify({ choices: [{ message: { content: " ok" } }] }), { status: 200 });
     };
     const storage = memoryStorage({ "acp-web:chat:v1": JSON.stringify({ apiKey: "sk-or-test" }) });
-    const chat = mountAcpChat(host(), { storage, storageKey: "acp-web:chat:v1", fetch, ghost: { source: "byok", debounceMs: 10 } });
+    const chat = mountAcpChat(host(), {
+      storage,
+      storageKey: "acp-web:chat:v1",
+      fetch,
+      ghost: { source: "byok", debounceMs: 10 },
+    });
     await until(() => chat.shadowRoot.querySelector(".ghost-toggle input"));
     const box = chat.shadowRoot.querySelector(".ghost-toggle input") as HTMLInputElement;
     expect(box.checked).toBe(false);
@@ -424,7 +440,11 @@ describe("ghost text: sources", () => {
     await until(() => bodies.length === 1);
     chat.destroy();
     // A page can opt in for its users; function and builtin sources start on.
-    const optIn = mountAcpChat(host(), { storage: memoryStorage(), ghost: { source: "byok" }, defaultSettings: { ghostText: true } });
+    const optIn = mountAcpChat(host(), {
+      storage: memoryStorage(),
+      ghost: { source: "byok" },
+      defaultSettings: { ghostText: true },
+    });
     expect(optIn.settings.ghostText).toBe(true);
     optIn.destroy();
     for (const source of ["builtin", () => null] as const) {
@@ -445,21 +465,47 @@ describe("ghost text: sources", () => {
         { status: 200 },
       );
     };
-    const ctx = { text: "hi", messages: [{ role: "user" as const, text: "earlier" }], signal: new AbortController().signal };
-    const a = await requestByokSuggestion({ api: "anthropic", baseUrl: "https://api.anthropic.com/v1", apiKey: "k", model: "claude-haiku-5-5", fetch }, ctx, 24);
+    const ctx = {
+      text: "hi",
+      messages: [{ role: "user" as const, text: "earlier" }],
+      signal: new AbortController().signal,
+    };
+    const a = await requestByokSuggestion(
+      { api: "anthropic", baseUrl: "https://api.anthropic.com/v1", apiKey: "k", model: "claude-haiku-5-5", fetch },
+      ctx,
+      24,
+    );
     expect(a).toBe(" a");
     const aBody = JSON.parse(String(seen[0]!.init.body));
     expect(seen[0]!.url).toBe("https://api.anthropic.com/v1/messages");
     expect(aBody).toMatchObject({ model: "claude-haiku-5-5", max_tokens: 24, thinking: { type: "disabled" } });
     expect(aBody.stop_sequences).toBeUndefined();
     expect((seen[0]!.init.headers as Record<string, string>)["x-api-key"]).toBe("k");
-    const g = await requestByokSuggestion({ api: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", apiKey: "g", model: "gemini-2.5-flash-lite", fetch }, ctx, 24);
+    const g = await requestByokSuggestion(
+      {
+        api: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        apiKey: "g",
+        model: "gemini-2.5-flash-lite",
+        fetch,
+      },
+      ctx,
+      24,
+    );
     expect(g).toBe(" b");
-    expect(seen[1]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent");
-    expect(JSON.parse(String(seen[1]!.init.body)).generationConfig).toEqual({ maxOutputTokens: 24, temperature: 0.2, stopSequences: ["\n"] });
+    expect(seen[1]!.url).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
+    );
+    expect(JSON.parse(String(seen[1]!.init.body)).generationConfig).toEqual({
+      maxOutputTokens: 24,
+      temperature: 0.2,
+      stopSequences: ["\n"],
+    });
     // A rate limit is an error (no suggestion), not a crash.
     const limited: FetchLike = async () => new NativeResponse("slow down", { status: 429 });
-    await expect(requestByokSuggestion({ api: "openai", baseUrl: "https://x/v1", apiKey: "", model: "m", fetch: limited }, ctx)).rejects.toThrow("429");
+    await expect(
+      requestByokSuggestion({ api: "openai", baseUrl: "https://x/v1", apiKey: "", model: "m", fetch: limited }, ctx),
+    ).rejects.toThrow("429");
   });
 
   test("builtin: absent or not downloaded means no suggestion; available uses the Prompt API", async () => {

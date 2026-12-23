@@ -168,9 +168,7 @@ function selectPermissionOption(
  * `onPermissionRequest` handler that approves every request (`allow_once`, else `allow_always`).
  * Only use it when the agent may act without asking, e.g. it can only reach sandboxed tools.
  */
-export async function approveAllPermissions(
-  params: RequestPermissionRequest,
-): Promise<RequestPermissionResponse> {
+export async function approveAllPermissions(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
   return selectPermissionOption(params, ["allow_once", "allow_always"]);
 }
 
@@ -178,9 +176,7 @@ export async function approveAllPermissions(
  * `onPermissionRequest` handler that rejects every request (`reject_once`, else `reject_always`,
  * else cancels). This is `AcpClient`'s default when no handler is given.
  */
-export async function rejectAllPermissions(
-  params: RequestPermissionRequest,
-): Promise<RequestPermissionResponse> {
+export async function rejectAllPermissions(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
   return selectPermissionOption(params, ["reject_once", "reject_always"]);
 }
 
@@ -188,9 +184,7 @@ export async function rejectAllPermissions(
  * `onElicitationRequest` handler that declines every elicitation (`{ action: "decline" }`).
  * This is `AcpClient`'s default when no handler is given.
  */
-export async function declineAllElicitations(
-  _params: CreateElicitationRequest,
-): Promise<CreateElicitationResponse> {
+export async function declineAllElicitations(_params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
   return { action: "decline" };
 }
 
@@ -286,9 +280,7 @@ export class AcpClient {
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
   readonly #notificationListeners = new Set<(method: string, params: unknown) => void>();
   readonly #quotaListeners = new Set<(snapshot: QuotaStatusResponse) => void>();
-  readonly #elicitationCompleteListeners = new Set<
-    (notification: CompleteElicitationNotification) => void
-  >();
+  readonly #elicitationCompleteListeners = new Set<(notification: CompleteElicitationNotification) => void>();
   #quota: QuotaStatusResponse | null = null;
   readonly #unsubMessage: () => void;
   readonly #unsubClose?: () => void;
@@ -410,9 +402,7 @@ export class AcpClient {
   }
 
   /** Subscribes to `elicitation/complete` notifications (when a URL elicitation finishes). */
-  onElicitationComplete(
-    listener: (notification: CompleteElicitationNotification) => void,
-  ): () => void {
+  onElicitationComplete(listener: (notification: CompleteElicitationNotification) => void): () => void {
     this.#elicitationCompleteListeners.add(listener);
     return () => {
       this.#elicitationCompleteListeners.delete(listener);
@@ -481,11 +471,7 @@ export class AcpClient {
         return;
       }
 
-      if (
-        notifMsg.method === "elicitation/complete" &&
-        notifMsg.params &&
-        typeof notifMsg.params === "object"
-      ) {
+      if (notifMsg.method === "elicitation/complete" && notifMsg.params && typeof notifMsg.params === "object") {
         const notif = notifMsg.params as CompleteElicitationNotification;
         for (const listener of this.#elicitationCompleteListeners) {
           listener(notif);
@@ -524,9 +510,7 @@ export class AcpClient {
         await this.#transport.send({ jsonrpc: "2.0", id: req.id, result });
       } catch (err) {
         const acpErr =
-          err instanceof AcpError
-            ? err
-            : new AcpError(-32603, err instanceof Error ? err.message : String(err));
+          err instanceof AcpError ? err : new AcpError(-32603, err instanceof Error ? err.message : String(err));
         await this.#transport.send({
           jsonrpc: "2.0",
           id: req.id,
@@ -539,9 +523,7 @@ export class AcpClient {
   async #handleServerRequest(req: JsonRpcRequest): Promise<unknown> {
     const params = (req.params ?? {}) as Record<string, unknown>;
     if (req.method === "session/request_permission") {
-      return await (this.#onPermissionRequest ?? rejectAllPermissions)(
-        params as unknown as RequestPermissionRequest,
-      );
+      return await (this.#onPermissionRequest ?? rejectAllPermissions)(params as unknown as RequestPermissionRequest);
     }
 
     if (req.method === "elicitation/create") {
@@ -572,10 +554,7 @@ export class AcpClient {
         ...(innerParams !== undefined ? { params: innerParams } : {}),
       });
       if (!resp) {
-        throw new AcpError(
-          -32603,
-          `Client MCP server "${entry.name}" returned no response for request "${method}"`,
-        );
+        throw new AcpError(-32603, `Client MCP server "${entry.name}" returned no response for request "${method}"`);
       }
       if (resp.error && typeof resp.error === "object") {
         const out: MessageMcpResponse = { error: resp.error };
@@ -603,12 +582,7 @@ export class AcpClient {
    * Sends a request whose outcome goes to `entry`, called synchronously while the response is
    * dispatched (so it runs before any later message). Returns the request id.
    */
-  async #startRequest(
-    method: string,
-    params: unknown,
-    entry: PendingRequest,
-    signal?: AbortSignal,
-  ): Promise<number> {
+  async #startRequest(method: string, params: unknown, entry: PendingRequest, signal?: AbortSignal): Promise<number> {
     if (this.#disposed) {
       throw new AcpError(-32000, "AcpClient has been disposed");
     }
@@ -671,7 +645,11 @@ export class AcpClient {
     if (!caps) return undefined;
     const prompt = normalizeSystemPrompt(input);
     // `append` is always supported; other modes only when advertised (agents must refuse unknown modes).
-    if (prompt && prompt.mode !== "append" && !(caps.mode as Record<string, unknown> | null | undefined)?.[prompt.mode]) {
+    if (
+      prompt &&
+      prompt.mode !== "append" &&
+      !(caps.mode as Record<string, unknown> | null | undefined)?.[prompt.mode]
+    ) {
       throw new AcpError(-32602, `The agent does not support system prompt mode "${prompt.mode}"`);
     }
     return prompt;
@@ -752,9 +730,7 @@ export class AcpClient {
     const res = await this.request<NewSessionResponse>("session/new", {
       cwd,
       mcpServers,
-      ...(options.additionalDirectories !== undefined
-        ? { additionalDirectories: options.additionalDirectories }
-        : {}),
+      ...(options.additionalDirectories !== undefined ? { additionalDirectories: options.additionalDirectories } : {}),
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
       ...(initial.send !== undefined ? { configOptions: initial.send } : {}),
       ...(options._meta !== undefined ? { _meta: options._meta } : {}),
@@ -775,9 +751,7 @@ export class AcpClient {
       sessionId: options.sessionId,
       cwd,
       mcpServers,
-      ...(options.additionalDirectories !== undefined
-        ? { additionalDirectories: options.additionalDirectories }
-        : {}),
+      ...(options.additionalDirectories !== undefined ? { additionalDirectories: options.additionalDirectories } : {}),
       ...(options.replayFrom !== undefined ? { replayFrom: options.replayFrom } : {}),
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
       ...(initial.send !== undefined ? { configOptions: initial.send } : {}),
@@ -803,9 +777,7 @@ export class AcpClient {
     }
     return this.request<SessionOptionsResponse>("session/options", {
       cwd,
-      ...(query.additionalDirectories !== undefined
-        ? { additionalDirectories: query.additionalDirectories }
-        : {}),
+      ...(query.additionalDirectories !== undefined ? { additionalDirectories: query.additionalDirectories } : {}),
       ...(query.sessionId !== undefined ? { sessionId: query.sessionId } : {}),
       ...(query._meta !== undefined ? { _meta: query._meta } : {}),
     });
@@ -856,9 +828,7 @@ export class AcpClient {
     return this.request<SetSessionConfigOptionResponse>("session/set_config_option", {
       sessionId,
       configId,
-      ...(typeof value === "boolean"
-        ? { type: "boolean" as const, value }
-        : { type: "id" as const, value }),
+      ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { type: "id" as const, value }),
     });
   }
 
@@ -893,8 +863,7 @@ export class AcpClient {
     content: string | ContentBlock[],
     options: PromptOptions = {},
   ): Promise<PromptTurnSummary> {
-    const blocks: ContentBlock[] =
-      typeof content === "string" ? [{ type: "text", text: content }] : content;
+    const blocks: ContentBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : content;
     const { delivery, signal } = options;
     if (delivery != null && !this.promptDelivery.includes(delivery)) {
       throw new AcpError(-32602, `The agent does not support prompt delivery "${delivery}"`);
@@ -1069,9 +1038,7 @@ export class AcpClient {
           sessionId,
           prompt: blocks,
           ...(delivery != null ? { delivery } : {}),
-          ...(options.idempotencyKey !== undefined
-            ? { idempotencyKey: options.idempotencyKey }
-            : {}),
+          ...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
           ...(options._meta !== undefined ? { _meta: options._meta } : {}),
         },
         { resolve: onInserted, reject: rejectTurn },
@@ -1086,11 +1053,7 @@ export class AcpClient {
       const stopReason: StopReason = idle.stopReason ?? "end_turn";
 
       if (stopReason === "error") {
-        throw new AcpError(
-          idle.error?.code ?? -32603,
-          idle.error?.message ?? "Prompt turn failed",
-          idle.error?.data,
-        );
+        throw new AcpError(idle.error?.code ?? -32603, idle.error?.message ?? "Prompt turn failed", idle.error?.data);
       }
 
       const toolCalls = Array.from(toolMap.values());

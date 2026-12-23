@@ -161,7 +161,10 @@ export async function requestByokSuggestion(
       }),
     );
     const blocks = Array.isArray(data.content) ? (data.content as { type?: string; text?: string }[]) : [];
-    return blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
+    return blocks
+      .filter((b) => b.type === "text")
+      .map((b) => b.text ?? "")
+      .join("");
   }
   if (conn.api === "gemini") {
     const model = encodeURIComponent(conn.model.replace(/^models\//, ""));
@@ -177,7 +180,9 @@ export async function requestByokSuggestion(
         signal: ctx.signal,
       }),
     );
-    const candidates = Array.isArray(data.candidates) ? (data.candidates as { content?: { parts?: { text?: string }[] } }[]) : [];
+    const candidates = Array.isArray(data.candidates)
+      ? (data.candidates as { content?: { parts?: { text?: string }[] } }[])
+      : [];
     return (candidates[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
   }
   const data = await readJson(
@@ -257,7 +262,10 @@ export function builtinGhostSource(scope: unknown = globalThis): GhostSource & {
     const l = typeof navigator === "object" ? navigator.language?.slice(0, 2).toLowerCase() : "";
     return l && BUILTIN_LANGUAGES.includes(l) ? l : "en";
   })();
-  const io = { expectedInputs: [{ type: "text", languages: [lang] }], expectedOutputs: [{ type: "text", languages: [lang] }] };
+  const io = {
+    expectedInputs: [{ type: "text", languages: [lang] }],
+    expectedOutputs: [{ type: "text", languages: [lang] }],
+  };
   const open = async (): Promise<BuiltinSession | null> => {
     const lm = builtinLanguageModel(scope);
     const state = lm ? await lm.availability(io) : "absent";
@@ -342,7 +350,8 @@ function addStyles(node: Node): void {
 
 const TOGGLE_HINTS: Record<string, string> = {
   byok: "Grey text continues what you type; Tab accepts it. Each suggestion is a small extra request to your BYOK provider, paid like your messages (BYOK mode only), so it starts off.",
-  builtin: "Grey text continues what you type; Tab accepts it. Uses the browser's built-in model on this device (Chrome, once it is downloaded); nothing leaves the device.",
+  builtin:
+    "Grey text continues what you type; Tab accepts it. Uses the browser's built-in model on this device (Chrome, once it is downloaded); nothing leaves the device.",
 };
 
 /** The "Suggest completions" checkbox of the chat's settings. */
@@ -558,7 +567,12 @@ export function createGhostText(params: GhostTextParams): GhostText {
     const text = input.value;
     if (!eligible(text)) return;
     // Typed what the suggestion said: the rest stays.
-    if (last && text.length > last.text.length && text.startsWith(last.text) && (last.text + last.suggestion).startsWith(text)) {
+    if (
+      last &&
+      text.length > last.text.length &&
+      text.startsWith(last.text) &&
+      (last.text + last.suggestion).startsWith(text)
+    ) {
       const rest = (last.text + last.suggestion).slice(text.length);
       if (rest.trim()) {
         remember(text, rest);

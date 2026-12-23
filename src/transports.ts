@@ -104,15 +104,11 @@ export interface WebSocketTransportOptions {
 /**
  * Connects to an ACP WebSocket endpoint (such as `acp-web bridge` at `ws://127.0.0.1:4174`).
  */
-export function createWebSocketTransport(
-  url: string,
-  options: WebSocketTransportOptions = {},
-): AcpTransport {
+export function createWebSocketTransport(url: string, options: WebSocketTransportOptions = {}): AcpTransport {
   const WS =
     options.WebSocket ??
     (globalThis.WebSocket as unknown as
-      | (new (url: string, protocols?: string | string[]) => WebSocketLike)
-      | undefined);
+      (new (url: string, protocols?: string | string[]) => WebSocketLike) | undefined);
   if (!WS) {
     throw new Error(
       "No WebSocket implementation found on globalThis. Pass options.WebSocket or use a browser / Node 22+ / Bun.",
@@ -140,9 +136,7 @@ export function createWebSocketTransport(
     socket.addEventListener("error", (ev) => {
       if (!settled) {
         settled = true;
-        reject(
-          ev instanceof Error ? ev : new Error(`Failed to open ACP WebSocket connection to ${url}`),
-        );
+        reject(ev instanceof Error ? ev : new Error(`Failed to open ACP WebSocket connection to ${url}`));
       }
     });
     socket.addEventListener("close", (ev) => {
@@ -221,7 +215,6 @@ export function createWebSocketTransport(
     },
   };
 }
-
 
 // -----------------------------------------------------------------------------
 // Streamable HTTP Transport (remote ACP servers like Contexter `/api/acp`)
@@ -392,10 +385,7 @@ async function readSseStream(
  *   it fails. An `Acp-Session-Id` / `Mcp-Session-Id` header from the server is sent back on
  *   later requests.
  */
-export function createHttpSseTransport(
-  url: string,
-  options: HttpSseTransportOptions = {},
-): HttpSseTransport {
+export function createHttpSseTransport(url: string, options: HttpSseTransportOptions = {}): HttpSseTransport {
   const fetchFn: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const messageListeners = new Set<(msg: JsonRpcMessage) => void>();
   const closeListeners = new Set<(reason?: unknown) => void>();
@@ -482,11 +472,7 @@ export function createHttpSseTransport(
     controllers.delete(controller);
   }
 
-  async function post(
-    message: JsonRpcMessage,
-    extra: Record<string, string>,
-    signal: AbortSignal,
-  ): Promise<Response> {
+  async function post(message: JsonRpcMessage, extra: Record<string, string>, signal: AbortSignal): Promise<Response> {
     const requestHeaders = await headers(extra);
     return fetchFn(url, {
       method: "POST",
@@ -508,16 +494,11 @@ export function createHttpSseTransport(
 
   // --- Replies in the POST's response --------------------------------------------------------
 
-  async function handleReply(
-    message: JsonRpcMessage,
-    response: Response,
-    controller: AbortController,
-  ): Promise<void> {
+  async function handleReply(message: JsonRpcMessage, response: Response, controller: AbortController): Promise<void> {
     // An open SSE body keeps its controller registered until it ends, so close() can abort it.
     let streaming = false;
     try {
-      const returnedSessionId =
-        response.headers.get(HEADER_SESSION_ID) ?? response.headers.get("mcp-session-id");
+      const returnedSessionId = response.headers.get(HEADER_SESSION_ID) ?? response.headers.get("mcp-session-id");
       if (returnedSessionId) replySessionId = returnedSessionId;
 
       if (!response.ok) {
@@ -567,11 +548,7 @@ export function createHttpSseTransport(
     const controller = track();
     let response: Response;
     try {
-      response = await post(
-        message,
-        replySessionId ? { [HEADER_SESSION_ID]: replySessionId } : {},
-        controller.signal,
-      );
+      response = await post(message, replySessionId ? { [HEADER_SESSION_ID]: replySessionId } : {}, controller.signal);
     } catch (err) {
       release(controller);
       throw err;

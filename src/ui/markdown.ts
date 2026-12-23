@@ -49,8 +49,8 @@ export function canUseWasm(): boolean {
   try {
     // (module (func (result v128) i32.const 0 i8x16.splat i8x16.popcnt)): needs SIMD to compile.
     const bytes = new Uint8Array([
-      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b, 0x03,
-      0x02, 0x01, 0x00, 0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0xfd, 0x62, 0x0b,
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b, 0x03, 0x02, 0x01, 0x00,
+      0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0xfd, 0x62, 0x0b,
     ]);
     new WebAssembly.Instance(new WebAssembly.Module(bytes));
     wasmProbe = true;
@@ -127,15 +127,17 @@ function wordsOptions(options: MarkdownViewOptions): Record<string, unknown> {
     controls: { code: { copy: true, download: false } },
     lineNumbers: false,
     ...(highlight
-      ? { plugins: { code: { highlight: ({ code, language }: { code: string; language: string }) => highlight(code, language) } } }
+      ? {
+          plugins: {
+            code: { highlight: ({ code, language }: { code: string; language: string }) => highlight(code, language) },
+          },
+        }
       : {}),
   };
 }
 
 const nextFrame: (cb: () => void) => unknown =
-  typeof requestAnimationFrame === "function"
-    ? (cb) => requestAnimationFrame(cb)
-    : (cb) => setTimeout(cb, 16);
+  typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : (cb) => setTimeout(cb, 16);
 
 /**
  * The default renderer: words' DOM renderer, which keeps finished blocks and patches only the

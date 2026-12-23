@@ -166,7 +166,11 @@ export function loadSettings(
   }
 }
 
-export function saveSettings(storage: SettingsStorage | null | undefined, key: string, settings: AcpChatSettings): void {
+export function saveSettings(
+  storage: SettingsStorage | null | undefined,
+  key: string,
+  settings: AcpChatSettings,
+): void {
   try {
     storage?.setItem(key, JSON.stringify(settings));
   } catch {

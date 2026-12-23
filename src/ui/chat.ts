@@ -25,12 +25,7 @@ import {
 import { createHttpSseTransport, createWebSocketTransport } from "../transports.js";
 import { VERSION } from "../version.js";
 import { formatTurnUsage, quotaPage, usageLine } from "./format.js";
-import {
-  createMarkdownView,
-  type HighlightCode,
-  type MarkdownRendererFactory,
-  type MarkdownView,
-} from "./markdown.js";
+import { createMarkdownView, type HighlightCode, type MarkdownRendererFactory, type MarkdownView } from "./markdown.js";
 import {
   createPageToolServer,
   missingPromptArguments,
@@ -77,8 +72,7 @@ export interface ChatAttachment {
  * `embeddedContext`): `text`, or `blob` (bytes, or base64).
  */
 export type ChatContextResource = { uri: string; name?: string; mimeType?: string } & (
-  | { text: string }
-  | { blob: string | Uint8Array }
+  { text: string } | { blob: string | Uint8Array }
 );
 
 export interface AcpChatOptions {
@@ -95,7 +89,8 @@ export interface AcpChatOptions {
    * function giving them (called before each connect). Served like the page tools: to the BYOK
    * agent directly, to other agents over ACP (`mcp/message`).
    */
-  mcpServers?: Record<string, McpHandlerLike> | (() => Record<string, McpHandlerLike> | Promise<Record<string, McpHandlerLike>>);
+  mcpServers?:
+    Record<string, McpHandlerLike> | (() => Record<string, McpHandlerLike> | Promise<Record<string, McpHandlerLike>>);
   /** Name of the page tools' MCP server. Default `"page"`. */
   toolServerName?: string;
   /**
@@ -114,11 +109,7 @@ export interface AcpChatOptions {
    * `ChatContextResource`) and shown as a chip.
    */
   getContext?: () =>
-    | string
-    | ChatContextResource
-    | null
-    | undefined
-    | Promise<string | ChatContextResource | null | undefined>;
+    string | ChatContextResource | null | undefined | Promise<string | ChatContextResource | null | undefined>;
   /** Composer toggles that attach an image to the next message. */
   attachments?: ChatAttachment[];
 
@@ -373,7 +364,12 @@ interface ToolView {
 
 /** What a resource without a name is called: the last part of its URI. */
 function uriName(uri: string): string {
-  const last = uri.replace(/[?#].*$/, "").split("/").filter(Boolean).at(-1) ?? uri;
+  const last =
+    uri
+      .replace(/[?#].*$/, "")
+      .split("/")
+      .filter(Boolean)
+      .at(-1) ?? uri;
   try {
     return decodeURIComponent(last);
   } catch {
@@ -420,13 +416,21 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   });
   if (!modes.includes(settings.mode)) settings.mode = modes[0]!;
   if (!findPreset(providers, settings.provider)) {
-    Object.assign(settings, { provider: providers[0]!.id, baseUrl: providers[0]!.baseUrl, model: providers[0]!.defaultModel });
+    Object.assign(settings, {
+      provider: providers[0]!.id,
+      baseUrl: providers[0]!.baseUrl,
+      model: providers[0]!.defaultModel,
+    });
   }
   const renderMarkdown = options.renderMarkdown ?? createMarkdownView;
-  const highlighter = options.highlight ? createLazyHighlighter(options.highlight === true ? {} : options.highlight) : null;
+  const highlighter = options.highlight
+    ? createLazyHighlighter(options.highlight === true ? {} : options.highlight)
+    : null;
   const highlightCode: HighlightCode | undefined =
     options.highlightCode ??
-    (highlighter ? (code, language) => (highlighter.want(language) ? highlighter.html(code, language) : null) : undefined);
+    (highlighter
+      ? (code, language) => (highlighter.want(language) ? highlighter.html(code, language) : null)
+      : undefined);
   const markdownOptions = { highlightCode, allowRemoteImages: options.allowRemoteImages };
   const diffOptions = {
     tokens: highlighter
@@ -498,7 +502,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const header = h(
     "header",
     { class: "header", part: "header" },
-    h("div", { class: "title" }, titleEl, options.badge === null ? null : h("span", { class: "badge", text: options.badge ?? "acp-web" })),
+    h(
+      "div",
+      { class: "title" },
+      titleEl,
+      options.badge === null ? null : h("span", { class: "badge", text: options.badge ?? "acp-web" }),
+    ),
     h("slot", { name: "header" }),
     h("div", { class: "header-actions" }, settingsBtn, newBtn, closeBtn),
   );
@@ -510,14 +519,19 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const optionsBar = h("div", { class: "options", part: "options" });
 
   // Settings
-  const field = (label: string | Node, control: HTMLElement) => h("label", { class: "field" }, h("span", {}, label), control);
+  const field = (label: string | Node, control: HTMLElement) =>
+    h("label", { class: "field" }, h("span", {}, label), control);
   const modeSelect = h(
     "select",
     {},
     ...modes.map((m) =>
       h("option", {
         value: m,
-        text: { byok: "API key in the browser (BYOK)", bridge: "Local agent (acp-web bridge)", http: "Remote ACP server (HTTP)" }[m],
+        text: {
+          byok: "API key in the browser (BYOK)",
+          bridge: "Local agent (acp-web bridge)",
+          http: "Remote ACP server (HTTP)",
+        }[m],
       }),
     ),
   );
@@ -548,9 +562,21 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     "div",
     { class: "settings-group" },
     field("Bridge URL", bridgeUrlInput),
-    h("div", { class: "hint" }, "Run a local ACP agent and connect it to this page:", bridgeCmd, h("div", { class: "row" }, copyBtn, probeBtn), bridgeStatus),
+    h(
+      "div",
+      { class: "hint" },
+      "Run a local ACP agent and connect it to this page:",
+      bridgeCmd,
+      h("div", { class: "row" }, copyBtn, probeBtn),
+      bridgeStatus,
+    ),
   );
-  const httpGroup = h("div", { class: "settings-group" }, field("ACP endpoint", httpUrlInput), field("X-API-Key", httpKeyInput));
+  const httpGroup = h(
+    "div",
+    { class: "settings-group" },
+    field("ACP endpoint", httpUrlInput),
+    field("X-API-Key", httpKeyInput),
+  );
   const saveBtn = h("button", { type: "submit", class: "primary", text: "Save & connect" });
   /** "Suggest completions", filled in when `acp-web/ui/ghost` loads. */
   const ghostSlot = options.ghost ? h("div", { class: "ghost-setting" }) : null;
@@ -564,7 +590,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     ghostSlot,
     h("div", { class: "settings-footer" }, saveBtn),
   );
-  for (const group of [byokGroup, bridgeGroup, httpGroup]) group.style.cssText = "display:flex;flex-direction:column;gap:10px";
+  for (const group of [byokGroup, bridgeGroup, httpGroup])
+    group.style.cssText = "display:flex;flex-direction:column;gap:10px";
 
   // Messages
   const emptyTitle = h("div", { class: "empty-title", text: options.emptyState?.title ?? "Ask the agent" });
@@ -577,14 +604,30 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     "div",
     { class: "chips" },
     ...(options.starterPrompts ?? []).map((s) =>
-      h("button", { type: "button", class: "chip", text: s.label, title: s.prompt, onclick: () => void chat.send(s.prompt) }),
+      h("button", {
+        type: "button",
+        class: "chip",
+        text: s.label,
+        title: s.prompt,
+        onclick: () => void chat.send(s.prompt),
+      }),
     ),
   );
-  const emptyEl = h("div", { class: "empty", part: "empty" }, h("slot", { name: "empty" }, emptyTitle, emptyDesc), chips);
+  const emptyEl = h(
+    "div",
+    { class: "empty", part: "empty" },
+    h("slot", { name: "empty" }, emptyTitle, emptyDesc),
+    chips,
+  );
   const listEl = h("div", { class: "msg-list", style: "display:contents" });
   const pendingEl = h("div", { style: "display:contents" });
   const activityLabel = h("span");
-  const activityEl = h("div", { class: "activity", role: "status" }, h("span", { class: "dots" }, h("i"), h("i"), h("i")), activityLabel);
+  const activityEl = h(
+    "div",
+    { class: "activity", role: "status" },
+    h("span", { class: "dots" }, h("i"), h("i"), h("i")),
+    activityLabel,
+  );
   const permissionsEl = h("div", { style: "display:contents" });
   const noticesEl = h("div", { style: "display:contents" });
   const errorEl = h("div", { class: "error", role: "alert" });
@@ -609,7 +652,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     "aria-controls": "acp-menu",
     "aria-expanded": "false",
   });
-  const menuEl = h("div", { class: "menu", part: "menu", role: "listbox", id: "acp-menu", "aria-label": "Suggestions" });
+  const menuEl = h("div", {
+    class: "menu",
+    part: "menu",
+    role: "listbox",
+    id: "acp-menu",
+    "aria-label": "Suggestions",
+  });
   menuEl.hidden = true;
   const argsEl = h("div", { class: "prompt-args", part: "prompt-args", role: "group" });
   argsEl.hidden = true;
@@ -619,7 +668,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   attachedEl.hidden = true;
   const attachBoxes = (options.attachments ?? []).map((a) => {
     const box = h("input", { type: "checkbox" });
-    return { attachment: a, box, el: h("label", { class: "attach", title: a.title }, box, h("span", { text: a.label })) };
+    return {
+      attachment: a,
+      box,
+      el: h("label", { class: "attach", title: a.title }, box, h("span", { text: a.label })),
+    };
   });
   const usageEl = h("span", { class: "usage" });
   // The quota pool's usage page (the agent's link): followed only by the user's click, in a new
@@ -638,7 +691,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     h(
       "div",
       { class: "composer-row" },
-      h("div", { class: "composer-extras" }, ...attachBoxes.map((a) => a.el), h("slot", { name: "composer" }), usageEl, usagePageEl),
+      h(
+        "div",
+        { class: "composer-extras" },
+        ...attachBoxes.map((a) => a.el),
+        h("slot", { name: "composer" }),
+        usageEl,
+        usagePageEl,
+      ),
       h("div", { class: "composer-actions" }, stopBtn, sendBtn),
     ),
   );
@@ -701,7 +761,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     httpGroup.hidden = settings.mode !== "http";
     baseUrlField.hidden = !p?.custom;
     modelField.hidden = !p?.custom;
-    const origin = typeof location === "object" && location.origin && location.origin !== "null" ? location.origin : "https://your.site";
+    const origin =
+      typeof location === "object" && location.origin && location.origin !== "null"
+        ? location.origin
+        : "https://your.site";
     bridgeCmd.textContent = (options.bridgeCommand ?? defaultBridgeCommand)(origin);
     settingsForm.hidden = !settingsOpen;
     ghost?.syncSetting();
@@ -727,7 +790,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     let ok = ready();
     if (settings.mode === "byok") {
       const p = preset();
-      label = ok ? `${p?.label ?? "BYOK"} · ${settings.model || "no model"}` : `${p?.label ?? "BYOK"} · add an API key to start`;
+      label = ok
+        ? `${p?.label ?? "BYOK"} · ${settings.model || "no model"}`
+        : `${p?.label ?? "BYOK"} · add an API key to start`;
     } else if (settings.mode === "bridge") {
       label = `Local agent · ${snapshot?.agentInfo?.title ?? snapshot?.agentInfo?.name ?? settings.bridgeUrl}`;
     } else {
@@ -763,7 +828,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         wrap.append(box, name);
       } else if (opt.type === "select") {
         const entries = opt.options ?? [];
-        const count = entries.reduce((n, e) => n + ("options" in e && Array.isArray(e.options) ? e.options.length : 1), 0);
+        const count = entries.reduce(
+          (n, e) => n + ("options" in e && Array.isArray(e.options) ? e.options.length : 1),
+          0,
+        );
         if (count <= 1) continue; // nothing to pick
         const sel = h("select", { disabled: optionPending });
         const add = (parent: HTMLElement, c: { value: string; name?: string; description?: string | null }) =>
@@ -786,7 +854,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     optionsBar.hidden = !optionsBar.hasChildNodes();
     // BYOK: the picked model is also the one the next session starts with.
     const model = opts.find((o) => o.configId === "model" && o.type === "select");
-    if (settings.mode === "byok" && model && typeof model.currentValue === "string" && model.currentValue !== settings.model) {
+    if (
+      settings.mode === "byok" &&
+      model &&
+      typeof model.currentValue === "string" &&
+      model.currentValue !== settings.model
+    ) {
       settings.model = model.currentValue;
       saveSettings(storage, storageKey, settings);
       renderConnection();
@@ -817,7 +890,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   /** The BYOK provider, key and model of the settings. */
-  function byokConnection(s: AcpChatSettings): Required<Pick<GhostByokConnection, "api" | "baseUrl" | "apiKey" | "model">> & {
+  function byokConnection(s: AcpChatSettings): Required<
+    Pick<GhostByokConnection, "api" | "baseUrl" | "apiKey" | "model">
+  > & {
     headers?: Record<string, string>;
   } {
     const p = findPreset(providers, s.provider);
@@ -830,10 +905,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     };
   }
 
-  function makeTransport(s: AcpChatSettings, servers: Record<string, McpHandlerLike>): { transport: AcpTransport; inProcess: boolean } {
+  function makeTransport(
+    s: AcpChatSettings,
+    servers: Record<string, McpHandlerLike>,
+  ): { transport: AcpTransport; inProcess: boolean } {
     const custom = options.createTransport?.({ ...s });
     if (custom) return { transport: custom, inProcess: false };
-    if (s.mode === "bridge") return { transport: createWebSocketTransport(s.bridgeUrl.trim() || defaultSettings().bridgeUrl), inProcess: false };
+    if (s.mode === "bridge")
+      return {
+        transport: createWebSocketTransport(s.bridgeUrl.trim() || defaultSettings().bridgeUrl),
+        inProcess: false,
+      };
     if (s.mode === "http") {
       const key = s.httpApiKey.trim();
       return {
@@ -881,7 +963,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       const servers = await resolveServers();
       // The page's server counts as tools only with tools: prompts and resources work here anyway.
       const toolServers = Object.keys(servers).filter((n) => servers[n] !== pageTools || pageTools.tools.size > 0);
-      const cwd = s.mode === "bridge" ? await bridgeSessionCwd(s.bridgeUrl.trim() || defaultSettings().bridgeUrl, fetchImpl) : "/";
+      const cwd =
+        s.mode === "bridge"
+          ? await bridgeSessionCwd(s.bridgeUrl.trim() || defaultSettings().bridgeUrl, fetchImpl)
+          : "/";
       if (gen !== generation) throw new ConnectionReset();
       const prompt = resolveSystemPrompt();
       let inProcess = false;
@@ -1008,7 +1093,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         }),
       );
       if (buttons.length === 0) {
-        buttons.push(h("button", { type: "button", text: "Dismiss", onclick: () => finish({ outcome: { outcome: "cancelled" } }) }));
+        buttons.push(
+          h("button", {
+            type: "button",
+            text: "Dismiss",
+            onclick: () => finish({ outcome: { outcome: "cancelled" } }),
+          }),
+        );
       }
       entry.el = h(
         "div",
@@ -1040,12 +1131,21 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
             "div",
             { class: "res-list" },
             ...m.resources.map((r) =>
-              h("span", { class: "res-chip", part: "resource-chip", title: r.uri, text: r.name ?? pageTools.resources.get(r.uri)?.name ?? uriName(r.uri) }),
+              h("span", {
+                class: "res-chip",
+                part: "resource-chip",
+                title: r.uri,
+                text: r.name ?? pageTools.resources.get(r.uri)?.name ?? uriName(r.uri),
+              }),
             ),
           )
         : null,
       m.images.length
-        ? h("div", { class: "thumbs" }, ...m.images.map((img) => imageEl(`data:${img.mimeType};base64,${img.data}`, "Attached image")))
+        ? h(
+            "div",
+            { class: "thumbs" },
+            ...m.images.map((img) => imageEl(`data:${img.mimeType};base64,${img.data}`, "Attached image")),
+          )
         : null,
     );
   }
@@ -1058,7 +1158,16 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const images = h("div", { class: "gallery" });
     const note = h("div", { class: "note" });
     const meta = h("div", { class: "meta" });
-    const el = h("div", { class: "msg msg-assistant", part: "message assistant-message" }, thought, tools, textEl, images, note, meta);
+    const el = h(
+      "div",
+      { class: "msg msg-assistant", part: "message assistant-message" },
+      thought,
+      tools,
+      textEl,
+      images,
+      note,
+      meta,
+    );
     return {
       el,
       message: null,
@@ -1117,13 +1226,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     tv.name.textContent = tc.title || tc.name || tc.toolCallId;
     const parts: HTMLElement[] = [];
     if (tc.rawInput !== undefined && tc.rawInput !== null) {
-      parts.push(h("div", { class: "small muted", text: "Input" }), h("pre", { text: JSON.stringify(tc.rawInput, null, 2).slice(0, 4000) }));
+      parts.push(
+        h("div", { class: "small muted", text: "Input" }),
+        h("pre", { text: JSON.stringify(tc.rawInput, null, 2).slice(0, 4000) }),
+      );
     }
     const output = tc.content
       .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
       .map((b) => b.text)
       .join("\n");
-    if (output) parts.push(h("div", { class: "small muted", text: "Output" }), h("pre", { text: output.slice(0, 4000) }));
+    if (output)
+      parts.push(h("div", { class: "small muted", text: "Output" }), h("pre", { text: output.slice(0, 4000) }));
     tv.body.replaceChildren(...parts);
     const imgs = tc.content.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image");
     for (const img of imgs.slice(tv.imageCount)) {
@@ -1131,7 +1244,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     tv.imageCount = imgs.length;
     renderDiffs(tv, tc);
-    const renderer = options.toolRenderers?.[tc.name ?? ""] ?? options.toolRenderers?.[tc.title] ?? options.toolRenderers?.["*"];
+    const renderer =
+      options.toolRenderers?.[tc.name ?? ""] ?? options.toolRenderers?.[tc.title] ?? options.toolRenderers?.["*"];
     if (renderer) {
       try {
         renderer({ toolCall: tc, element: tv.custom, chat });
@@ -1141,7 +1255,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     const before = seenTools.get(tc.toolCallId);
     if (before === undefined && !replaying) emit("acp-tool-call", { toolCall: tc });
-    if (!replaying && before !== tc.status && (tc.status === "completed" || tc.status === "failed")) emit("acp-tool-result", { toolCall: tc });
+    if (!replaying && before !== tc.status && (tc.status === "completed" || tc.status === "failed"))
+      emit("acp-tool-result", { toolCall: tc });
     seenTools.set(tc.toolCallId, tc.status);
   }
 
@@ -1157,7 +1272,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     // Images in the message itself (tool images show in their tool call).
     const toolImages = m.toolCalls.reduce((n, tc) => n + tc.content.filter((b) => b.type === "image").length, 0);
     const own = m.images.slice(0, Math.max(0, m.images.length - toolImages));
-    for (const img of own.slice(view.imageCount)) view.images!.append(imageEl(`data:${img.mimeType};base64,${img.data}`, "Image"));
+    for (const img of own.slice(view.imageCount))
+      view.images!.append(imageEl(`data:${img.mimeType};base64,${img.data}`, "Image"));
     view.imageCount = Math.max(view.imageCount ?? 0, own.length);
     const ended = m.stopReason !== undefined && !streaming;
     view.note!.textContent = ended
@@ -1219,7 +1335,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       ...(preparing
         ? [
             userView(
-              { text: preparing.text, images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean), resources: preparing.resources },
+              {
+                text: preparing.text,
+                images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean),
+                resources: preparing.resources,
+              },
               "",
             ),
           ]
@@ -1233,13 +1353,20 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
     // What the agent is doing.
     const last = messages[messages.length - 1];
-    const running = last?.role === "assistant" ? last.toolCalls.find((t) => t.status === "pending" || t.status === "in_progress") : undefined;
+    const running =
+      last?.role === "assistant"
+        ? last.toolCalls.find((t) => t.status === "pending" || t.status === "in_progress")
+        : undefined;
     const writing = last?.role === "assistant" && last.stopReason === undefined && Boolean(last.text) && !running;
     activityEl.hidden = !working || writing || pendingPermissions.size > 0;
     activityLabel.textContent =
       preparing || snap?.status === "connecting" ? "Connecting…" : running ? `Running ${running.title}…` : "Thinking…";
 
-    noticesEl.replaceChildren(...[...notices, ...resourceNotices].map((n) => h("div", { class: "notice", part: "notice", role: "status", text: n })));
+    noticesEl.replaceChildren(
+      ...[...notices, ...resourceNotices].map((n) =>
+        h("div", { class: "notice", part: "notice", role: "status", text: n }),
+      ),
+    );
 
     const error = localError ?? snap?.error ?? null;
     errorEl.textContent = error ? `Error: ${error}` : "";
@@ -1280,7 +1407,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const agentName = () => snapshot?.agentInfo?.title ?? snapshot?.agentInfo?.name ?? "This agent";
 
   /** Says (notice + event) that a resource did not go to the agent as an embedded resource. */
-  function fallback(r: { uri: string; name: string; source: "resource" | "context" }, sentAs: "text" | "image" | "omitted", reason: string, notice: string): void {
+  function fallback(
+    r: { uri: string; name: string; source: "resource" | "context" },
+    sentAs: "text" | "image" | "omitted",
+    reason: string,
+    notice: string,
+  ): void {
     if (!resourceNotices.includes(notice)) resourceNotices.push(notice);
     emit("acp-context-fallback", { uri: r.uri, name: r.name, source: r.source, sentAs, reason });
   }
@@ -1306,8 +1438,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       fallback(r, "image", reason, `${agent} doesn't accept embedded resources, so “${r.name}” was sent as an image.`);
       return { type: "image", data: c.blob, mimeType, uri: r.uri, _meta };
     }
-    fallback(r, "omitted", reason, `${agent} doesn't accept embedded resources, so the content of “${r.name}” (${mimeType}) was not sent.`);
-    return { type: "text", text: `${head}\n(${mimeType} content, not sent: this client can't pass it to the agent)`, _meta };
+    fallback(
+      r,
+      "omitted",
+      reason,
+      `${agent} doesn't accept embedded resources, so the content of “${r.name}” (${mimeType}) was not sent.`,
+    );
+    return {
+      type: "text",
+      text: `${head}\n(${mimeType} content, not sent: this client can't pass it to the agent)`,
+      _meta,
+    };
   }
 
   async function send(text: string): Promise<void> {
@@ -1346,14 +1487,24 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     let contextText: string | null = null;
     if (typeof context === "string") contextText = context || null;
     else if (context && typeof context === "object" && typeof context.uri === "string") {
-      outgoing.push({ uri: context.uri, name: context.name ?? context.uri, source: "context", contents: contextContents(context) });
+      outgoing.push({
+        uri: context.uri,
+        name: context.name ?? context.uri,
+        source: "context",
+        contents: contextContents(context),
+      });
     }
     for (const r of picked) {
       try {
         outgoing.push({ uri: r.uri, name: r.name, source: "resource", contents: await readPageResource(r) });
       } catch (err) {
         const reason = errorText(err);
-        fallback({ ...r, source: "resource" }, "omitted", reason, `“${r.name}” could not be read, so it was not sent: ${reason}`);
+        fallback(
+          { ...r, source: "resource" },
+          "omitted",
+          reason,
+          `“${r.name}” could not be read, so it was not sent: ${reason}`,
+        );
       }
     }
     const head: ContentBlock[] = [...content];
@@ -1372,7 +1523,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const shown = {
       text: shownText,
       images: [
-        ...head.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image").map((b) => `data:${b.mimeType};base64,${b.data}`),
+        ...head
+          .filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image")
+          .map((b) => `data:${b.mimeType};base64,${b.data}`),
         ...images,
       ],
       resources: outgoing.map((r) => ({ uri: r.uri, name: r.name })),
@@ -1468,7 +1621,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
       ranked.sort((x, y) => x.score - y.score);
       const after = /^\S*/.exec(value.slice(caret))![0].length;
-      if (ranked.length) next = { kind: "at", start: caret - query.length - 1, end: caret + after, items: ranked.map((r) => r.item) };
+      if (ranked.length)
+        next = { kind: "at", start: caret - query.length - 1, end: caret + after, items: ranked.map((r) => r.item) };
     }
     if (!next) {
       closeMenu();
@@ -1479,7 +1633,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const same = (x: MenuItem) =>
       current !== undefined &&
       x.kind === current.kind &&
-      (x.kind === "prompt" ? x.prompt === (current as typeof x).prompt : x.kind === "command" ? x.command === (current as typeof x).command : x.resource === (current as typeof x).resource);
+      (x.kind === "prompt"
+        ? x.prompt === (current as typeof x).prompt
+        : x.kind === "command"
+          ? x.command === (current as typeof x).command
+          : x.resource === (current as typeof x).resource);
     menu = { ...next, active: Math.max(0, next.items.findIndex(same)) };
     renderMenu();
   }
@@ -1497,7 +1655,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           name = `/${item.prompt.name}`;
           tag = "page";
           desc = item.prompt.description ?? item.prompt.title;
-          hint = (item.prompt.arguments ?? []).map((a) => (a.required ? `<${a.name}>` : `[${a.name}]`)).join(" ") || undefined;
+          hint =
+            (item.prompt.arguments ?? []).map((a) => (a.required ? `<${a.name}>` : `[${a.name}]`)).join(" ") ||
+            undefined;
         } else if (item.kind === "command") {
           name = `/${item.command.name}`;
           tag = item.command.type === "skill" ? "skill" : "agent";
@@ -1607,7 +1767,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   function openArgs(prompt: PagePrompt, values: Record<string, string>, extra = ""): void {
     const inputs = new Map<string, HTMLInputElement>();
     const fields = (prompt.arguments ?? []).map((a) => {
-      const el = h("input", { type: "text", spellcheck: "false", placeholder: a.description ?? "", "aria-label": a.name });
+      const el = h("input", {
+        type: "text",
+        spellcheck: "false",
+        placeholder: a.description ?? "",
+        "aria-label": a.name,
+      });
       el.value = values[a.name] ?? "";
       inputs.set(a.name, el);
       return h("label", { class: "field" }, h("span", { text: a.required ? a.name : `${a.name} (optional)` }), el);
@@ -1983,7 +2148,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           input,
           settingsSlot: ghostSlot,
           // Not while a turn runs (a parallel paid request, rate limits), nor with a menu open.
-          idle: () => !menu && !argsState && !preparing && snapshot?.status !== "streaming" && snapshot?.status !== "connecting",
+          idle: () =>
+            !menu && !argsState && !preparing && snapshot?.status !== "streaming" && snapshot?.status !== "connecting",
           messages: () => (snapshot?.messages ?? []).map((msg) => ({ role: msg.role, text: msg.text })),
           emit,
           // The user's BYOK provider, in BYOK mode only (other modes have no key to use).

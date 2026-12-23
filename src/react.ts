@@ -41,11 +41,7 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
  */
 export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResult {
   const storeRef = useRef<{ key: string | number | undefined; store: AcpSessionStore } | null>(null);
-  if (
-    !storeRef.current ||
-    storeRef.current.key !== options.resetKey ||
-    storeRef.current.store.isDisposed
-  ) {
+  if (!storeRef.current || storeRef.current.key !== options.resetKey || storeRef.current.store.isDisposed) {
     storeRef.current?.store.dispose();
     storeRef.current = {
       key: options.resetKey,
