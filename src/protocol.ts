@@ -339,6 +339,30 @@ export interface SessionConfigBooleanOptionItem extends SessionConfigOptionBase 
 
 export type SessionConfigOption = SessionConfigSelectOptionItem | SessionConfigBooleanOptionItem;
 
+/** The model a list of config options has selected, and the ones it offers (`findModelOption`). */
+export interface ModelOption {
+  /** The option's id, for `setConfigOption` or an initial `configOptions` entry. */
+  configId: string;
+  currentValue: string;
+  /** The models offered, without their groups. */
+  choices: SessionConfigSelectOption[];
+}
+
+/** Finds the select option with category `model`; `null` when the agent offers none. */
+export function findModelOption(configOptions: readonly SessionConfigOption[] | null | undefined): ModelOption | null {
+  if (!Array.isArray(configOptions)) return null;
+  for (const option of configOptions as readonly SessionConfigOption[]) {
+    if (option.type !== "select" || option.category !== "model") continue;
+    const entries: (SessionConfigSelectOption | SessionConfigSelectGroup)[] = option.options ?? [];
+    return {
+      configId: option.configId,
+      currentValue: option.currentValue,
+      choices: entries.flatMap((entry) => ("options" in entry ? entry.options : [entry])),
+    };
+  }
+  return null;
+}
+
 export type InitialSessionConfigOption = ({ type: "id"; value: string } | { type: "boolean"; value: boolean }) & {
   configId: string;
   _meta?: Meta | null;

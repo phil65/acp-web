@@ -5,6 +5,7 @@ import {
   AcpSessionStore,
   approveAllPermissions,
   createMemoryTransportPair,
+  findModelOption,
   formatRpcErrorDetail,
   isV1InitializeResult,
   toV1ClientCapabilities,
@@ -490,6 +491,35 @@ describe("ACP v1 compatibility transport", () => {
     expect(log.news[0]?.configOptions).toEqual([]);
     expect(log.setModes).toEqual([{ sessionId: session.sessionId, modeId: "plan" }]);
     expect(session.configOptions?.find((o) => o.configId === "__v1_mode__")?.currentValue).toBe("plan");
+  });
+
+  test("probeSessionOptions: a v1 agent's own config options and its old-style models, per model", async () => {
+    const native = createV1Agent({ nativeConfigOptions: true, supportsClose: true });
+    using client = new AcpClient(native.clientTransport);
+    const probe = await client.probeSessionOptions({ cwd: "/work", perModel: true });
+    expect(probe.source).toBe("session/new");
+    const levels = Object.entries(probe.byModel!).map(([model, options]) => {
+      const level = options.find((o) => o.category === "thought_level");
+      return [model, level?.type === "select" ? level.options.length : 0];
+    });
+    expect(levels).toEqual([
+      ["gemini-4-neon", 3],
+      ["claude-opus-5-5", 2],
+    ]);
+    expect(native.log.setConfigOptions.at(-1)?.value).toBe("gemini-4-neon"); // put back
+    expect(native.log.closes).toEqual([{ sessionId: "v1-sess-1" }]);
+
+    const legacy = createV1Agent(); // `models` / `modes`, no `session/close`
+    using legacyClient = new AcpClient(legacy.clientTransport);
+    const old = await legacyClient.probeSessionOptions({ perModel: true });
+    expect(findModelOption(old.configOptions)).toMatchObject({
+      configId: "__v1_model__",
+      currentValue: "gemini-4-neon",
+      choices: [{ value: "gemini-4-neon" }, { value: "claude-opus-5-5" }],
+    });
+    expect(Object.keys(old.byModel!)).toEqual(["gemini-4-neon", "claude-opus-5-5"]);
+    expect(legacy.log.setModels.map((p) => p.modelId)).toEqual(["claude-opus-5-5", "gemini-4-neon"]);
+    expect(legacy.log.methods).not.toContain("session/close");
   });
 
   test("initial configOptions for a v1 agent without the capability are set one by one", async () => {

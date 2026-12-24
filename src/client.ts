@@ -4,6 +4,7 @@ import {
   PROTOCOL_VERSION,
   REQUEST_CANCELLED,
   addUsage,
+  findModelOption,
   type AcpTransport,
   type AgentCapabilities,
   type ClientCapabilities,
@@ -108,6 +109,34 @@ export interface SessionOptionsQuery {
   /** An existing session to ask about (what resuming it would return); omit for a new session. */
   sessionId?: string;
   _meta?: Meta | null;
+}
+
+/** What `AcpClient.probeSessionOptions` asks about, and how long it may take. */
+export interface ProbeSessionOptions extends Omit<SessionOptionsQuery, "sessionId"> {
+  /**
+   * In a throwaway session, also select every other model once (a number: at most that many;
+   * `true`: 30) and report the options each one has: some agents list a model's own options, such
+   * as thought levels, only while it is selected. Costs one request per model.
+   */
+  perModel?: boolean | number;
+  /** Time for the whole probe in ms, a pending `initialize` included (default 90000). */
+  timeoutMs?: number;
+  /** Gives the probe up: it rejects with the signal's reason. */
+  signal?: AbortSignal;
+}
+
+/** Result of `AcpClient.probeSessionOptions`. */
+export interface SessionOptionsProbe {
+  /** The config options a new session starts with. */
+  configOptions: SessionConfigOption[];
+  /** Whether the agent answered `session/options`, or a throwaway `session/new` was needed. */
+  source: "session/options" | "session/new";
+  /**
+   * With `perModel`: all config options as they are with a model selected, by the model's value.
+   * Has the default model, and from a throwaway session every other one the agent switched to in
+   * time. `session/options` cannot switch models, so with that source it is the default one only.
+   */
+  byModel?: Record<string, SessionConfigOption[]>;
 }
 
 export interface ResumeSessionOptions {
@@ -227,6 +256,25 @@ export interface PromptTurnSummary {
 interface PendingRequest {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
+  /** Sets up a throwaway session (`probeSessionOptions`): the agent's questions about it are cancelled. */
+  throwaway?: boolean;
+}
+
+const PROBE_TIMEOUT_MS = 90_000;
+const PROBE_MAX_MODELS = 30;
+/** How long a probe waits for each of its (at most two) clean-up steps, also past its deadline. */
+const PROBE_CLEANUP_MS = 2_000;
+
+/** Waits until `promise` settles, however it ends, but no longer than `ms`. */
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    promise.catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]);
+  clearTimeout(timer);
 }
 
 let clientInstanceCounter = 0;
@@ -273,8 +321,17 @@ export class AcpClient {
   readonly #mcpServerDefs: McpServerAcp[] = [];
 
   #initializeResponse?: InitializeResponse;
+  /** The `initialize` that is under way, for a probe started meanwhile. */
+  #initializing?: Promise<InitializeResponse>;
   #nextId = 1;
   #disposed = false;
+  /** The transport closed or the client was disposed: no request gets an answer any more. */
+  #closed = false;
+  /**
+   * Sessions of `probeSessionOptions`, which the client's listeners and handlers never hear of.
+   * Kept after the session ended: Antigravity sends an update after its `session/close` response.
+   */
+  readonly #throwawaySessions = new Set<string>();
   readonly #pending = new Map<string | number, PendingRequest>();
   readonly #activeTurnRejecters = new Set<(err: Error) => void>();
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
@@ -313,6 +370,7 @@ export class AcpClient {
       this.#handleIncoming(msg).catch(() => {});
     });
     this.#unsubClose = this.#transport.onClose?.((reason) => {
+      this.#closed = true;
       const err = new AcpError(
         -32000,
         reason instanceof Error
@@ -450,6 +508,7 @@ export class AcpClient {
     // 2. Notification from agent (`session/update`, `mcp/message`, etc.)
     if ("method" in msg && !("id" in msg)) {
       const notifMsg = msg as JsonRpcNotification;
+      if (this.#isThrowaway(notifMsg.params)) return;
       for (const listener of this.#notificationListeners) {
         try {
           listener(notifMsg.method, notifMsg.params);
@@ -520,13 +579,23 @@ export class AcpClient {
     }
   }
 
+  /** Whether a message's params are about a throwaway session. */
+  #isThrowaway(params: unknown): boolean {
+    const { sessionId } = (params ?? {}) as { sessionId?: unknown };
+    return typeof sessionId === "string" && this.#throwawaySessions.has(sessionId);
+  }
+
   async #handleServerRequest(req: JsonRpcRequest): Promise<unknown> {
     const params = (req.params ?? {}) as Record<string, unknown>;
     if (req.method === "session/request_permission") {
+      if (this.#isThrowaway(params)) return { outcome: { outcome: "cancelled" } };
       return await (this.#onPermissionRequest ?? rejectAllPermissions)(params as unknown as RequestPermissionRequest);
     }
 
     if (req.method === "elicitation/create") {
+      // Before the session exists, a question names the `session/new` request it belongs to.
+      const setup = this.#pending.get(params.requestId as string | number);
+      if (this.#isThrowaway(params) || setup?.throwaway) return { action: "cancel" };
       return await (this.#onElicitationRequest ?? declineAllElicitations)(
         params as unknown as CreateElicitationRequest,
       );
@@ -709,13 +778,19 @@ export class AcpClient {
 
   /** Performs the ACP v2 `initialize` handshake and caches the agent's response/capabilities. */
   async initialize(): Promise<InitializeResponse> {
-    const res = await this.request<InitializeResponse>("initialize", {
+    const request = this.request<InitializeResponse>("initialize", {
       protocolVersion: this.#protocolVersion,
       info: this.#clientInfo,
       capabilities: this.#clientCapabilities,
     });
-    this.#initializeResponse = res;
-    return res;
+    this.#initializing = request;
+    try {
+      const res = await request;
+      this.#initializeResponse = res;
+      return res;
+    } finally {
+      if (this.#initializing === request) this.#initializing = undefined;
+    }
   }
 
   /** Creates a new ACP session. */
@@ -747,6 +822,7 @@ export class AcpClient {
     const mcpServers = this.#buildMcpServers(options.mcpServers);
     const systemPrompt = this.#buildSystemPrompt(options.systemPrompt);
     const initial = this.#initialConfigOptions(options.configOptions);
+    this.#throwawaySessions.delete(options.sessionId); // someone wants it after all
     const res = await this.request<ResumeSessionResponse>("session/resume", {
       sessionId: options.sessionId,
       cwd,
@@ -781,6 +857,142 @@ export class AcpClient {
       ...(query.sessionId !== undefined ? { sessionId: query.sessionId } : {}),
       ...(query._meta !== undefined ? { _meta: query._meta } : {}),
     });
+  }
+
+  /**
+   * Asks which config options a new session would have, also when the agent does not advertise
+   * `session/options`: for a model picker shown before any chat exists. Initializes the client if
+   * that has not happened yet, so `new AcpClient(transport)` is all it needs; a client in use is
+   * fine too.
+   *
+   * Where `session/options` is missing or fails, a throwaway session answers: created without any
+   * MCP server (the client's own included), never prompted, and deleted (or closed, if the agent
+   * has no `session/delete`) before the promise settles. The client's listeners and handlers don't
+   * see that session; its permission requests and questions are cancelled.
+   *
+   * Rejects with the agent's own `AcpError` when it lets nobody in (`-32000`, "Authentication
+   * required"; no throwaway session is tried then), with a `TimeoutError` `DOMException` after
+   * `timeoutMs`, and with the signal's reason. Once the default options are known, a timeout only
+   * leaves the remaining models out of `byModel`. Cleaning up may add up to 4 seconds.
+   */
+  async probeSessionOptions(options: ProbeSessionOptions = {}): Promise<SessionOptionsProbe> {
+    const { cwd = "/", additionalDirectories, _meta, perModel, timeoutMs = PROBE_TIMEOUT_MS, signal } = options;
+    if (!isAbsolutePath(cwd)) {
+      throw new AcpError(-32602, `Session cwd must be an absolute path: "${cwd}"`);
+    }
+    signal?.throwIfAborted();
+    const query = {
+      cwd,
+      ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
+      ...(_meta !== undefined ? { _meta } : {}),
+    };
+
+    let over = false;
+    let giveUp!: (reason: unknown) => void;
+    const givenUp = new Promise<never>((_, reject) => {
+      giveUp = (reason) => {
+        over = true;
+        reject(reason);
+      };
+    });
+    givenUp.catch(() => {}); // it may come when nothing waits any more
+    const inTime = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, givenUp]);
+    const timer = setTimeout(
+      () => giveUp(new DOMException("The agent did not say in time which options it has", "TimeoutError")),
+      Math.min(timeoutMs, 2 ** 31 - 1),
+    );
+    const onAbort = () => giveUp(signal!.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      if (!this.#initializeResponse) await inTime(this.#initializing ?? this.initialize());
+
+      if (this.supportsSessionOptions) {
+        try {
+          const configOptions = (await inTime(this.sessionOptions(query)))?.configOptions ?? [];
+          const model = perModel ? findModelOption(configOptions) : null;
+          return {
+            configOptions,
+            source: "session/options",
+            ...(perModel ? { byModel: model ? { [model.currentValue]: configOptions } : {} } : {}),
+          };
+        } catch (err) {
+          // -32000: not logged in, or the connection is gone. A session would fail the same way.
+          if (over || !(err instanceof AcpError) || err.code === -32000) throw err;
+        }
+      }
+
+      const session = await inTime(this.#newThrowawaySession(query, () => over));
+      const { sessionId } = session;
+      const configOptions = session.configOptions ?? [];
+      const model = perModel ? findModelOption(configOptions) : null;
+      const byModel = new Map<string, SessionConfigOption[]>();
+      let switched = false;
+      try {
+        if (model) {
+          byModel.set(model.currentValue, configOptions);
+          const others = new Set(model.choices.map((choice) => choice.value));
+          others.delete(model.currentValue);
+          for (const value of [...others].slice(0, perModel === true ? PROBE_MAX_MODELS : Number(perModel))) {
+            switched = true;
+            try {
+              const res = await inTime(this.setConfigOption(sessionId, model.configId, value));
+              // Only what the agent says it switched to counts.
+              if (findModelOption(res?.configOptions)?.currentValue === value) byModel.set(value, res.configOptions);
+            } catch {
+              if (over || this.#closed) break; // else: a model it refuses, go on with the next
+            }
+          }
+        }
+        signal?.throwIfAborted();
+      } finally {
+        // Agents may keep the last choice as the default for new sessions: put the first one back.
+        await this.#endThrowawaySession(sessionId, switched && model ? model : undefined);
+      }
+      return {
+        configOptions,
+        source: "session/new",
+        ...(perModel ? { byModel: Object.fromEntries(byModel) } : {}),
+      };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /** `session/new` for a probe; an answer that comes after the probe gave up is cleaned up here. */
+  #newThrowawaySession(query: SessionOptionsQuery, abandoned: () => boolean): Promise<NewSessionResponse> {
+    return new Promise<NewSessionResponse>((resolve, reject) => {
+      this.#startRequest(
+        "session/new",
+        { ...query, mcpServers: [] },
+        {
+          throwaway: true,
+          // Runs while the response is dispatched, so the session's first update is caught already.
+          resolve: (result) => {
+            const session = (result ?? {}) as NewSessionResponse;
+            this.#throwawaySessions.add(session.sessionId);
+            if (abandoned()) void this.#endThrowawaySession(session.sessionId);
+            resolve(session);
+          },
+          reject,
+        },
+      ).catch(reject);
+    });
+  }
+
+  /** Puts a config option back if asked to, then deletes or closes the session. Never rejects. */
+  async #endThrowawaySession(sessionId: string, restore?: { configId: string; currentValue: string }): Promise<void> {
+    if (this.#closed) return;
+    if (restore) {
+      await settledWithin(this.setConfigOption(sessionId, restore.configId, restore.currentValue), PROBE_CLEANUP_MS);
+    }
+    // Deleting closes the session too, and leaves no empty chat in the agent's history.
+    const ended =
+      this.agentCapabilities?.session?.delete != null
+        ? this.request("session/delete", { sessionId }).catch(() => this.closeSession(sessionId))
+        : this.closeSession(sessionId);
+    await settledWithin(ended, PROBE_CLEANUP_MS);
   }
 
   /**
@@ -1087,6 +1299,7 @@ export class AcpClient {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#closed = true;
     this.#unsubMessage();
     this.#unsubClose?.();
     this.#updateListeners.clear();
