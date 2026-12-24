@@ -10,6 +10,7 @@ import {
   isV1InitializeResult,
   toV1ClientCapabilities,
   PROTOCOL_VERSION,
+  type AcpTransport,
   type JsonRpcMessage,
   type McpHandlerLike,
   type QuotaStatusResponse,
@@ -738,6 +739,88 @@ describe("ACP v1 compatibility transport", () => {
     expect(caught).toBeInstanceOf(AcpError);
     expect((caught as AcpError).code).toBe(-32603);
     expect((caught as AcpError).message).toBe("Internal error: Invalid OAuth credentials");
+  });
+
+  test("a session/prompt that cannot be sent fails that turn, and the session goes on", async () => {
+    for (const how of ["rejects", "throws"] as const) {
+      const { clientTransport, log } = createV1Agent({ protocolVersion: 1 });
+      let offline = false;
+      const flaky: AcpTransport = {
+        ...clientTransport,
+        send(message) {
+          if (!offline || !("method" in message) || message.method !== "session/prompt") {
+            return clientTransport.send(message);
+          }
+          const error = new TypeError("Failed to fetch");
+          if (how === "throws") throw error;
+          return Promise.reject(error);
+        },
+      };
+      using client = new AcpClient(flaky);
+      await client.initialize();
+      const { sessionId } = await client.newSession();
+      const states: string[] = [];
+      client.onUpdate(({ update }) => {
+        if (update.sessionUpdate === "state_update") states.push(update.state);
+      });
+
+      offline = true;
+      const failed = await client.prompt(sessionId, "x").catch((e) => e);
+      expect(failed).toBeInstanceOf(AcpError);
+      expect((failed as AcpError).message).toBe("Failed to fetch");
+      expect(states).toEqual(["running", "idle"]);
+      expect(log.methods).not.toContain("session/prompt");
+
+      offline = false;
+      expect((await client.prompt(sessionId, "y")).stopReason).toBe("end_turn");
+    }
+  });
+
+  test("a send that fails after the agent has answered does not end the turn a second time", async () => {
+    const { clientTransport } = createV1Agent({ protocolVersion: 1 });
+    let answered!: () => void;
+    const answer = new Promise<void>((r) => {
+      answered = r;
+    });
+    const flaky: AcpTransport = {
+      ...clientTransport,
+      async send(message) {
+        await clientTransport.send(message);
+        if (!("method" in message) || message.method !== "session/prompt") return;
+        await answer;
+        throw new TypeError("network connection was lost");
+      },
+    };
+    using client = new AcpClient(flaky);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const idles: unknown[] = [];
+    client.onUpdate(({ update }) => {
+      if (update.sessionUpdate === "state_update" && update.state === "idle") idles.push(update.stopReason);
+    });
+    expect((await client.prompt(sessionId, "x")).stopReason).toBe("end_turn");
+    answered();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(idles).toEqual(["end_turn"]);
+  });
+
+  test("AcpSessionStore: a prompt to a v1 agent whose connection is gone ends in an error", async () => {
+    const { clientTransport } = createV1Agent({ protocolVersion: 1 });
+    let gone = false;
+    using store = new AcpSessionStore({
+      createTransport: () => ({
+        ...clientTransport,
+        async send(message) {
+          if (gone) throw new Error("ACP WebSocket transport is closed");
+          await clientTransport.send(message);
+        },
+      }),
+    });
+    await store.send("first");
+    expect(store.getSnapshot().status).toBe("ready");
+    gone = true;
+    await store.send("second");
+    expect(store.getSnapshot()).toMatchObject({ status: "error", error: "ACP WebSocket transport is closed" });
   });
 
   test("rejects concurrent steering prompts against a v1 agent with -32601", async () => {

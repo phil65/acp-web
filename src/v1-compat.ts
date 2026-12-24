@@ -1132,7 +1132,29 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
             },
           });
           const { idempotencyKey: _idempotencyKey, ...v1Params } = params;
-          await inner.send({ ...msg, params: v1Params } as unknown as JsonRpcMessage);
+          try {
+            await inner.send({ ...msg, params: v1Params } as unknown as JsonRpcMessage);
+          } catch (err) {
+            // The client has its ack already, so only `idle` can still end the turn. Not when the
+            // agent answered in spite of the error (e.g. a lost HTTP response): that ended it.
+            if (inFlight.delete(msg.id!)) {
+              session.activePromptId = null;
+              enqueueToClient({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "state_update",
+                    state: "idle",
+                    stopReason: "error",
+                    error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+                  },
+                },
+              });
+            }
+            throw err;
+          }
           return;
         }
 
