@@ -287,8 +287,17 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       }
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdoutBuf += chunk.toString("utf8");
+    // The agent can exit before it has read everything: without a listener the failed write (EPIPE)
+    // would end the bridge, with every other client's session. "close" ends this connection.
+    child.stdin?.on("error", (err) => {
+      if (!closed) options.onLog?.(`Could not write to the ACP agent: ${err.message}`);
+    });
+
+    // Decoded by the streams, which keep a character split across two chunks together
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdoutBuf += chunk;
       let nlIdx: number;
       while ((nlIdx = stdoutBuf.indexOf("\n")) !== -1) {
         const line = stdoutBuf.slice(0, nlIdx).trim();
@@ -311,8 +320,8 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       }
     });
 
-    child.stderr?.on("data", (chunk: Buffer) => {
-      options.onStderr?.(chunk.toString("utf8"));
+    child.stderr?.on("data", (chunk: string) => {
+      options.onStderr?.(chunk);
     });
 
     child.on("error", (err) => {

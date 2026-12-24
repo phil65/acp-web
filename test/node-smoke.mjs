@@ -72,6 +72,37 @@ test("Node native: startAcpBridge + WebSocket roundtrip", async () => {
   }
 });
 
+test("Node native: a failed write to an agent (EPIPE) ends its connection, not the bridge", async () => {
+  let agentPid;
+  const bridge = await startAcpBridge({
+    agentCommand: process.execPath,
+    agentArgs: [
+      "-e",
+      `require("node:fs").closeSync(0);
+       console.log(JSON.stringify({ jsonrpc: "2.0", method: "ready", params: { pid: process.pid } }));
+       setInterval(() => {}, 1000);`,
+    ],
+    port: 0,
+    // The agent exits once the bridge has noticed that it does not read
+    onLog: (line) => {
+      if (line.startsWith("Could not write to the ACP agent")) process.kill(agentPid);
+    },
+  });
+  try {
+    const transport = createWebSocketTransport(bridge.url);
+    const closed = new Promise((r) => transport.onClose(r));
+    transport.onMessage((message) => {
+      agentPid = message.params.pid;
+      transport.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    });
+    await closed;
+    const health = await fetch(`http://${bridge.host}:${bridge.port}/health`);
+    assert.equal(health.status, 200);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test("Node native: createStdioTransport roundtrip", async () => {
   const fixture = resolve(__dirname, "fixtures/mock-stdio-agent-v2.mjs");
   const transport = createStdioTransport({ command: process.execPath, args: [fixture] });

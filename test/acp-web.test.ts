@@ -998,6 +998,109 @@ describe("startAcpBridge + createWebSocketTransport", () => {
   });
 });
 
+describe("agent process stdio", () => {
+  const largeMessage: JsonRpcMessage = { jsonrpc: "2.0", method: "x", params: { data: "x".repeat(4_000_000) } };
+
+  /** Writes the first bytes of "ä" (stderr) and "漢" (stdout), and the rest once a message arrives. */
+  const splitUtf8Agent = `
+    const line = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method: "split", params: { text: "漢" } }) + "\\n");
+    const cut = line.indexOf("漢") + 1;
+    const log = Buffer.from("ä");
+    process.stderr.write(log.subarray(0, 1));
+    process.stdout.write(Buffer.concat([Buffer.from('{"jsonrpc":"2.0","method":"half"}\\n'), line.subarray(0, cut)]));
+    process.stdin.once("data", () => {
+      process.stderr.write(log.subarray(1));
+      process.stdout.write(line.subarray(cut));
+    });
+  `;
+
+  /** Answers the agent's first message, which makes it write the rest, and returns the second. */
+  function secondMessage(transport: AcpTransport): Promise<JsonRpcMessage> {
+    return new Promise((resolveMessage) => {
+      transport.onMessage((message) => {
+        if ("method" in message && message.method === "half") void transport.send({ jsonrpc: "2.0", method: "go" });
+        else resolveMessage(message);
+      });
+    });
+  }
+
+  test("createStdioTransport: an agent that exits without reading its input closes the transport", async () => {
+    const transport = createStdioTransport({ command: process.execPath, args: ["-e", "process.exit(3)"] });
+    const closed = new Promise<unknown>((r) => transport.onClose?.(r));
+    void transport.send(largeMessage);
+    expect(await transport.exited).toBe(3);
+    expect(String(await closed)).toContain("Agent exited with code 3");
+  });
+
+  test("the bridge survives a client that leaves while its agent has not read its message", async () => {
+    let agentExited!: () => void;
+    const exited = new Promise<void>((r) => {
+      agentExited = r;
+    });
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: ["-e", "setInterval(() => {}, 1000)"], // never reads
+      port: 0,
+      onLog: (line) => {
+        if (line.startsWith("ACP agent exited")) agentExited();
+      },
+    });
+    try {
+      const transport = createWebSocketTransport(bridge.url);
+      await transport.ready;
+      await transport.send(largeMessage);
+      transport.close();
+      await exited; // the bridge ended the agent, with the message still unwritten
+      expect((await fetch(`http://${bridge.host}:${bridge.port}/health`)).status).toBe(200);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("createStdioTransport keeps a character together that the agent wrote in two chunks", async () => {
+    let stderr = "";
+    const transport = createStdioTransport({
+      command: process.execPath,
+      args: ["-e", splitUtf8Agent],
+      onStderr: (chunk) => {
+        stderr += chunk;
+      },
+    });
+    expect(await secondMessage(transport)).toEqual({ jsonrpc: "2.0", method: "split", params: { text: "漢" } });
+    transport.close();
+    await transport.exited;
+    expect(stderr).toBe("ä");
+  });
+
+  test("the bridge keeps a character together that the agent wrote in two chunks", async () => {
+    let stderr = "";
+    let logged!: () => void;
+    const stderrDone = new Promise<void>((r) => {
+      logged = r;
+    });
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: ["-e", splitUtf8Agent],
+      port: 0,
+      onStderr: (chunk) => {
+        stderr += chunk;
+      },
+      onLog: (line) => {
+        if (line.startsWith("ACP agent exited")) logged();
+      },
+    });
+    try {
+      const transport = createWebSocketTransport(bridge.url);
+      expect(await secondMessage(transport)).toEqual({ jsonrpc: "2.0", method: "split", params: { text: "漢" } });
+      transport.close();
+      await stderrDone;
+      expect(stderr).toBe("ä");
+    } finally {
+      await bridge.close();
+    }
+  });
+});
+
 describe("Native Anthropic & Gemini CORS providers", () => {
   test("provider: 'anthropic' sends browser CORS headers, streams thinking + tool_use + tool_result + image", async () => {
     const calls: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];

@@ -87,8 +87,15 @@ export function createStdioTransport(options: StdioTransportOptions): StdioTrans
     for (const handler of closeHandlers) handler(reason);
   };
 
-  child.stdout?.on("data", (chunk: Buffer) => {
-    buffer += chunk.toString("utf8");
+  // The agent can exit before it has read everything: without a listener the failed write (EPIPE)
+  // would end this process. "close" follows and reports the exit.
+  child.stdin?.on("error", () => {});
+
+  // Decoded by the streams, which keep a character split across two chunks together
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    buffer += chunk;
     let nl: number;
     while ((nl = buffer.indexOf("\n")) !== -1) {
       const line = buffer.slice(0, nl);
@@ -101,7 +108,7 @@ export function createStdioTransport(options: StdioTransportOptions): StdioTrans
     emitLine(buffer);
     buffer = "";
   });
-  child.stderr?.on("data", (chunk: Buffer) => options.onStderr?.(chunk.toString("utf8")));
+  child.stderr?.on("data", (chunk: string) => options.onStderr?.(chunk));
 
   let spawnError: Error | undefined;
   const ready = new Promise<void>((resolve, reject) => {
