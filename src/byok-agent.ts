@@ -390,7 +390,15 @@ export class ByokAcpAgent {
     return s ? [...s.messages] : [];
   }
 
-  /** Attaches this agent to the agent-side `AcpTransport`. */
+  /** Stops the running turn of every session, as `session/cancel` does for one. */
+  cancelTurns(): void {
+    for (const session of this.#sessions.values()) session.activeController?.abort();
+  }
+
+  /**
+   * Attaches this agent to the agent-side `AcpTransport`. The returned function detaches it, which
+   * drops waiting prompts but lets a running turn finish: call {@link cancelTurns} to stop it.
+   */
   attach(transport: AcpTransport): () => void {
     this.#unsubMessage?.();
     this.#unsubClose?.();
@@ -2040,6 +2048,8 @@ export function createByokTransport(options: ByokAcpAgentOptions): ByokAcpTransp
     onMessage: clientTransport.onMessage,
     onClose: clientTransport.onClose,
     close() {
+      // The agent belongs to this connection: without it nobody could see or stop a running turn.
+      agent.cancelTurns();
       detach();
       origClose();
     },

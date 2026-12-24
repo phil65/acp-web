@@ -2472,6 +2472,65 @@ describe("prompt delivery review fixes", () => {
     expect(roles).toEqual(["user", "assistant", "user"]);
     expect(bodies[1]!.messages[2]!.content.length).toBe(3); // tool_result, "one", "two"
   });
+
+  test("11a: disposing the client aborts a running model request and starts no queued turn", async () => {
+    const signals: AbortSignal[] = [];
+    const mockFetch: FetchLike = (url, init) => {
+      signals.push(init!.signal!);
+      return hangingFetch(String(url), init);
+    };
+    const client = new AcpClient(
+      createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch: mockFetch }),
+    );
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const first = client.prompt(sessionId, "work").catch((e) => e);
+    await waitFor(() => signals.length === 1);
+    const queued = client.prompt(sessionId, "later", { delivery: "queue" }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 5));
+    client.dispose();
+    expect(signals[0]!.aborted).toBe(true);
+    expect(String(await first)).toContain("disposed");
+    expect(String(await queued)).toContain("disposed");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(signals.length).toBe(1);
+  });
+
+  test("11b: resetting the store while a tool runs aborts it and makes no further model call", async () => {
+    const toolStarted = gate();
+    const toolRelease = gate();
+    let calls = 0;
+    let toolSignal: AbortSignal | undefined;
+    using store = new AcpSessionStore({
+      createTransport: () =>
+        createByokTransport({
+          discoverModels: false,
+          quota: false, // counts model calls
+          apiKey: "k",
+          model: "m",
+          fetch: async () => toolCallReply(`call_${++calls}`),
+          tools: [
+            {
+              name: "wait",
+              execute: async (_args, ctx) => {
+                toolSignal = ctx?.signal;
+                toolStarted.open();
+                await toolRelease.opened;
+                return "ok";
+              },
+            },
+          ],
+        }),
+    });
+    const sent = store.send("go").catch(() => {});
+    await toolStarted.opened;
+    store.reset();
+    expect(toolSignal!.aborted).toBe(true);
+    toolRelease.open();
+    await sent;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toBe(1);
+  });
 });
 
 describe("Session options (`session/options`, initial `configOptions`)", () => {
