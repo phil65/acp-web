@@ -53,6 +53,8 @@ interface AgentOptions {
   errors?: Record<string, { code: number; message: string }>;
   /** Methods (or `model:<value>`) that get no answer. */
   silent?: string[];
+  /** Every session is "s1". */
+  sameId?: boolean;
   /** Runs before `session/new` is answered. */
   beforeNew?: (agent: { ask(method: string, params: Rpc): Promise<Rpc> }, requestId: number) => Promise<void>;
   /** Runs after a session was created. */
@@ -91,7 +93,10 @@ function createAgent(opts: AgentOptions = {}) {
             capabilities: { session: opts.session ?? {} },
           }),
           "session/options": () => ({ configOptions: optionsFor("sonnet") }),
-          "session/new": () => ({ sessionId: `s${++sessions}`, configOptions: optionsFor("sonnet") }),
+          "session/new": () => ({
+            sessionId: `s${opts.sameId ? (sessions = 1) : ++sessions}`,
+            configOptions: optionsFor("sonnet"),
+          }),
           "session/set_config_option": () => ({ configOptions: optionsFor(model) }),
           "session/close": () => ({}),
           "session/delete": () => ({}),
@@ -237,6 +242,29 @@ describe("probeSessionOptions", () => {
     await expect(probe).rejects.toMatchObject({ code: -32000, message: "closed" });
   });
 
+  test("perModel: a connection that closes is an error, not a short list", async () => {
+    const agent = createAgent({ silent: ["model:opus"] });
+    using client = new AcpClient(agent.clientTransport);
+    const probe = client.probeSessionOptions({ perModel: true });
+    await tick();
+    agent.agentTransport.close();
+    await expect(probe).rejects.toMatchObject({ code: -32000 });
+    expect(agent.sent("session/set_config_option")).toHaveLength(1);
+  });
+
+  test("a session id the agent uses again belongs to the new session", async () => {
+    const agent = createAgent({ sameId: true, afterNew: ({ update }) => setTimeout(update, 5) });
+    using client = new AcpClient(agent.clientTransport);
+    const heard: string[] = [];
+    client.onUpdate(({ sessionId }) => heard.push(sessionId));
+    await client.probeSessionOptions();
+    await tick(15);
+    expect(heard).toEqual([]);
+    await client.newSession();
+    await tick(15);
+    expect(heard).toEqual(["s1"]);
+  });
+
   test("the signal gives the probe up with its reason", async () => {
     const agent = createAgent({ silent: ["model:opus"] });
     using client = new AcpClient(agent.clientTransport);
@@ -273,6 +301,9 @@ describe("probeSessionOptions", () => {
 
     const capped = await second.probeSessionOptions({ perModel: 1 });
     expect(Object.keys(capped.byModel!)).toEqual(["sonnet"]); // the one tried was refused
+    const before = refusing.sent("session/set_config_option").length;
+    await second.probeSessionOptions({ perModel: -1 });
+    expect(refusing.sent("session/set_config_option")).toHaveLength(before);
   });
 
   test("perModel: a timeout keeps what was learned, and still cleans up", async () => {

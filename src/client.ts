@@ -810,6 +810,7 @@ export class AcpClient {
       ...(initial.send !== undefined ? { configOptions: initial.send } : {}),
       ...(options._meta !== undefined ? { _meta: options._meta } : {}),
     });
+    this.#throwawaySessions.delete(res.sessionId); // an agent may use an id again
     return this.#applyConfigOptions(res.sessionId, res, initial.after);
   }
 
@@ -896,7 +897,7 @@ export class AcpClient {
       };
     });
     givenUp.catch(() => {}); // it may come when nothing waits any more
-    const inTime = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, givenUp]);
+    const inTime = <T>(promise: Promise<T>): Promise<T> => Promise.race([givenUp, promise]);
     const timer = setTimeout(
       () => giveUp(new DOMException("The agent did not say in time which options it has", "TimeoutError")),
       Math.min(timeoutMs, 2 ** 31 - 1),
@@ -933,14 +934,18 @@ export class AcpClient {
           byModel.set(model.currentValue, configOptions);
           const others = new Set(model.choices.map((choice) => choice.value));
           others.delete(model.currentValue);
-          for (const value of [...others].slice(0, perModel === true ? PROBE_MAX_MODELS : Number(perModel))) {
+          const most = perModel === true ? PROBE_MAX_MODELS : Math.max(0, Number(perModel));
+          for (const value of [...others].slice(0, most)) {
+            if (over) break;
             switched = true;
             try {
               const res = await inTime(this.setConfigOption(sessionId, model.configId, value));
               // Only what the agent says it switched to counts.
               if (findModelOption(res?.configOptions)?.currentValue === value) byModel.set(value, res.configOptions);
-            } catch {
-              if (over || this.#closed) break; // else: a model it refuses, go on with the next
+            } catch (err) {
+              if (over) break;
+              if (this.#closed || !(err instanceof AcpError)) throw err; // the connection is gone
+              // else: a model it refuses, go on with the next
             }
           }
         }
