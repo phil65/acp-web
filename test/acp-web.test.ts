@@ -12,6 +12,7 @@ import {
   createMemoryTransportPair,
   createWebSocketTransport,
   PROTOCOL_VERSION,
+  QUOTA_EXCEEDED,
   rejectAllPermissions,
   REQUEST_CANCELLED,
   toolsFromMcpHandler,
@@ -1183,6 +1184,160 @@ describe("Native Anthropic & Gemini CORS providers", () => {
     expect(lastUser.parts.some((p) => "functionResponse" in p)).toBe(true);
     expect(lastUser.parts.some((p) => "inlineData" in p)).toBe(true);
   });
+});
+
+describe("provider errors in a response with status 200", () => {
+  const json = (body: object) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  const overloaded = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+
+  /** Runs a turn against `response` and returns its error, the text shown before it and the tool runs. */
+  async function failingTurn(provider: "openai" | "anthropic" | "gemini", response: Response) {
+    let toolRuns = 0;
+    const transport = createByokTransport({
+      discoverModels: false,
+      provider,
+      apiKey: "k",
+      model: "m",
+      fetch: async () => response,
+      tools: [
+        {
+          name: "clear",
+          execute: async () => {
+            toolRuns++;
+            return "ok";
+          },
+        },
+      ],
+    });
+    using client = new AcpClient(transport);
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    let text = "";
+    const error = (await client
+      .prompt(sessionId, "q", {
+        onUpdate: (u) => {
+          if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") text += u.content.text;
+        },
+      })
+      .catch((e) => e)) as AcpError;
+    expect(error).toBeInstanceOf(AcpError);
+    const history = transport.agent.getSessionHistory(sessionId).map((m) => m.role);
+    return { code: error.code, message: error.message, text, toolRuns, history };
+  }
+
+  test("OpenRouter: an error event in the middle of the stream", async () => {
+    const response = makeSseResponse([
+      { choices: [{ delta: { content: "The answer is" }, error: null }], error: null },
+      {
+        error: { code: 502, message: "Provider disconnected unexpectedly" },
+        choices: [{ index: 0, delta: { content: "" }, finish_reason: "error" }],
+      },
+    ]);
+    expect(await failingTurn("openai", response)).toEqual({
+      code: -32502,
+      message: "Model API error (502): Provider disconnected unexpectedly",
+      text: "The answer is",
+      toolRuns: 0,
+      history: ["user"],
+    });
+  });
+
+  test("OpenRouter: an error in the choice, or only its finish_reason", async () => {
+    const inChoice = makeSseResponse([
+      { choices: [{ delta: {}, finish_reason: "error", error: { code: "server_error", message: "Failed" } }] },
+    ]);
+    expect(await failingTurn("openai", inChoice)).toMatchObject({
+      code: -32603,
+      message: "Model API error (server_error): Failed",
+    });
+    const reasonOnly = makeSseResponse([
+      { error: null, choices: [{ delta: {}, finish_reason: "error", error: null }] },
+    ]);
+    expect(await failingTurn("openai", reasonOnly)).toMatchObject({
+      code: -32603,
+      message: "Model API error: no details given",
+    });
+  });
+
+  test("OpenRouter: a JSON body that holds only an error, also for a spent limit", async () => {
+    expect(await failingTurn("openai", json({ error: { code: 502, message: "Bad gateway" } }))).toMatchObject({
+      code: -32502,
+      message: "Model API error (502): Bad gateway",
+      history: ["user"],
+    });
+    const spent = { code: 402, message: "Key limit exceeded", metadata: { limit_source: "openrouter_key_limit" } };
+    expect(await failingTurn("openai", json({ error: spent }))).toMatchObject({ code: QUOTA_EXCEEDED });
+  });
+
+  test("Anthropic: an error event, also after a tool call has started (the tool does not run)", async () => {
+    const afterText = makeSseResponse([
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Half" } },
+      overloaded,
+    ]);
+    const message = "Anthropic API error (overloaded_error): Overloaded";
+    expect(await failingTurn("anthropic", afterText)).toMatchObject({ code: -32603, message, text: "Half" });
+    const afterToolStart = makeSseResponse([
+      { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t", name: "clear", input: {} } },
+      overloaded,
+    ]);
+    expect(await failingTurn("anthropic", afterToolStart)).toMatchObject({ message, toolRuns: 0, history: ["user"] });
+    expect(await failingTurn("anthropic", json(overloaded))).toMatchObject({ message });
+  });
+
+  test("Gemini: an error chunk, also in a JSON body", async () => {
+    const chunk = { error: { code: 503, message: "The model is overloaded.", status: "UNAVAILABLE" } };
+    const half = { candidates: [{ content: { parts: [{ text: "Half" }] } }] };
+    const expected = { code: -32503, message: "Gemini API error (503): The model is overloaded.", text: "Half" };
+    expect(await failingTurn("gemini", makeSseResponse([half, chunk]))).toMatchObject(expected);
+    expect(await failingTurn("gemini", json([half, chunk]))).toMatchObject(expected);
+  });
+});
+
+describe("tool calls without an id", () => {
+  const openAiCall = { index: 0, type: "function", function: { name: "look", arguments: "{}" } };
+  const geminiCall = { candidates: [{ content: { parts: [{ functionCall: { name: "look", args: {} } }] } }] };
+  const json = (body: object) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+
+  for (const [name, provider, reply] of [
+    ["Gemini", "gemini", () => makeSseResponse([geminiCall])],
+    [
+      "OpenAI-compatible stream",
+      "openai",
+      () => makeSseResponse([{ choices: [{ delta: { tool_calls: [openAiCall] } }] }, "[DONE]"]),
+    ],
+    ["OpenAI-compatible JSON", "openai", () => json({ choices: [{ message: { tool_calls: [openAiCall] } }] })],
+  ] as const) {
+    test(`${name}: every step's call gets its own id, the same in the history`, async () => {
+      let calls = 0;
+      const transport = createByokTransport({
+        discoverModels: false,
+        provider,
+        apiKey: "k",
+        model: "m",
+        maxSteps: 2,
+        fetch: async () => {
+          calls++;
+          return reply();
+        },
+        tools: [{ name: "look", execute: async () => "seen" }],
+      });
+      using client = new AcpClient(transport);
+      await client.initialize();
+      const { sessionId } = await client.newSession();
+      const first = await client.prompt(sessionId, "go");
+      const second = await client.prompt(sessionId, "again");
+      expect(calls).toBe(4);
+      const ids = [...first.toolCalls, ...second.toolCalls].map((t) => t.toolCallId);
+      expect(ids.length).toBe(4);
+      expect(new Set(ids).size).toBe(4);
+      expect(ids.every((id) => /^[\w-]{1,40}$/.test(id))).toBe(true); // what the providers accept
+      const history = transport.agent.getSessionHistory(sessionId);
+      expect(history.flatMap((m) => m.tool_calls?.map((t) => t.id) ?? [])).toEqual(ids);
+      expect(history.flatMap((m) => (m.role === "tool" ? [m.tool_call_id] : []))).toEqual(ids);
+    });
+  }
 });
 
 describe("AcpSessionStore (headless reactive UI controller)", () => {
