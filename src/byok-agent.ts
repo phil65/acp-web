@@ -1496,6 +1496,8 @@ export class ByokAcpAgent {
       } catch {
         return;
       }
+      const error = payloadError("Model API error", parsed);
+      if (error) throw error;
 
       const rawUsage = parsed.usage as Record<string, unknown> | undefined;
       if (rawUsage && typeof rawUsage === "object") {
@@ -1539,7 +1541,7 @@ export class ByokAcpAgent {
         for (const item of delta.tool_calls as Record<string, unknown>[]) {
           const idx = typeof item.index === "number" ? item.index : toolAcc.size;
           const cur = toolAcc.get(idx) ?? {
-            id: `call_${idx + 1}`,
+            id: fallbackToolCallId(),
             name: "",
             arguments: "",
           };
@@ -1597,6 +1599,8 @@ export class ByokAcpAgent {
     finishReason?: string;
     usage?: StepUsage;
   } {
+    const error = payloadError("Model API error", data);
+    if (error) throw error;
     const choices = (data.choices as Record<string, unknown>[] | undefined) ?? [];
     const choice = choices[0] ?? {};
     const msg = (choice.message ?? {}) as Record<string, unknown>;
@@ -1628,7 +1632,7 @@ export class ByokAcpAgent {
         : undefined;
     return {
       text,
-      toolCalls: rawToolCalls,
+      toolCalls: rawToolCalls.map((tc) => (tc.id ? tc : { ...tc, id: fallbackToolCallId() })),
       finishReason: typeof choice.finish_reason === "string" ? choice.finish_reason : undefined,
       usage,
     };
@@ -1709,6 +1713,8 @@ export class ByokAcpAgent {
       } catch {
         return;
       }
+      const error = payloadError("Anthropic API error", parsed);
+      if (error) throw error;
 
       const type = String(parsed.type ?? "");
       if (type === "message_start") {
@@ -1723,7 +1729,7 @@ export class ByokAcpAgent {
         const cb = parsed.content_block as Record<string, unknown> | undefined;
         if (cb?.type === "tool_use") {
           toolAcc.set(idx, {
-            id: typeof cb.id === "string" ? cb.id : `toolu_${idx + 1}`,
+            id: typeof cb.id === "string" ? cb.id : fallbackToolCallId(),
             name: typeof cb.name === "string" ? cb.name : "",
             arguments:
               cb.input && typeof cb.input === "object" && Object.keys(cb.input as object).length > 0
@@ -1813,6 +1819,8 @@ export class ByokAcpAgent {
     finishReason?: string;
     usage?: StepUsage;
   } {
+    const error = payloadError("Anthropic API error", data);
+    if (error) throw error;
     let text = "";
     const toolCalls: OpenAiToolCall[] = [];
     const content = Array.isArray(data.content) ? (data.content as Record<string, unknown>[]) : [];
@@ -1832,7 +1840,7 @@ export class ByokAcpAgent {
         });
       } else if (block.type === "tool_use" && typeof block.name === "string") {
         toolCalls.push({
-          id: typeof block.id === "string" ? block.id : `toolu_${toolCalls.length + 1}`,
+          id: typeof block.id === "string" ? block.id : fallbackToolCallId(),
           type: "function",
           function: {
             name: block.name,
@@ -1915,6 +1923,9 @@ export class ByokAcpAgent {
     let usage: StepUsage | undefined;
 
     const consumeGeminiChunk = (parsed: Record<string, unknown>) => {
+      const error = payloadError("Gemini API error", parsed);
+      if (error) throw error;
+
       const meta = parsed.usageMetadata as Record<string, unknown> | undefined;
       if (meta && typeof meta === "object") {
         const inputTokens = typeof meta.promptTokenCount === "number" ? meta.promptTokenCount : 0;
@@ -1960,7 +1971,7 @@ export class ByokAcpAgent {
           const fc = part.functionCall as { name?: string; args?: unknown; id?: string };
           if (fc.name) {
             toolCalls.push({
-              id: fc.id ?? `gemini_call_${toolCalls.length + 1}`,
+              id: fc.id || fallbackToolCallId(),
               type: "function",
               function: {
                 name: fc.name,
@@ -1979,6 +1990,17 @@ export class ByokAcpAgent {
       return { text, toolCalls, finishReason, usage };
     }
 
+    const processPayload = (payload: string) => {
+      if (!payload || payload === "[DONE]") return;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(payload) as Record<string, unknown>;
+      } catch {
+        return; // non-JSON keepalive
+      }
+      consumeGeminiChunk(parsed);
+    };
+
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -1992,25 +2014,12 @@ export class ByokAcpAgent {
           const line = buffer.slice(0, nlIdx).trim();
           buffer = buffer.slice(nlIdx + 1);
           if (line.startsWith("data:")) {
-            const payload = line.slice(5).trim();
-            if (!payload || payload === "[DONE]") continue;
-            try {
-              consumeGeminiChunk(JSON.parse(payload) as Record<string, unknown>);
-            } catch {
-              // ignore non-JSON keepalive
-            }
+            processPayload(line.slice(5).trim());
           }
         }
       }
       if (buffer.trim().startsWith("data:")) {
-        const payload = buffer.trim().slice(5).trim();
-        if (payload && payload !== "[DONE]") {
-          try {
-            consumeGeminiChunk(JSON.parse(payload) as Record<string, unknown>);
-          } catch {
-            // ignore
-          }
-        }
+        processPayload(buffer.trim().slice(5).trim());
       }
     } finally {
       reader.releaseLock();
@@ -2180,17 +2189,50 @@ function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMess
 async function apiError(label: string, response: Response): Promise<Error> {
   const errBody = await response.text().catch(() => response.statusText);
   const message = `${label} (${response.status}): ${errBody.slice(0, 600)}`;
-  if (response.status === 402 || response.status === 403) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(errBody);
-    } catch {
-      parsed = undefined;
-    }
-    const data = openRouterQuotaError(parsed);
-    if (data) return Object.assign(new Error(message), { code: QUOTA_EXCEEDED, data });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(errBody);
+  } catch {
+    parsed = undefined;
   }
-  return Object.assign(new Error(message), { code: -32000 - response.status });
+  return statusError(message, response.status, parsed);
+}
+
+function statusError(message: string, status: number, body: unknown): Error {
+  const data = status === 402 || status === 403 ? openRouterQuotaError(body) : undefined;
+  return Object.assign(new Error(message), data ? { code: QUOTA_EXCEEDED, data } : { code: -32000 - status });
+}
+
+/**
+ * The error in a response with status 200 (the provider failed after it had sent the headers): an
+ * `error` in the body or stream event, which OpenRouter also puts into the choice, with
+ * `finish_reason: "error"`, or Anthropic's `error` event. Its codes are those of `apiError`.
+ */
+function payloadError(label: string, payload: Record<string, unknown>): Error | undefined {
+  const choice = Array.isArray(payload.choices)
+    ? (payload.choices[0] as Record<string, unknown> | undefined)
+    : undefined;
+  const error = payload.error || choice?.error;
+  if (!error && payload.type !== "error" && choice?.finish_reason !== "error") return undefined;
+  const fields = (error && typeof error === "object" ? error : { message: error }) as Record<string, unknown>;
+  const { code, message } = fields;
+  const kind = code ?? fields.type;
+  const detail = typeof message === "string" && message ? message : error ? JSON.stringify(error) : "no details given";
+  const text = `${label}${kind != null ? ` (${String(kind)})` : ""}: ${detail.slice(0, 600)}`;
+  const isStatus = typeof code === "number" && code >= 400 && code < 600;
+  return isStatus ? statusError(text, code, { error }) : new Error(text);
+}
+
+let toolCallCounter = 0;
+
+/**
+ * The id of a tool call its provider sent without one. Clients key tool calls by it, so it must not
+ * repeat in a later model call. Without dashes it stays below the 40 characters OpenAI allows.
+ */
+function fallbackToolCallId(): string {
+  return typeof globalThis.crypto?.randomUUID === "function"
+    ? `call_${globalThis.crypto.randomUUID().replaceAll("-", "")}`
+    : `call_${Date.now()}_${toolCallCounter++}`;
 }
 
 /**
