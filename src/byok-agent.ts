@@ -1455,6 +1455,8 @@ export class ByokAcpAgent {
       ...(session.effort && this.#effortsOf(session.model)?.includes(session.effort)
         ? { reasoning: { effort: session.effort } }
         : {}),
+      // The other vendors cache prompts by themselves, Claude only when asked.
+      ...(isOpenRouterUrl(this.#baseUrl) && /^~?anthropic\//.test(session.model) ? CLAUDE_CACHE : {}),
     };
 
     const response = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
@@ -1654,6 +1656,7 @@ export class ByokAcpAgent {
       max_tokens: this.#maxTokens ?? 4096,
       messages,
       stream: true,
+      ...CLAUDE_CACHE,
       ...(system ? { system } : {}),
       ...(this.#temperature !== undefined ? { temperature: this.#temperature } : {}),
       ...(tools.length > 0
@@ -1693,7 +1696,7 @@ export class ByokAcpAgent {
     let buffer = "";
     let text = "";
     let finishReason: string | undefined;
-    let inputTokens = 0;
+    let input: ReturnType<typeof anthropicInput> = { inputTokens: 0 };
     let outputTokens = 0;
     let hasUsage = false;
     const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
@@ -1712,7 +1715,7 @@ export class ByokAcpAgent {
         const msgObj = parsed.message as Record<string, unknown> | undefined;
         const u = msgObj?.usage as Record<string, unknown> | undefined;
         if (u && typeof u.input_tokens === "number") {
-          inputTokens = u.input_tokens;
+          input = anthropicInput(u);
           hasUsage = true;
         }
       } else if (type === "content_block_start") {
@@ -1795,7 +1798,7 @@ export class ByokAcpAgent {
       text,
       toolCalls,
       finishReason,
-      usage: hasUsage ? { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } : undefined,
+      usage: hasUsage ? { ...input, outputTokens, totalTokens: input.inputTokens + outputTokens } : undefined,
     };
   }
 
@@ -1839,7 +1842,9 @@ export class ByokAcpAgent {
       }
     }
     const rawUsage = data.usage as Record<string, unknown> | undefined;
-    const usage = rawUsage ? parseOpenAiUsage(rawUsage) : undefined;
+    const usage = rawUsage
+      ? parseOpenAiUsage({ ...rawUsage, input_tokens: anthropicInput(rawUsage).inputTokens })
+      : undefined;
     const sr = typeof data.stop_reason === "string" ? data.stop_reason : undefined;
     return {
       text,
@@ -2186,6 +2191,26 @@ async function apiError(label: string, response: Response): Promise<Error> {
     if (data) return Object.assign(new Error(message), { code: QUOTA_EXCEEDED, data });
   }
   return Object.assign(new Error(message), { code: -32000 - response.status });
+}
+
+/**
+ * Claude's automatic prompt caching: every step of a tool loop sends the instructions, tools and
+ * messages so far again. Reading them from the cache costs a tenth, writing them a quarter more.
+ */
+const CLAUDE_CACHE = { cache_control: { type: "ephemeral" } } as const;
+
+/** Anthropic counts cached input apart from `input_tokens`; in ACP it is part of `inputTokens`. */
+function anthropicInput(
+  raw: Record<string, unknown>,
+): Pick<Usage, "cachedReadTokens" | "cachedWriteTokens"> & { inputTokens: number } {
+  const count = (v: unknown) => (typeof v === "number" && v > 0 ? v : 0);
+  const cachedReadTokens = count(raw.cache_read_input_tokens);
+  const cachedWriteTokens = count(raw.cache_creation_input_tokens);
+  return {
+    inputTokens: count(raw.input_tokens) + cachedReadTokens + cachedWriteTokens,
+    ...(cachedReadTokens ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens ? { cachedWriteTokens } : {}),
+  };
 }
 
 /** A model call's usage, plus the cost the API reported for it (OpenRouter's `usage.cost`, USD). */

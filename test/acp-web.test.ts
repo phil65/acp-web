@@ -1027,7 +1027,10 @@ describe("Native Anthropic & Gemini CORS providers", () => {
         ]);
       }
       return makeSseResponse([
-        { type: "message_start", message: { usage: { input_tokens: 80 } } },
+        {
+          type: "message_start",
+          message: { usage: { input_tokens: 10, cache_read_input_tokens: 40, cache_creation_input_tokens: 30 } },
+        },
         {
           type: "content_block_delta",
           index: 0,
@@ -1069,7 +1072,14 @@ describe("Native Anthropic & Gemini CORS providers", () => {
 
     expect(turn.text).toBe("Anthropic native works!");
     expect(turn.thoughts).toBe("Planning tool...");
-    expect(turn.usage).toEqual({ inputTokens: 120, outputTokens: 25, totalTokens: 145 });
+    expect(turn.usage).toEqual({
+      inputTokens: 120,
+      cachedReadTokens: 40,
+      cachedWriteTokens: 30,
+      outputTokens: 25,
+      totalTokens: 145,
+    });
+    expect(calls.map((c) => c.body.cache_control)).toEqual([{ type: "ephemeral" }, { type: "ephemeral" }]);
     expect(calls[0]!.url).toBe("https://api.anthropic.com/v1/messages");
     expect(calls[0]!.headers["anthropic-dangerous-direct-browser-access"]).toBe("true");
     expect(calls[0]!.headers["x-api-key"]).toBe("sk-ant-test");

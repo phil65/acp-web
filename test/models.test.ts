@@ -448,6 +448,24 @@ describe("BYOK model discovery", () => {
   });
 });
 
+test("asks OpenRouter to cache prompts for Claude only, and other servers never", async () => {
+  const cacheFor = async (model: string, baseUrl?: string) => {
+    let body: Record<string, unknown> = {};
+    const fetch: FetchLike = async (_url, init) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
+    };
+    const options = { apiKey: "k", model, fetch, discoverModels: false, quota: false, ...(baseUrl ? { baseUrl } : {}) };
+    using client = new AcpClient(createByokTransport(options));
+    await client.initialize();
+    await client.prompt((await client.newSession()).sessionId, "hi");
+    return body.cache_control;
+  };
+  expect(await cacheFor("anthropic/claude-sonnet-5.6")).toEqual({ type: "ephemeral" });
+  expect(await cacheFor("openai/gpt-6.2-sol")).toBeUndefined();
+  expect(await cacheFor("anthropic/claude-sonnet-5.6", "http://localhost:4000/v1")).toBeUndefined();
+});
+
 describe("BYOK Effort option (OpenRouter's reasoning levels)", () => {
   const REASONING_MODEL = {
     id: "openai/gpt-5",
