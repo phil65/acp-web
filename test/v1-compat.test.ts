@@ -158,6 +158,7 @@ function createV1Agent(opts: V1MockOptions = {}) {
                 ...(opts.mcpAcp ? { acp: true } : {}),
               },
               sessionCapabilities: {
+                resume: {},
                 ...(opts.supportsClose ? { close: {} } : {}),
                 ...(opts.nativeSystemPrompt ? { systemPrompt: {} } : {}),
                 ...(opts.sessionOptions ? { options: {} } : {}),

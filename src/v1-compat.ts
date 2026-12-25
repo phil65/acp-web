@@ -31,7 +31,7 @@ type InFlightRequest =
       withoutV1Fields?: JsonRpcMessage;
     }
   | { kind: "session_new" }
-  | { kind: "session_resume"; sessionId: string }
+  | { kind: "session_resume"; sessionId: string; method: "session/load" | "session/resume"; replay: boolean }
   | { kind: "session_fork" }
   | { kind: "session_options" }
   | {
@@ -47,7 +47,21 @@ interface SessionState {
   configOptions: JsonRecord[];
   activePromptId: RequestId | null;
   turnSeq: number;
+  /** Counts the messages of an agent that sends no message ids; see `speaker`. */
+  messageSeq: number;
+  /** Who the last chunk was from; `null` when the next chunk starts a new message anyway. */
+  speaker: "user" | "agent" | null;
 }
+
+/** Updates that repeat a session's past during `session/load`; the others say how it is now. */
+const HISTORY_UPDATES: ReadonlySet<unknown> = new Set([
+  "user_message_chunk",
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "tool_call",
+  "tool_call_update",
+  "plan",
+]);
 
 const V1_MODEL_CONFIG_ID = "__v1_model__";
 const V1_MODE_CONFIG_ID = "__v1_mode__";
@@ -582,6 +596,8 @@ function withV1InitializeParams(params: JsonRecord): JsonRecord {
 export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
   let mode: "pending" | "v1" | "v2" = "pending";
   let supportsClose = false;
+  let supportsLoad = false;
+  let supportsResume = false;
   let nativeSystemPrompt = false;
   let antigravitySystemPrompt = false;
   let promptSeq = 0;
@@ -589,6 +605,8 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
   const inFlight = new Map<RequestId, InFlightRequest>();
   const sessions = new Map<string, SessionState>();
+  /** Sessions being loaded for a client that did not ask for the history. */
+  const loadingSilently = new Set<string>();
   const listeners = new Set<(message: JsonRpcMessage) => void>();
   const outQueue: JsonRpcMessage[] = [];
   let flushing = false;
@@ -596,7 +614,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
   const getSession = (sessionId: string): SessionState => {
     let state = sessions.get(sessionId);
     if (!state) {
-      state = { configOptions: [], activePromptId: null, turnSeq: 0 };
+      state = { configOptions: [], activePromptId: null, turnSeq: 0, messageSeq: 0, speaker: null };
       sessions.set(sessionId, state);
     }
     return state;
@@ -664,6 +682,8 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
             ? (agentCaps.sessionCapabilities ?? agentCaps.session_capabilities)
             : undefined;
           supportsClose = isRecord(sessionCaps) && Boolean(sessionCaps.close);
+          supportsLoad = isRecord(agentCaps) && (agentCaps.loadSession ?? agentCaps.load_session) === true;
+          supportsResume = isRecord(sessionCaps) && toCapabilityMarker(sessionCaps.resume) !== undefined;
           nativeSystemPrompt = isRecord(sessionCaps) && isRecord(sessionCaps.systemPrompt);
           enqueueToClient({
             jsonrpc: "2.0",
@@ -724,12 +744,29 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         return;
       }
 
+      if (req.kind === "session_resume") loadingSilently.delete(req.sessionId);
+
       if ("error" in msg && msg.error !== undefined) {
-        enqueueToClient(msg);
+        const unknown = req.kind === "session_resume" && isRecord(msg.error) && msg.error.code === -32601;
+        enqueueToClient(
+          unknown && !supportsLoad && !supportsResume
+            ? {
+                ...msg,
+                error: { code: -32601, message: "This agent cannot resume a session (session/load, session/resume)" },
+              }
+            : msg,
+        );
         return;
       }
 
       const result = isRecord(msg.result) ? msg.result : {};
+
+      if (req.kind === "session_resume" && req.method === "session/load" && req.replay) {
+        // What a v2 agent sends after a replay: its end, and that no turn is running.
+        for (const update of [{ sessionUpdate: "replay_complete" }, { sessionUpdate: "state_update", state: "idle" }]) {
+          enqueueToClient({ jsonrpc: "2.0", method: "session/update", params: { sessionId: req.sessionId, update } });
+        }
+      }
 
       if (req.kind === "session_new" || req.kind === "session_resume" || req.kind === "session_fork") {
         const sessionId =
@@ -814,9 +851,19 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         const session = getSession(sessionId);
         const update = msg.params.update;
         const kind = update.sessionUpdate;
+        if (loadingSilently.has(sessionId) && HISTORY_UPDATES.has(kind)) return;
 
         if (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk") {
-          const messageId = typeof update.messageId === "string" ? update.messageId : `v1-${kind}-${session.turnSeq}`;
+          // Without message ids a new message starts after a tool call and when the speaker changes.
+          const speaker = kind === "user_message_chunk" ? "user" : "agent";
+          if (session.speaker !== speaker) {
+            session.speaker = speaker;
+            session.messageSeq++;
+          }
+          const messageId =
+            typeof update.messageId === "string"
+              ? update.messageId
+              : `v1-${kind}-${session.turnSeq}-${session.messageSeq}`;
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",
@@ -826,6 +873,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         }
 
         if (kind === "tool_call" || kind === "tool_call_update") {
+          if (kind === "tool_call") session.speaker = null;
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",
@@ -1009,11 +1057,32 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         }
 
         if (method === "session/resume") {
+          // v1 has two methods: `session/load` replays the conversation, `session/resume` does not.
+          // Each has its own capability; an agent that names neither is asked to resume anyway.
           const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
-          inFlight.set(msg.id!, { kind: "session_resume", sessionId });
+          const { replayFrom, ...v1Params } = params;
+          const replay = replayFrom != null;
+          if (replay && (!isRecord(replayFrom) || replayFrom.type !== "start")) {
+            enqueueToClient({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32602, message: "ACP v1 agents can only replay a session from its start" },
+            });
+            return;
+          }
+          const load = supportsLoad && (replay || !supportsResume);
+          const v1Method = load ? "session/load" : "session/resume";
+          inFlight.set(msg.id!, { kind: "session_resume", sessionId, method: v1Method, replay });
+          if (load && !replay) loadingSilently.add(sessionId);
           await inner.send({
             ...msg,
-            params: rewriteSessionSetupParamsForV1(params, nativeSystemPrompt, antigravitySystemPrompt),
+            method: v1Method,
+            // `session/load` requires `mcpServers`.
+            params: rewriteSessionSetupParamsForV1(
+              { mcpServers: [], ...v1Params },
+              nativeSystemPrompt,
+              antigravitySystemPrompt,
+            ),
           } as unknown as JsonRpcMessage);
           return;
         }
