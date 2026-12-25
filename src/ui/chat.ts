@@ -991,6 +991,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         const before = snapshot;
         snapshot = next.getSnapshot();
         if (!before?.sessionId && snapshot.sessionId) onConnected(toolServers, Boolean(prompt), inProcess);
+        // The past shows at once when it is complete: `resume()` renders it.
+        if (replaying && snapshot.messages.length > 0 && !snapshot.error) return;
         render();
       });
       snapshot = next.getSnapshot();

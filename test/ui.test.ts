@@ -675,6 +675,40 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("a replay is rendered once, however long it is", async () => {
+    const reads = async (turns: number) => {
+      const [client, agent] = createMemoryTransportPair();
+      const send = (m: object) => void agent.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+      const update = (u: object) => send({ method: "session/update", params: { sessionId: "s", update: u } });
+      agent.onMessage((msg) => {
+        const { id, method } = msg as { id?: number; method?: string };
+        if (method === "session/resume")
+          for (let n = 0; n < turns; n++) {
+            const content = (text: string) => ({ content: [{ type: "text", text }] });
+            update({ sessionUpdate: "user_message", messageId: `u${n}`, ...content(`question ${n}`) });
+            update({ sessionUpdate: "agent_message", messageId: `a${n}`, ...content(`answer ${n}`) });
+            update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+          }
+        const result = { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} };
+        if (id !== undefined) send({ id, result });
+      });
+      const chat = mountAcpChat(host(), {
+        storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://a.example" }) }),
+        createTransport: () => client,
+      });
+      // Each render reads the height of the whole conversation.
+      let count = 0;
+      const scroller = chat.shadowRoot.querySelector(".messages")!;
+      Object.defineProperty(scroller, "scrollHeight", { get: () => (count++, 0) });
+      await chat.resume("s");
+      expect(chat.shadowRoot.querySelectorAll(".msg-assistant")).toHaveLength(turns);
+      expect(chat.shadowRoot.querySelector(".msg-assistant:last-child")!.textContent).toContain(`answer ${turns - 1}`);
+      chat.destroy();
+      return count;
+    };
+    expect(await reads(20)).toBe(await reads(1));
+  });
+
   test("a replayed message keeps what the person wrote about its resources", async () => {
     const context = (uri: string) => `<context ref="${uri}">\nx\n</context>`;
     const replay = async (chunks: string[]) => {
