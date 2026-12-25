@@ -26,18 +26,36 @@ export class MessageParts {
 
   /** Adds a chunk to its message. */
   append(messageId: string, block: ContentBlock): void {
-    let part = this.#parts.get(messageId);
-    if (!part) {
-      part = { text: "", images: [] };
-      this.#parts.set(messageId, part);
-      this.#newest = part;
-    }
+    const part = this.#parts.get(messageId) ?? this.#start(messageId);
     if (block.type === "image") part.images.push({ data: block.data, mimeType: block.mimeType });
     if (block.type !== "text" || !block.text) return;
     const starts = part.text === "";
     part.text += block.text;
     if (part === this.#newest) this.#text += (starts && this.#text ? "\n\n" : "") + block.text;
     else this.#join();
+  }
+
+  has(messageId: string): boolean {
+    return this.#parts.has(messageId);
+  }
+
+  /** The message's full content: it replaces what came before, chunks included. */
+  replace(messageId: string, blocks: readonly ContentBlock[] | null): void {
+    const part = this.#parts.get(messageId) ?? this.#start(messageId);
+    part.text = "";
+    part.images = [];
+    for (const block of blocks ?? []) {
+      if (block.type === "text") part.text += block.text;
+      else if (block.type === "image") part.images.push({ data: block.data, mimeType: block.mimeType });
+    }
+    this.#join();
+  }
+
+  #start(messageId: string): Part {
+    const part: Part = { text: "", images: [] };
+    this.#parts.set(messageId, part);
+    this.#newest = part;
+    return part;
   }
 
   #join(): void {

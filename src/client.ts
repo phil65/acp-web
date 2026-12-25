@@ -1093,8 +1093,6 @@ export class AcpClient {
 
     const messages = new MessageParts();
     const thoughts = new MessageParts();
-    const chunkedMessages = new Set<string>();
-    const chunkedThoughts = new Set<string>();
     const toolMap = new Map<string, CollectedToolCall>();
     // The turn's model calls, when the agent reports them as `token_usage` updates.
     let turnUsage: Usage | null = null;
@@ -1106,22 +1104,16 @@ export class AcpClient {
           turnUsage = addUsage(turnUsage, u.usage);
           break;
         case "agent_message_chunk":
-          chunkedMessages.add(u.messageId);
           messages.append(u.messageId, u.content);
           break;
         case "agent_message":
-          if (!chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
-            for (const block of u.content) messages.append(u.messageId, block);
-          }
+          if (u.content !== undefined) messages.replace(u.messageId, u.content);
           break;
         case "agent_thought_chunk":
-          chunkedThoughts.add(u.messageId);
           thoughts.append(u.messageId, u.content);
           break;
         case "agent_thought":
-          if (!chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
-            for (const block of u.content) thoughts.append(u.messageId, block);
-          }
+          if (u.content !== undefined) thoughts.replace(u.messageId, u.content);
           break;
         case "tool_call_update": {
           const existing = toolMap.get(u.toolCallId) ?? {
