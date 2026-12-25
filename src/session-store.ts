@@ -438,7 +438,8 @@ export class AcpSessionStore {
    * `"ready"` if idle).
    *
    * Merges `sessionParams` from the store constructor with `options` (per-call `options` win).
-   * Tears down any previous client/session and clears `messages` before replaying.
+   * Tears down any previous client/session and clears `messages` before replaying. When it fails,
+   * `messages` is empty as well: the next `send()` starts a new session.
    */
   async resume(sessionId: string, options: AcpResumeOptions = {}): Promise<string> {
     if (this.#disposed) {
@@ -508,7 +509,17 @@ export class AcpSessionStore {
         if (generation !== this.#generation) throw err;
         this.#teardownClient();
         const message = err instanceof Error ? err.message : String(err);
-        this.#setState({ status: "error", error: message, pending: [] }); // `send()` says that they were not sent
+        // What was replayed belongs to a session that the next message does not go to.
+        this.#setState({
+          status: "error",
+          error: message,
+          messages: [],
+          pending: [],
+          configOptions: [],
+          availableCommands: [],
+          usage: null,
+          context: null,
+        });
         throw err;
       } finally {
         if (this.#connectAttempt === attempt) this.#connectPromise = null;

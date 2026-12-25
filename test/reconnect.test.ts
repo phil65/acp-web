@@ -243,3 +243,36 @@ test("a turn of another client shows as running, also after or around a message 
   await state("idle");
   expect(now()).toEqual(["ready", "Rate limit"]);
 });
+
+test("a resume() that breaks off in the replay leaves no messages, as the next one starts a new session", async () => {
+  const a = agent();
+  let resumed = 0;
+  using store = new AcpSessionStore({
+    createTransport: () => {
+      const transport = a.createTransport();
+      return {
+        ...transport,
+        send(m) {
+          if ((m as unknown as Msg).method !== "session/resume" || resumed++) return transport.send(m);
+          setTimeout(() => a.drop("closed"), 0);
+        },
+        onMessage(listener) {
+          const update = { sessionUpdate: "user_message", messageId: "u", content: [{ type: "text", text: "old" }] };
+          const off = transport.onMessage((m) => {
+            listener(m);
+            if ((m as { result?: { info?: unknown } }).result?.info && !resumed)
+              listener({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "old", update } });
+          });
+          return off;
+        },
+      };
+    },
+  });
+  let seen = 0;
+  store.subscribe(() => (seen = Math.max(seen, texts(store).length)));
+  await expect(store.resume("old")).rejects.toThrow("closed");
+  expect(seen).toBe(1);
+  expect(store.getSnapshot()).toMatchObject({ status: "error", error: "closed", sessionId: null, messages: [] });
+  await store.send("new");
+  expect(texts(store)).toEqual(["new", "ok"]);
+});
