@@ -48,6 +48,7 @@ import {
   loadSettings,
   probeBridge,
   replaceRetiredModel,
+  saveChangedSettings,
   saveSettings,
   settingsReady,
   type AcpChatMode,
@@ -204,12 +205,13 @@ export interface AcpChatEventMap {
   /**
    * A resource (attached, or `getContext`'s) could not go to the agent as an embedded resource:
    * sent as text or an image instead, or `omitted` (bytes the agent can't take, a failed read).
+   * Also an image (source `attachment`, without a `uri`) that the agent can't take: `omitted`.
    * A notice in the chat says so too.
    */
   "acp-context-fallback": CustomEvent<{
     uri: string;
     name: string;
-    source: "resource" | "context";
+    source: "resource" | "context" | "attachment";
     sentAs: "text" | "image" | "omitted";
     reason: string;
   }>;
@@ -235,7 +237,10 @@ export interface AcpChat {
    */
   readonly toolsAvailable: boolean | null;
   readonly isOpen: boolean;
-  /** Sends a message (connects first when needed). */
+  /**
+   * Sends a message (connects first when needed). One that could not be sent shows as the chat's error
+   * (`acp-error`); only what the user wrote goes back into the input.
+   */
   send(text: string): Promise<void>;
   /** Stops the running turn. */
   cancel(): Promise<void>;
@@ -353,6 +358,7 @@ const STOP_NOTES: Record<string, string> = {
   max_tokens: "Stopped: the output limit was reached.",
   max_turn_requests: "Stopped: the step limit was reached.",
   refusal: "The model declined to answer.",
+  error: "Stopped by an error.",
 };
 
 type ShownImage = AcpUiMessage["images"][number];
@@ -621,7 +627,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         class: "chip",
         text: s.label,
         title: s.prompt,
-        onclick: () => void chat.send(s.prompt),
+        onclick: () => void submit(s.prompt),
       }),
     ),
   );
@@ -797,7 +803,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   function renderConnection(): void {
-    const connected = Boolean(snapshot?.sessionId);
+    const connected = Boolean(store?.isConnected);
+    const lost = !connected && Boolean(snapshot?.sessionId);
     let label: string;
     let ok = ready();
     if (settings.mode === "byok") {
@@ -812,7 +819,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       label = ok ? `Remote · ${settings.httpUrl}` : "Remote · set the endpoint URL";
     }
     connDot.className = `dot ${connected ? "ok" : ok ? "" : "warn"}`;
-    connDot.title = connected ? "Connected" : ok ? "Not connected yet" : "Setup needed";
+    connDot.title = connected
+      ? "Connected"
+      : lost
+        ? "Connection lost: the next message connects again"
+        : ok
+          ? "Not connected yet"
+          : "Setup needed";
     connLabel.textContent = label;
   }
 
@@ -873,7 +886,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       model.currentValue !== settings.model
     ) {
       settings.model = model.currentValue;
-      saveSettings(storage, storageKey, settings);
+      saveChangedSettings(storage, storageKey, settings, ["model"]);
       renderConnection();
     }
   }
@@ -1441,7 +1454,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   /** Says (notice + event) that a resource did not go to the agent as an embedded resource. */
   function fallback(
-    r: { uri: string; name: string; source: "resource" | "context" },
+    r: { uri: string; name: string; source: "resource" | "context" | "attachment" },
     sentAs: "text" | "image" | "omitted",
     reason: string,
     notice: string,
@@ -1484,28 +1497,64 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     };
   }
 
-  async function send(text: string): Promise<void> {
+  async function send(text: string): Promise<boolean> {
     const raw = text.trim();
-    await sendContent(raw ? [{ type: "text", text: raw }] : []);
+    return sendContent(raw ? [{ type: "text", text: raw }] : []);
   }
 
-  /** Sends a message: `content` plus the attachments, page context and attached resources. */
-  async function sendContent(content: ContentBlock[]): Promise<void> {
-    if (destroyed) return;
+  /** Sends what the user wrote; a message that could not be sent goes back into the composer. */
+  async function submit(text: string): Promise<void> {
+    if (!(await send(text))) putBack(text);
+  }
+
+  /** Behind what is in the input by now, so typing on is not disturbed. */
+  function putBack(text: string): void {
+    if (destroyed || !text.trim()) return;
+    const { value, selectionStart, selectionEnd } = input;
+    if (!value.trim()) input.value = text;
+    else {
+      input.value = `${value.trimEnd()}\n\n${text}`;
+      input.setSelectionRange(selectionStart, selectionEnd);
+    }
+    autosize();
+  }
+
+  /**
+   * Sends a message: `content` plus the attachments, page context and attached resources. `false`
+   * when the agent did not get it: attachments and resources are back in the composer then.
+   */
+  async function sendContent(content: ContentBlock[]): Promise<boolean> {
+    if (destroyed) return true;
     const picked = attached.splice(0);
     renderAttached();
-    if (content.length === 0 && picked.length === 0) return;
+    const boxes = attachBoxes.filter(({ box }) => box.checked);
+    if (content.length === 0 && picked.length === 0 && boxes.length === 0) return true;
+    if (!(await undelivered(content, picked, boxes))) return true;
+    for (const { box } of boxes) box.checked = true;
+    for (const r of picked) if (!attached.some((a) => a.uri === r.uri)) attached.push(r);
+    renderAttached();
+    return false;
+  }
+
+  /** Sends the message and says whether it failed; not when it was withdrawn or its conversation is gone. */
+  async function undelivered(
+    content: ContentBlock[],
+    picked: readonly PageResource[],
+    boxes: typeof attachBoxes,
+  ): Promise<boolean> {
     if (settingsOpen && ready()) {
       settingsOpen = false;
       syncSettingsForm();
     }
     const images: string[] = [];
-    for (const { attachment, box } of attachBoxes) {
-      if (!box.checked) continue;
+    const imageNames: string[] = [];
+    for (const { attachment, box } of boxes) {
       box.checked = false;
       try {
         const url = await attachment.capture();
-        if (url && dataUrlImage(url)) images.push(url);
+        if (!url || !dataUrlImage(url)) continue;
+        images.push(url);
+        imageNames.push(attachment.label);
       } catch {
         // a failed capture just isn't attached
       }
@@ -1545,7 +1594,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const imageBlocks: ContentBlock[] = images.map((url) => ({ type: "image", ...dataUrlImage(url)! }));
     if (head.length === 0 && outgoing.length === 0 && imageBlocks.length === 0) {
       render();
-      return;
+      return false;
     }
 
     localError = null;
@@ -1569,7 +1618,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (resuming) {
       if (!(await resuming)) {
         if (preparing === shown) preparing = null;
-        return;
+        return false;
       }
       // Failing has cleared the chat; the message is still to be sent.
       preparing = shown;
@@ -1584,28 +1633,44 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         preparing = null;
         localError = errorText(err);
         render();
+        return true;
       }
-      return;
+      return false;
     }
-    if (outgoing.length > 0) {
-      // Whether resources go embedded depends on the agent's capabilities: connect first.
+    if (outgoing.length > 0 || shown.images.length > 0) {
+      // Whether the agent takes images and embedded resources is only known then: connect first.
       try {
         await s.connect();
       } catch {
         // the store shows the error
         if (gen === generation && preparing === shown) preparing = null;
         render();
-        return;
+        return gen === generation;
       }
-      if (gen !== generation || s !== store) return;
+      if (gen !== generation || s !== store) return false;
     }
     const caps = s.getSnapshot().agentCapabilities;
-    const blocks = [...head, ...outgoing.map((r) => resourceBlock(r, caps)), ...imageBlocks];
+    const takesImages = Boolean(caps?.session?.prompt?.image);
+    if (!takesImages) {
+      for (const name of [...head.filter((b) => b.type === "image").map(() => "Image"), ...imageNames]) {
+        const reason = `${agentName()} doesn't accept images`;
+        fallback({ uri: "", name, source: "attachment" }, "omitted", reason, `${reason}, so “${name}” was not sent.`);
+      }
+    }
+    const blocks = [
+      ...head.filter((b) => takesImages || b.type !== "image"),
+      ...outgoing.map((r) => resourceBlock(r, caps)),
+      ...(takesImages ? imageBlocks : []),
+    ];
     if (preparing === shown) preparing = null;
+    if (blocks.length === 0) {
+      render();
+      return false; // there is nothing in it that this agent takes
+    }
     const sending = s.send(blocks);
     render();
     scrollToEnd();
-    await sending;
+    return !(await sending) && gen === generation && s.getSnapshot().error !== null;
   }
 
   // ----- prompts and resources -------------------------------------------------------------
@@ -1845,26 +1910,28 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (argsRunBtn.disabled) return;
     closeArgs();
     input.focus();
-    void runPrompt(state.prompt, args, state.extra);
+    void runPrompt(state.prompt, args, state.extra).then((sent) => {
+      if (!sent && !destroyed && !argsState) openArgs(state.prompt, args, state.extra);
+    });
   }
 
   /** Fills in a page prompt and sends it (with `extra` text the user typed after it). */
-  async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<void> {
+  async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<boolean> {
     let content: ContentBlock[];
     try {
       content = await renderPagePrompt(prompt, args);
     } catch (err) {
       localError = `Prompt /${prompt.name} failed: ${errorText(err)}`;
       render();
-      return;
+      return false;
     }
     if (extra) content = [...content, { type: "text", text: extra }];
     emit("acp-prompt-run", { name: prompt.name, arguments: args, content });
-    await sendContent(content);
+    return sendContent(content);
   }
 
   /** Runs a typed page prompt, or asks for its arguments first; `false` when it must wait. */
-  function startPrompt(prompt: PagePrompt, rest: string): boolean {
+  function startPrompt(prompt: PagePrompt, rest: string, typed: string): boolean {
     const declared = prompt.arguments ?? [];
     const values: Record<string, string> = {};
     let extra = "";
@@ -1875,7 +1942,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       return true;
     }
     if (sendBtn.disabled) return false;
-    void runPrompt(prompt, values, extra);
+    void runPrompt(prompt, values, extra).then((sent) => sent || putBack(typed));
     return true;
   }
 
@@ -1945,7 +2012,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const text = input.value;
     const typed = typedPrompt(text);
     if (typed) {
-      if (startPrompt(typed.prompt, typed.rest)) {
+      if (startPrompt(typed.prompt, typed.rest, text)) {
         input.value = "";
         autosize();
       }
@@ -1954,7 +2021,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (sendBtn.disabled) return;
     input.value = "";
     autosize();
-    void send(text);
+    void submit(text);
   });
   const autosize = () => {
     input.style.height = "auto";
@@ -2037,7 +2104,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     get isOpen() {
       return isOpen;
     },
-    send,
+    async send(text) {
+      await send(text);
+    },
     async cancel() {
       await store?.cancel();
     },
@@ -2133,7 +2202,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     },
     updateSettings(patch) {
       Object.assign(settings, patch);
-      saveSettings(storage, storageKey, settings);
+      saveChangedSettings(storage, storageKey, settings, Object.keys(patch) as (keyof AcpChatSettings)[]);
       disposeStore();
       syncSettingsForm();
     },
@@ -2195,7 +2264,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
             get: () => settings.ghostText,
             set: (on) => {
               settings.ghostText = on;
-              saveSettings(storage, storageKey, settings);
+              saveChangedSettings(storage, storageKey, settings, ["ghostText"]);
             },
           },
         });

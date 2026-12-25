@@ -118,6 +118,20 @@ describe("a store whose connection is lost", () => {
     expect(texts(store)).toEqual(["wait", "ok", "two", "ok"]);
   });
 
+  test("send() says whether the agent took the message, and none is left waiting", async () => {
+    let down = true;
+    const a = agent({ unreachable: () => down });
+    using store = new AcpSessionStore({ createTransport: a.createTransport });
+    expect(await store.send("one")).toBe(false);
+    expect(store.getSnapshot()).toMatchObject({ status: "error", pending: [], messages: [] });
+    down = false;
+    expect(await store.send("two")).toBe(true);
+    const turn = store.send("wait");
+    while (texts(store).length < 4) await new Promise((r) => setTimeout(r, 0));
+    a.drop("connection reset");
+    expect(await turn).toBe(true); // it was taken: sending it again would ask twice
+  });
+
   test("an agent without the session any more gets a new one", async () => {
     const a = agent({ keepsSessions: false });
     using store = new AcpSessionStore({ createTransport: a.createTransport });
@@ -201,4 +215,64 @@ test("AcpClient.onClose() reports the loss once, and not dispose()", async () =>
   disposed.dispose();
   expect(disposed.closed).toBe(true);
   expect(reasons).toHaveLength(1);
+});
+
+test("a turn of another client shows as running, also after or around a message that failed", async () => {
+  const [client, side] = createMemoryTransportPair();
+  const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+  const state = (s: string) => {
+    send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "state_update", state: s } } });
+    return new Promise((r) => setTimeout(r, 0));
+  };
+  side.onMessage((raw) => {
+    const { id, method } = raw as unknown as Msg;
+    const capabilities = { session: { prompt: { delivery: { steer: {} } } } };
+    if (method === "initialize")
+      send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities } });
+    if (method === "session/new") send({ id, result: { sessionId: "s" } });
+    if (method === "session/prompt") send({ id, error: { code: -32000, message: "Rate limit" } });
+  });
+  using store = new AcpSessionStore({ createTransport: () => client });
+  const now = () => [store.getSnapshot().status, store.getSnapshot().error];
+  await store.send("mine");
+  expect(now()).toEqual(["error", "Rate limit"]);
+  await state("running");
+  expect(now()).toEqual(["streaming", null]);
+  await store.send("steered");
+  expect(now()).toEqual(["streaming", "Rate limit"]);
+  await state("idle");
+  expect(now()).toEqual(["ready", "Rate limit"]);
+});
+
+test("a resume() that breaks off in the replay leaves no messages, as the next one starts a new session", async () => {
+  const a = agent();
+  let resumed = 0;
+  using store = new AcpSessionStore({
+    createTransport: () => {
+      const transport = a.createTransport();
+      return {
+        ...transport,
+        send(m) {
+          if ((m as unknown as Msg).method !== "session/resume" || resumed++) return transport.send(m);
+          setTimeout(() => a.drop("closed"), 0);
+        },
+        onMessage(listener) {
+          const update = { sessionUpdate: "user_message", messageId: "u", content: [{ type: "text", text: "old" }] };
+          const off = transport.onMessage((m) => {
+            listener(m);
+            if ((m as { result?: { info?: unknown } }).result?.info && !resumed)
+              listener({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "old", update } });
+          });
+          return off;
+        },
+      };
+    },
+  });
+  let seen = 0;
+  store.subscribe(() => (seen = Math.max(seen, texts(store).length)));
+  await expect(store.resume("old")).rejects.toThrow("closed");
+  expect(seen).toBe(1);
+  expect(store.getSnapshot()).toMatchObject({ status: "error", error: "closed", sessionId: null, messages: [] });
+  await store.send("new");
+  expect(texts(store)).toEqual(["new", "ok"]);
 });

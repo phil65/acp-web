@@ -208,6 +208,25 @@ export function saveSettings(
   }
 }
 
+/**
+ * Saves the fields `changed` of `settings` and keeps what is stored for the others, which another
+ * tab may have changed. A model goes with its provider: it is not saved into another one's settings.
+ */
+export function saveChangedSettings(
+  storage: SettingsStorage | null | undefined,
+  key: string,
+  settings: AcpChatSettings,
+  changed: readonly (keyof AcpChatSettings)[],
+): void {
+  const stored = loadSettings(storage, key, settings);
+  const sameProvider =
+    changed.includes("provider") || (stored.provider === settings.provider && stored.baseUrl === settings.baseUrl);
+  for (const field of changed) {
+    if (field !== "model" || sameProvider) Object.assign(stored, { [field]: settings[field] });
+  }
+  saveSettings(storage, key, stored);
+}
+
 export function findPreset(providers: readonly ProviderPreset[], id: string): ProviderPreset | undefined {
   return providers.find((p) => p.id === id);
 }

@@ -364,6 +364,8 @@ When the connection is lost, `status` is `"error"` with the reason in `error`, a
 The next `send()` (or `connect()`) calls `createTransport` again and goes on with the session
 (`session/resume`). An agent that no longer has it gets a new one: `sessionId` changes, and the agent
 does not know the earlier messages. `AcpClient` reports the loss with `onClose(listener)` and `closed`.
+`send()` resolves with `false` when the agent did not take the message. It is then neither in
+`messages` nor in `pending`, so put its text back into your input.
 
 ### 6. Steer and Queue: Messages Sent While the Agent Works
 
@@ -494,7 +496,7 @@ chat.open();
 | `prompts`, `chat.addPrompt(prompt)` | prompt templates (MCP prompts) in the `/` menu: `{ name, title?, description?, arguments?, template }` |
 | `resources`, `chat.addResource(resource)` | resources (MCP resources) for the `@` picker: `{ uri, name, title?, description?, mimeType?, read() }` |
 | `getContext` | page context for each message: a string (added as text, shown in the message) or `{ uri, name?, mimeType?, text \| blob }` (sent as a resource) |
-| `attachments` | composer toggles that attach an image (a data URL) to the next message |
+| `attachments` | composer toggles that attach an image (a data URL) to the next message; left out, with a notice, for an agent that doesn't advertise images |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
 | `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }`; off by default |
 | `ghost` | ghost-text autocomplete in the composer: `{ source: "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
@@ -542,7 +544,8 @@ in-browser MCP server as the page tools, and the composer offers them:
   the resource as a text block (`[Resource: name <uri>]` and the text; an image as an image
   block), and the chat shows a notice and dispatches `acp-context-fallback` (`{ uri, name, source,
   sentAs, reason }`); bytes it can't take and resources that fail to read are named in the message
-  instead, with the same notice and event. Nothing is left out without a word.
+  instead, with the same notice and event (images have no `uri` and the source `attachment`).
+  Nothing is left out without a word.
 - `getContext` returning `{ uri, text }` (or `blob`) sends the page context as a resource each
   turn, by the same rules; a string is added as text as before.
 - Agents that read MCP prompts and resources get them over MCP too (`prompts/list`, `prompts/get`,
