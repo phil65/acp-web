@@ -1580,10 +1580,10 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
                   content: [
                     {
                       type: "diff",
-                      changes: [{ fromPath: "src/a.ts", toPath: "src/a.ts", kind: "modify" }],
+                      changes: [{ operation: "modify", path: "/w/src/a.ts" }],
                       patch: {
-                        format: "unified",
-                        content: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+                        format: "git_patch",
+                        text: "diff --git /w/src/a.ts /w/src/a.ts\n--- /w/src/a.ts\n+++ /w/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
                       },
                     },
                   ],

@@ -797,17 +797,20 @@ export interface ToolCallLocation {
 }
 
 export interface DiffChange {
-  operation: "add" | "modify" | "delete" | "rename" | "copy" | string;
+  operation: "add" | "modify" | "delete" | "move" | "copy" | string;
+  /** The file (absolute); for `move` and `copy` its path afterwards. */
   path?: string;
-  fromPath?: string;
-  toPath?: string;
+  /** `move` and `copy`: the path before. */
+  oldPath?: string;
   fileType?: "text" | "binary" | "directory" | "symlink" | string | null;
+  mimeType?: string | null;
   _meta?: Meta | null;
 }
 
 export interface DiffPatch {
+  /** `git_patch`: `diff --git` sections with absolute paths, without git's `a/` and `b/`. */
   format: "git_patch" | string;
-  content: string;
+  text: string;
   _meta?: Meta | null;
 }
 
