@@ -878,6 +878,46 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("after a lost connection the chat goes on, and says when the agent starts over", async () => {
+    let drop!: () => void;
+    let sessions = 0;
+    const connected: (string | null)[] = [];
+    const el = host();
+    el.addEventListener("acp-connect", (e) => connected.push((e as CustomEvent).detail.snapshot.sessionId));
+    const chat = mountAcpChat(el, {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => {
+        const [client, agent] = createMemoryTransportPair();
+        const send = (m: object) => void agent.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        agent.onMessage((msg) => {
+          const { id, method, params } = msg as { id?: number; method?: string; params?: { sessionId?: string } };
+          const { sessionId } = params ?? {};
+          if (method === "initialize")
+            send({ id, result: { protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities: {} } });
+          if (method === "session/new") send({ id, result: { sessionId: `s${++sessions}` } });
+          if (method === "session/resume") send({ id, error: { code: -32002, message: "No such session" } });
+          if (method !== "session/prompt") return;
+          send({ id, result: { messageId: `${sessionId}-${id}` } });
+          const update = { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" };
+          send({ method: "session/update", params: { sessionId, update } });
+        });
+        drop = () => agent.close();
+        return client;
+      },
+    });
+    const root = chat.shadowRoot;
+    await chat.send("one");
+    drop();
+    expect(root.querySelector('[role="alert"]')!.textContent).toContain("closed");
+    expect(root.querySelector(".notice")).toBeNull();
+    await chat.send("two");
+    expect(root.querySelector('[role="alert"]')!.textContent).toBe("");
+    expect(root.querySelector(".notice")!.textContent).toContain("doesn't know the messages before");
+    expect(connected).toEqual(["s1", "s2"]);
+    expect(Array.from(root.querySelectorAll(".msg-user")).map((m) => m.textContent)).toEqual(["one", "two"]);
+    chat.destroy();
+  });
+
   test("<acp-chat> in the page keeps options set before defineAcpChatElement()", () => {
     const el = document.createElement("div");
     el.innerHTML = '<acp-chat-early title="Early"></acp-chat-early>';

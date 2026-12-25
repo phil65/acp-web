@@ -355,6 +355,11 @@ the `quota` capability; fetched after `initialize`, replaced by each `quota/stat
 `availableCommands` (from `session/new` and `available_commands_update`). A user message lists
 the resources it carries (`resource` and `resource_link` blocks) as `resources`.
 
+When the connection is lost, `status` is `"error"` with the reason in `error`, and the messages stay.
+The next `send()` (or `connect()`) calls `createTransport` again and goes on with the session
+(`session/resume`). An agent that no longer has it gets a new one: `sessionId` changes, and the agent
+does not know the earlier messages. `AcpClient` reports the loss with `onClose(listener)` and `closed`.
+
 ### 6. Steer and Queue: Messages Sent While the Agent Works
 
 ACP's prompt delivery ([RFD #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261),
@@ -503,6 +508,7 @@ Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp
 `acp-turn-end`, `acp-error`, `acp-connect`, `acp-tools-unavailable`, `acp-prompt-run`,
 `acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`, and with `ghost`
 `acp-ghost-suggestion` (`{ text, source }`) and `acp-ghost-accepted` (`{ text, source, partial }`).
+`acp-connect` comes with each session that starts, also with one that replaces a lost one.
 
 **Going on with a conversation.** Keep the session's id when the chat connects, and resume it later,
 e.g. after a reload. The agent has to support `session/resume`, or `session/load` if it speaks ACP v1 (with

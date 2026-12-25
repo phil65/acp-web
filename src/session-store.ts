@@ -20,6 +20,7 @@ import {
   type ContentBlock,
   type Implementation,
   type PromptDelivery,
+  type NewSessionResponse,
   type QuotaStatusResponse,
   type SessionConfigOption,
   type SessionUpdate,
@@ -258,6 +259,11 @@ export class AcpSessionStore {
   #generation = 0;
   /** The assistant message receiving the agent's output, `null` between turns. */
   #stream: AssistantStream | null = null;
+  /**
+   * The user messages of this connection: the id the agent gave them and theirs in `messages`. An
+   * agent that was restarted may count from the beginning, so older ones don't match any more.
+   */
+  readonly #userIds = new Map<string, string>();
   /** The session's assistant messages by id: what came earlier can still change. */
   readonly #streams = new Map<string, AssistantStream>();
   /** The content of the messages sent here, by the id the agent gave them. */
@@ -307,7 +313,12 @@ export class AcpSessionStore {
     for (const cb of this.#listeners) callSafely(cb);
   }
 
-  /** Connects to the transport, runs ACP `initialize`, and opens a new session. */
+  /**
+   * Connects to the transport, runs ACP `initialize`, and opens a new session. After the connection
+   * was lost it goes on with that session (`session/resume`, without a replay: `messages` are still
+   * there). When the agent refuses that, it opens a new one: `sessionId` changes, and the agent
+   * does not know the messages before.
+   */
   async connect(): Promise<string> {
     if (this.#disposed) {
       throw new Error("AcpSessionStore has been disposed");
@@ -342,12 +353,16 @@ export class AcpSessionStore {
         // Quota belongs to the connection, not the session: asked for at once, never awaited (a
         // failure only means the quota is unknown).
         if (client.supportsQuota) client.quotaStatus().catch(() => {});
-        const sessRes = await client.newSession(this.#options.sessionParams);
+        const lost = this.#snapshot.sessionId;
+        const sessRes = await this.#openSession(client, lost);
+        const resumed = sessRes.sessionId === lost;
         if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         client.onUpdate((n) => {
           if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
         });
         offEarly();
+        // Another session's messages and tool calls: nothing there changes any more.
+        if (!resumed) this.#streams.clear();
 
         this.#setState({
           status: this.#outstanding > 0 ? "streaming" : "ready",
@@ -355,12 +370,14 @@ export class AcpSessionStore {
           agentInfo: initRes.info ?? null,
           agentCapabilities: initRes.capabilities ?? null,
           promptDelivery: client.promptDelivery,
-          configOptions: sessRes.configOptions ?? [],
-          availableCommands: sessRes.availableCommands ?? [],
+          configOptions: sessRes.configOptions ?? (resumed ? this.#snapshot.configOptions : []),
+          availableCommands: sessRes.availableCommands ?? (resumed ? this.#snapshot.availableCommands : []),
           error: null,
         });
+        client.onClose((err) => this.#onConnectionLost(client, err));
         // Initial options that were set one by one came after the early updates: they stay.
-        const optionsSet = !client.supportsSessionOptions && this.#options.sessionParams?.configOptions?.length;
+        const optionsSet =
+          !resumed && !client.supportsSessionOptions && this.#options.sessionParams?.configOptions?.length;
         for (const { sessionId, update } of early) {
           if (sessionId !== sessRes.sessionId) continue;
           if (update.sessionUpdate === "config_option_update" && optionsSet) continue;
@@ -379,6 +396,37 @@ export class AcpSessionStore {
       }
     })();
     return this.#connectPromise;
+  }
+
+  /** The session `lost` with the connection, or a new one without it or when the agent refuses it. */
+  async #openSession(client: AcpClient, lost: string | null): Promise<NewSessionResponse> {
+    const { sessionParams } = this.#options;
+    let session: NewSessionResponse | null = null;
+    if (lost) {
+      // Its options stay as they are, whatever they were at first.
+      const { configOptions: _, ...params } = sessionParams ?? {};
+      try {
+        session = { ...(await client.resumeSession({ ...params, sessionId: lost })), sessionId: lost };
+      } catch (err) {
+        if (client.closed || !(err instanceof AcpError)) throw err;
+      }
+    }
+    session ??= await client.newSession(sessionParams);
+    if (client.closed) throw new Error("ACP transport closed");
+    return session;
+  }
+
+  /** The conversation stays, and the next `connect()` or `send()` goes on with it. */
+  #onConnectionLost(client: AcpClient, err: AcpError): void {
+    if (this.#client !== client) return;
+    this.#client = null;
+    client.dispose();
+    for (const stream of this.#streams.values()) stream.ended = true;
+    this.#stream = null;
+    this.#userIds.clear();
+    this.#turnUsage = null;
+    this.#agentIdle = true;
+    this.#setState({ status: "error", error: err.message });
   }
 
   /**
@@ -452,6 +500,7 @@ export class AcpSessionStore {
           availableCommands: sawCommandsUpdate ? this.#snapshot.availableCommands : (sessRes.availableCommands ?? []),
           error: null,
         });
+        client.onClose((err) => this.#onConnectionLost(client, err));
         return sessionId;
       } catch (err) {
         if (generation !== this.#generation) throw err;
@@ -558,7 +607,9 @@ export class AcpSessionStore {
     this.#setState(
       error !== null
         ? { status: "error", error }
-        : { status: this.#client ? (this.#agentIdle ? "ready" : "streaming") : "idle" },
+        : this.#client
+          ? { status: this.#agentIdle ? "ready" : "streaming" }
+          : { status: this.#snapshot.error === null ? "idle" : "error" }, // lost right after the turn
     );
   }
 
@@ -589,10 +640,16 @@ export class AcpSessionStore {
     }));
   }
 
+  /** The user message with the id the agent gave it, if this connection inserted it. */
+  #userMessage(messageId: string): AcpUiMessage | undefined {
+    const id = this.#userIds.get(messageId);
+    return id === undefined ? undefined : this.#snapshot.messages.find((m) => m.id === id);
+  }
+
   /** The agent answered `session/prompt`: the message is in the conversation. */
   #onInserted(entry: PendingSend, messageId: string): void {
     if (!this.#sends.delete(entry.id)) return;
-    if (!this.#snapshot.messages.some((m) => m.role === "user" && m.id === messageId)) {
+    if (!this.#userMessage(messageId)) {
       this.#appendUserMessage(messageId || entry.id, entry.blocks);
     } else {
       this.#setState({ pending: this.#pendingView() });
@@ -608,7 +665,7 @@ export class AcpSessionStore {
   #onUserMessageChunk(messageId: string, content: ContentBlock): void {
     const msgs = this.#snapshot.messages;
     const matchIdx = messageId
-      ? msgs.findIndex((m) => m.role === "user" && m.id === messageId)
+      ? msgs.indexOf(this.#userMessage(messageId)!)
       : msgs.length > 0 && msgs[msgs.length - 1]!.role === "user"
         ? msgs.length - 1
         : -1;
@@ -637,7 +694,7 @@ export class AcpSessionStore {
    */
   #onUserMessage(messageId: string, content?: ContentBlock[] | null): void {
     const msgs = this.#snapshot.messages;
-    const known = msgs.find((m) => m.role === "user" && m.id === messageId);
+    const known = this.#userMessage(messageId);
     if (known) {
       if (content === undefined) return;
       const sent = this.#sent.get(messageId);
@@ -660,7 +717,10 @@ export class AcpSessionStore {
   }
 
   /** Appends an inserted user message; the agent's next output starts a new assistant message. */
-  #appendUserMessage(id: string, blocks: ContentBlock[]): void {
+  #appendUserMessage(messageId: string, blocks: ContentBlock[]): void {
+    let id = messageId;
+    while (this.#snapshot.messages.some((m) => m.id === id)) id = `msg_${this.#msgSeq++}`;
+    this.#userIds.set(messageId, id);
     const userMsg: AcpUiMessage = {
       id,
       role: "user",
@@ -996,6 +1056,7 @@ export class AcpSessionStore {
     this.#connectPromise = null;
     this.#connectAttempt = null;
     this.#sends.clear(); // closing the connection drops them on the agent too
+    this.#userIds.clear();
     this.#outstanding = 0;
     this.#error = null;
     this.#stream = null;
