@@ -19,6 +19,7 @@ import {
   type ContentBlock,
   type Implementation,
   type PromptDelivery,
+  type NewSessionResponse,
   type QuotaStatusResponse,
   type SessionConfigOption,
   type SessionUpdate,
@@ -290,7 +291,12 @@ export class AcpSessionStore {
     for (const cb of this.#listeners) cb();
   }
 
-  /** Connects to the transport, runs ACP `initialize`, and opens a new session. */
+  /**
+   * Connects to the transport, runs ACP `initialize`, and opens a new session. After the connection
+   * was lost it goes on with that session (`session/resume`, without a replay: `messages` are still
+   * there). When the agent refuses that, it opens a new one: `sessionId` changes, and the agent
+   * does not know the messages before.
+   */
   async connect(): Promise<string> {
     if (this.#disposed) {
       throw new Error("AcpSessionStore has been disposed");
@@ -325,7 +331,9 @@ export class AcpSessionStore {
         // Quota belongs to the connection, not the session: asked for at once, never awaited (a
         // failure only means the quota is unknown).
         if (client.supportsQuota) client.quotaStatus().catch(() => {});
-        const sessRes = await client.newSession(this.#options.sessionParams);
+        const lost = this.#snapshot.sessionId;
+        const sessRes = await this.#openSession(client, lost);
+        const resumed = sessRes.sessionId === lost;
         if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         client.onUpdate((n) => {
           if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
@@ -338,12 +346,14 @@ export class AcpSessionStore {
           agentInfo: initRes.info ?? null,
           agentCapabilities: initRes.capabilities ?? null,
           promptDelivery: client.promptDelivery,
-          configOptions: sessRes.configOptions ?? [],
-          availableCommands: sessRes.availableCommands ?? [],
+          configOptions: sessRes.configOptions ?? (resumed ? this.#snapshot.configOptions : []),
+          availableCommands: sessRes.availableCommands ?? (resumed ? this.#snapshot.availableCommands : []),
           error: null,
         });
+        client.onClose((err) => this.#onConnectionLost(client, err));
         // Initial options that were set one by one came after the early updates: they stay.
-        const optionsSet = !client.supportsSessionOptions && this.#options.sessionParams?.configOptions?.length;
+        const optionsSet =
+          !resumed && !client.supportsSessionOptions && this.#options.sessionParams?.configOptions?.length;
         for (const { sessionId, update } of early) {
           if (sessionId !== sessRes.sessionId) continue;
           if (update.sessionUpdate === "config_option_update" && optionsSet) continue;
@@ -362,6 +372,36 @@ export class AcpSessionStore {
       }
     })();
     return this.#connectPromise;
+  }
+
+  /** The session `lost` with the connection, or a new one without it or when the agent refuses it. */
+  async #openSession(client: AcpClient, lost: string | null): Promise<NewSessionResponse> {
+    const { sessionParams } = this.#options;
+    let session: NewSessionResponse | null = null;
+    if (lost) {
+      // Its options stay as they are, whatever they were at first.
+      const { configOptions: _, ...params } = sessionParams ?? {};
+      try {
+        session = { ...(await client.resumeSession({ ...params, sessionId: lost })), sessionId: lost };
+      } catch (err) {
+        if (client.closed || !(err instanceof AcpError)) throw err;
+      }
+    }
+    session ??= await client.newSession(sessionParams);
+    if (client.closed) throw new Error("ACP transport closed");
+    return session;
+  }
+
+  /** The conversation stays, and the next `connect()` or `send()` goes on with it. */
+  #onConnectionLost(client: AcpClient, err: AcpError): void {
+    if (this.#client !== client) return;
+    this.#client = null;
+    client.dispose();
+    for (const stream of this.#streams.values()) stream.ended = true;
+    this.#stream = null;
+    this.#turnUsage = null;
+    this.#agentIdle = true;
+    this.#setState({ status: "error", error: err.message });
   }
 
   /**
@@ -435,6 +475,7 @@ export class AcpSessionStore {
           availableCommands: sawCommandsUpdate ? this.#snapshot.availableCommands : (sessRes.availableCommands ?? []),
           error: null,
         });
+        client.onClose((err) => this.#onConnectionLost(client, err));
         return sessionId;
       } catch (err) {
         if (generation !== this.#generation) throw err;

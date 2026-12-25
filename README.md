@@ -349,6 +349,11 @@ the `quota` capability; fetched after `initialize`, replaced by each `quota/stat
 `availableCommands` (from `session/new` and `available_commands_update`). A user message lists
 the resources it carries (`resource` and `resource_link` blocks) as `resources`.
 
+When the connection is lost, `status` is `"error"` with the reason in `error`, and the messages stay.
+The next `send()` (or `connect()`) calls `createTransport` again and goes on with the session
+(`session/resume`). An agent that no longer has it gets a new one: `sessionId` changes, and the agent
+does not know the earlier messages. `AcpClient` reports the loss with `onClose(listener)` and `closed`.
+
 ### 6. Steer and Queue: Messages Sent While the Agent Works
 
 ACP's prompt delivery ([RFD #1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261),

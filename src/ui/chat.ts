@@ -990,6 +990,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         if (store !== next) return;
         const before = snapshot;
         snapshot = next.getSnapshot();
+        if (before?.sessionId && snapshot.sessionId && before.sessionId !== snapshot.sessionId) {
+          notices.push(`${agentName()} could not go on with the session: it doesn't know the messages before.`);
+        }
         if (!before?.sessionId && snapshot.sessionId) onConnected(toolServers, Boolean(prompt), inProcess);
         render();
       });

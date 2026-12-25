@@ -338,6 +338,7 @@ export class AcpClient {
   readonly #activeTurnRejecters = new Set<(err: Error) => void>();
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
   readonly #notificationListeners = new Set<(method: string, params: unknown) => void>();
+  readonly #closeListeners = new Set<(error: AcpError) => void>();
   readonly #quotaListeners = new Set<(snapshot: QuotaStatusResponse) => void>();
   readonly #elicitationCompleteListeners = new Set<(notification: CompleteElicitationNotification) => void>();
   #quota: QuotaStatusResponse | null = null;
@@ -382,7 +383,26 @@ export class AcpClient {
             : "ACP transport closed",
       );
       this.#rejectAllPending(err);
+      const listeners = [...this.#closeListeners];
+      this.#closeListeners.clear();
+      for (const listener of listeners) listener(err);
     });
+  }
+
+  /** Whether the connection is gone: the transport closed or `dispose()` was called. */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  /**
+   * Calls `listener` once when the transport closes by itself (not on `dispose()`), with the reason.
+   * The client is of no use then: connect with a new one and `resumeSession()`.
+   */
+  onClose(listener: (error: AcpError) => void): () => void {
+    this.#closeListeners.add(listener);
+    return () => {
+      this.#closeListeners.delete(listener);
+    };
   }
 
   /** The agent's full `InitializeResponse`, available after `initialize()` resolves. */
@@ -1291,6 +1311,7 @@ export class AcpClient {
     this.#unsubMessage();
     this.#unsubClose?.();
     this.#updateListeners.clear();
+    this.#closeListeners.clear();
     this.#notificationListeners.clear();
     this.#quotaListeners.clear();
     this.#rejectAllPending(new AcpError(-32000, "AcpClient disposed"));
