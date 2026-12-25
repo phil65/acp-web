@@ -676,7 +676,7 @@ describe("ACP v1 compatibility transport", () => {
       onUpdate: (u) => updates.push(u),
     });
 
-    expect(turn.messageId).toBe("v1-prompt-1");
+    expect(turn.messageId).toMatch(/^v1-[0-9a-f]{8}-prompt-1$/);
     expect(turn.stopReason).toBe("end_turn");
     expect(turn.thoughts).toBe("Thinking...");
     expect(turn.text).toBe("Hello from v1!");

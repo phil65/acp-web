@@ -589,6 +589,8 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
   let nativeSystemPrompt = false;
   let antigravitySystemPrompt = false;
   let promptSeq = 0;
+  /** Of the message ids made up here: a session may go on over a new connection, which counts anew. */
+  const idPrefix = `v1-${Math.random().toString(16).slice(2, 10).padEnd(8, "0")}`;
   let closed = false;
 
   const inFlight = new Map<RequestId, InFlightRequest>();
@@ -829,7 +831,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           const messageId =
             typeof update.messageId === "string"
               ? update.messageId
-              : `v1-${kind}-${session.turnSeq}-${session.messageSeq}`;
+              : `${idPrefix}-${kind}-${session.turnSeq}-${session.messageSeq}`;
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",
@@ -1135,7 +1137,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           enqueueToClient({
             jsonrpc: "2.0",
             id: msg.id,
-            result: { messageId: `v1-prompt-${turnSeq}` },
+            result: { messageId: `${idPrefix}-prompt-${turnSeq}` },
           });
           enqueueToClient({
             jsonrpc: "2.0",

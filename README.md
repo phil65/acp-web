@@ -502,6 +502,7 @@ Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp
 `acp-turn-end`, `acp-error`, `acp-connect`, `acp-tools-unavailable`, `acp-prompt-run`,
 `acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`, and with `ghost`
 `acp-ghost-suggestion` (`{ text, source }`) and `acp-ghost-accepted` (`{ text, source, partial }`).
+`acp-connect` comes with each session that starts, also with one that replaces a lost one.
 
 **Going on with a conversation.** Keep the session's id when the chat connects, and resume it later,
 e.g. after a reload. The agent has to support `session/resume`; the replayed past fires no events:

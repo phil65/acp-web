@@ -246,6 +246,11 @@ export class AcpSessionStore {
   #generation = 0;
   /** The assistant message receiving the agent's output, `null` between turns. */
   #stream: AssistantStream | null = null;
+  /**
+   * The user messages of this connection: the id the agent gave them and theirs in `messages`. An
+   * agent that was restarted may count from the beginning, so older ones don't match any more.
+   */
+  readonly #userIds = new Map<string, string>();
   /** The session's assistant messages by id: what came earlier can still change. */
   readonly #streams = new Map<string, AssistantStream>();
   /** The running turn's `token_usage` updates added up; `null` without any (and between turns). */
@@ -339,6 +344,8 @@ export class AcpSessionStore {
           if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
         });
         offEarly();
+        // Another session's messages and tool calls: nothing there changes any more.
+        if (!resumed) this.#streams.clear();
 
         this.#setState({
           status: this.#outstanding > 0 ? "streaming" : "ready",
@@ -399,6 +406,7 @@ export class AcpSessionStore {
     client.dispose();
     for (const stream of this.#streams.values()) stream.ended = true;
     this.#stream = null;
+    this.#userIds.clear();
     this.#turnUsage = null;
     this.#agentIdle = true;
     this.#setState({ status: "error", error: err.message });
@@ -582,7 +590,9 @@ export class AcpSessionStore {
     this.#setState(
       error !== null
         ? { status: "error", error }
-        : { status: this.#client ? (this.#agentIdle ? "ready" : "streaming") : "idle" },
+        : this.#client
+          ? { status: this.#agentIdle ? "ready" : "streaming" }
+          : { status: this.#snapshot.error === null ? "idle" : "error" }, // lost right after the turn
     );
   }
 
@@ -613,10 +623,16 @@ export class AcpSessionStore {
     }));
   }
 
+  /** The user message with the id the agent gave it, if this connection inserted it. */
+  #userMessage(messageId: string): AcpUiMessage | undefined {
+    const id = this.#userIds.get(messageId);
+    return id === undefined ? undefined : this.#snapshot.messages.find((m) => m.id === id);
+  }
+
   /** The agent answered `session/prompt`: the message is in the conversation. */
   #onInserted(entry: PendingSend, messageId: string): void {
     if (!this.#sends.delete(entry.id)) return;
-    if (!this.#snapshot.messages.some((m) => m.role === "user" && m.id === messageId)) {
+    if (!this.#userMessage(messageId)) {
       this.#appendUserMessage(messageId || entry.id, entry.blocks);
     } else {
       this.#setState({ pending: this.#pendingView() });
@@ -631,7 +647,7 @@ export class AcpSessionStore {
   #onUserMessageChunk(messageId: string, content: ContentBlock): void {
     const msgs = this.#snapshot.messages;
     const matchIdx = messageId
-      ? msgs.findIndex((m) => m.role === "user" && m.id === messageId)
+      ? msgs.indexOf(this.#userMessage(messageId)!)
       : msgs.length > 0 && msgs[msgs.length - 1]!.role === "user"
         ? msgs.length - 1
         : -1;
@@ -660,7 +676,7 @@ export class AcpSessionStore {
    */
   #onUserMessage(messageId: string, content?: ContentBlock[] | null): void {
     const msgs = this.#snapshot.messages;
-    const known = msgs.find((m) => m.role === "user" && m.id === messageId);
+    const known = this.#userMessage(messageId);
     if (known) {
       if (content === undefined) return;
       const { resources, ...parts } = echoedParts(content ?? []);
@@ -677,7 +693,10 @@ export class AcpSessionStore {
   }
 
   /** Appends an inserted user message; the agent's next output starts a new assistant message. */
-  #appendUserMessage(id: string, blocks: ContentBlock[]): void {
+  #appendUserMessage(messageId: string, blocks: ContentBlock[]): void {
+    let id = messageId;
+    while (this.#snapshot.messages.some((m) => m.id === id)) id = `msg_${this.#msgSeq++}`;
+    this.#userIds.set(messageId, id);
     const userMsg: AcpUiMessage = {
       id,
       role: "user",
@@ -998,6 +1017,7 @@ export class AcpSessionStore {
     this.#connectPromise = null;
     this.#connectAttempt = null;
     this.#sends.clear(); // closing the connection drops them on the agent too
+    this.#userIds.clear();
     this.#outstanding = 0;
     this.#error = null;
     this.#stream = null;

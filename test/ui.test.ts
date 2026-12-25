@@ -754,7 +754,10 @@ describe("mountAcpChat", () => {
   test("after a lost connection the chat goes on, and says when the agent starts over", async () => {
     let drop!: () => void;
     let sessions = 0;
-    const chat = mountAcpChat(host(), {
+    const connected: (string | null)[] = [];
+    const el = host();
+    el.addEventListener("acp-connect", (e) => connected.push((e as CustomEvent).detail.snapshot.sessionId));
+    const chat = mountAcpChat(el, {
       storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
       createTransport: () => {
         const [client, agent] = createMemoryTransportPair();
@@ -783,6 +786,7 @@ describe("mountAcpChat", () => {
     await chat.send("two");
     expect(root.querySelector('[role="alert"]')!.textContent).toBe("");
     expect(root.querySelector(".notice")!.textContent).toContain("doesn't know the messages before");
+    expect(connected).toEqual(["s1", "s2"]);
     expect(Array.from(root.querySelectorAll(".msg-user")).map((m) => m.textContent)).toEqual(["one", "two"]);
     chat.destroy();
   });

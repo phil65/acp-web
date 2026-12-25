@@ -9,8 +9,12 @@ import {
 
 type Msg = { id?: number; method: string; params?: Record<string, unknown> };
 
-/** An agent without prompt delivery whose connections can be dropped. A prompt "wait" does not end. */
-function agent({ keepsSessions = true, unreachable = (): boolean => false } = {}) {
+/**
+ * An agent without prompt delivery whose connections can be dropped. A prompt "wait" does not end.
+ * With `counts` it is started anew with each connection and counts its ids from 1; with `v1` it
+ * speaks ACP v1 and has no message ids.
+ */
+function agent({ keepsSessions = true, unreachable = (): boolean => false, counts = false, v1 = false } = {}) {
   const requests: Msg[] = [];
   let connections = 0;
   let sessions = 0;
@@ -20,13 +24,17 @@ function agent({ keepsSessions = true, unreachable = (): boolean => false } = {}
     if (unreachable()) throw new Error("connection refused");
     const [client, side] = createMemoryTransportPair();
     const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+    let turns = 0;
     side.onMessage((raw) => {
       const msg = raw as unknown as Msg;
       const { id, method, params } = msg;
       const update = (u: object) =>
         send({ method: "session/update", params: { sessionId: params?.sessionId, update: u } });
       requests.push(msg);
-      if (method === "initialize")
+      if (method === "initialize" && v1) {
+        const agentCapabilities = { sessionCapabilities: { resume: {} } };
+        send({ id, result: { protocolVersion: 1, agentInfo: { name: "a", version: "1" }, agentCapabilities } });
+      } else if (method === "initialize")
         send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } } });
       if (method === "session/new") send({ id, result: { sessionId: `s${++sessions}` } });
       if (method === "session/set_config_option") send({ id, result: { configOptions: [] } });
@@ -36,6 +44,22 @@ function agent({ keepsSessions = true, unreachable = (): boolean => false } = {}
       }
       if (method !== "session/prompt") return;
       const text = (params!.prompt as { text: string }[])[0]!.text;
+      const content = { type: "text", text: `ok ${text}` };
+      if (v1) {
+        update({ sessionUpdate: "agent_message_chunk", content });
+        send({ id, result: { stopReason: "end_turn" } });
+        return;
+      }
+      if (counts) {
+        turns++;
+        send({ id, result: { messageId: `msg_${turns}` } });
+        update({ sessionUpdate: "state_update", state: "running" });
+        const call = { toolCallId: `call_${turns}`, title: text, status: "completed" };
+        update({ sessionUpdate: "tool_call_update", ...call });
+        update({ sessionUpdate: "agent_message_chunk", messageId: `a_${turns}`, content });
+        update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+        return;
+      }
       send({ id, result: { messageId: `u-${text}` } });
       update({ sessionUpdate: "state_update", state: "running" });
       update({ sessionUpdate: "agent_message_chunk", messageId: `a-${text}`, content: { type: "text", text: "ok" } });
@@ -102,6 +126,36 @@ describe("a store whose connection is lost", () => {
     await store.send("two");
     expect(store.getSnapshot()).toMatchObject({ status: "ready", error: null, sessionId: "s2" });
     expect(texts(store)).toEqual(["one", "ok", "two", "ok"]);
+  });
+
+  test("message ids that begin again hide no message", async () => {
+    for (const options of [{ v1: true }, { v1: true, keepsSessions: false }, { counts: true, keepsSessions: false }]) {
+      const a = agent(options);
+      using store = new AcpSessionStore({ createTransport: a.createTransport });
+      await store.send("one");
+      await store.send("two");
+      a.drop("restarted");
+      await store.send("three");
+      await store.send("four");
+      const { messages } = store.getSnapshot();
+      expect(messages.map((m) => m.text)).toEqual(["one", "two", "three", "four"].flatMap((t) => [t, `ok ${t}`]));
+      expect(new Set(messages.map((m) => m.id)).size).toBe(messages.length);
+      if (options.counts)
+        expect(messages.flatMap((m) => m.toolCalls.map((t) => t.title))).toEqual(["one", "two", "three", "four"]);
+    }
+  });
+
+  test("right at the end of a turn: the status is an error as well", async () => {
+    const a = agent();
+    using store = new AcpSessionStore({ createTransport: a.createTransport });
+    let ended = false;
+    store.subscribe(() => {
+      if (ended || !store.getSnapshot().messages.at(-1)?.stopReason) return;
+      ended = true;
+      queueMicrotask(() => a.drop("connection reset"));
+    });
+    await store.send("one");
+    expect(store.getSnapshot()).toMatchObject({ status: "error", error: "connection reset" });
   });
 
   test("a failed attempt to reconnect keeps the session for the next one", async () => {
