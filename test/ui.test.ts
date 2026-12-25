@@ -538,6 +538,27 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("a permission request the agent withdraws leaves the chat", async () => {
+    let answer: JsonRpcMessage | null = null;
+    let withdraw!: () => void;
+    const agent = mockAgent({}, async (send, id, ask) => {
+      withdraw = () => send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 100 } });
+      answer = await ask();
+      finish(send, id, "ok");
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    const sending = chat.send("clean up");
+    await until(() => chat.shadowRoot.querySelector(".permission"));
+    withdraw();
+    await sending;
+    expect(chat.shadowRoot.querySelector(".permission")).toBeNull();
+    expect((answer as unknown as { result: unknown }).result).toEqual({ outcome: { outcome: "cancelled" } });
+    chat.destroy();
+  });
+
   test("a new session cancels an open permission request", async () => {
     let answer: JsonRpcMessage | null = null;
     const agent = mockAgent({}, async (_send, _id, ask) => {

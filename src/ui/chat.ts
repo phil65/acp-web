@@ -1,5 +1,5 @@
 import { createByokTransport, type ByokAcpAgentOptions } from "../byok-agent.js";
-import type { CollectedToolCall } from "../client.js";
+import type { AgentRequestContext, CollectedToolCall } from "../client.js";
 import type {
   AcpTransport,
   AgentCapabilities,
@@ -139,8 +139,14 @@ export interface AcpChatOptions {
   createTransport?: (settings: AcpChatSettings) => AcpTransport | undefined;
   /** `fetch` for BYOK and remote requests (tests, proxies). */
   fetch?: FetchLike;
-  /** Answers permission requests yourself; default: the chat asks the user. */
-  onPermissionRequest?: (params: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
+  /**
+   * Answers permission requests yourself; default: the chat asks the user. `context.signal` is
+   * aborted when the agent no longer waits for the answer.
+   */
+  onPermissionRequest?: (
+    params: RequestPermissionRequest,
+    context: AgentRequestContext,
+  ) => Promise<RequestPermissionResponse>;
 
   /** Empty-state text (or put your own into the `empty` slot). */
   emptyState?: { title?: string; description?: string };
@@ -1068,7 +1074,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   // ----- permissions -----------------------------------------------------------------------
-  function askPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+  function askPermission(
+    params: RequestPermissionRequest,
+    { signal }: AgentRequestContext,
+  ): Promise<RequestPermissionResponse> {
     return new Promise((resolve) => {
       const subject = params.subject;
       let detail = "";
@@ -1110,6 +1119,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         h("div", { class: "row" }, ...buttons),
       );
       pendingPermissions.add(entry);
+      signal.addEventListener("abort", () => finish({ outcome: { outcome: "cancelled" } }));
       permissionsEl.append(entry.el);
       render();
       scrollToEnd();

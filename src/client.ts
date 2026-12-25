@@ -7,6 +7,7 @@ import {
   findModelOption,
   type AcpTransport,
   type AgentCapabilities,
+  type CancelRequestNotification,
   type ClientCapabilities,
   type CloseSessionResponse,
   type CompleteElicitationNotification,
@@ -52,6 +53,16 @@ import {
 import { isV1ModelOrModeConfigId, wrapV1CompatTransport } from "./v1-compat.js";
 import { VERSION } from "./version.js";
 
+/** Second argument of the handlers that answer an agent's request. */
+export interface AgentRequestContext {
+  /**
+   * Aborted when the question is over without an answer: the agent withdrew it
+   * (`$/cancel_request`), a v1 agent's turn was cancelled, or the connection closed. The client
+   * has answered it then (`cancelled` / `cancel`); a handler that shows a dialog closes it.
+   */
+  signal: AbortSignal;
+}
+
 export interface AcpClientOptions {
   clientInfo?: Implementation;
   capabilities?: ClientCapabilities;
@@ -63,6 +74,7 @@ export interface AcpClientOptions {
    */
   onPermissionRequest?: (
     params: RequestPermissionRequest,
+    context: AgentRequestContext,
   ) => Promise<RequestPermissionResponse> | RequestPermissionResponse;
   /**
    * Answers the agent's ACP v2 `elicitation/create` requests (structured form or URL input).
@@ -71,6 +83,7 @@ export interface AcpClientOptions {
    */
   onElicitationRequest?: (
     params: CreateElicitationRequest,
+    context: AgentRequestContext,
   ) => Promise<CreateElicitationResponse> | CreateElicitationResponse;
   /**
    * Client-side MCP servers exposed to the agent over ACP (`type: "acp"` / `mcp/message`).
@@ -311,12 +324,10 @@ export class AcpClient {
   readonly #clientInfo: Implementation;
   readonly #clientCapabilities: ClientCapabilities;
   readonly #protocolVersion: number;
-  readonly #onPermissionRequest?: (
-    params: RequestPermissionRequest,
-  ) => Promise<RequestPermissionResponse> | RequestPermissionResponse;
-  readonly #onElicitationRequest?: (
-    params: CreateElicitationRequest,
-  ) => Promise<CreateElicitationResponse> | CreateElicitationResponse;
+  readonly #onPermissionRequest?: AcpClientOptions["onPermissionRequest"];
+  readonly #onElicitationRequest?: AcpClientOptions["onElicitationRequest"];
+  /** The agent's questions the app is answering, by request id; aborted when one is withdrawn. */
+  readonly #openQuestions = new Map<string | number, AbortController>();
   readonly #mcpServersById = new Map<string, { name: string; handler: McpHandlerLike }>();
   readonly #mcpServerDefs: McpServerAcp[] = [];
 
@@ -434,6 +445,7 @@ export class AcpClient {
   }
 
   #rejectAllPending(err: Error): void {
+    for (const question of this.#openQuestions.values()) question.abort();
     for (const { reject } of this.#pending.values()) reject(err);
     this.#pending.clear();
     for (const rejectTurn of this.#activeTurnRejecters) rejectTurn(err);
@@ -524,6 +536,11 @@ export class AcpClient {
         return;
       }
 
+      if (notifMsg.method === "$/cancel_request") {
+        this.#openQuestions.get((notifMsg.params as CancelRequestNotification | undefined)?.requestId ?? "")?.abort();
+        return;
+      }
+
       // Only from an agent that advertised `quota` (it must not send it otherwise).
       if (notifMsg.method === "quota/status_update" && this.supportsQuota) {
         this.#setQuota(notifMsg.params);
@@ -585,19 +602,40 @@ export class AcpClient {
     return typeof sessionId === "string" && this.#throwawaySessions.has(sessionId);
   }
 
+  /** The app's answer to an agent's question, or `withdrawn` once it is over without one. */
+  async #ask<T>(
+    id: string | number | null,
+    withdrawn: T,
+    handler: (context: AgentRequestContext) => T | Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const { signal } = controller;
+    if (id !== null) this.#openQuestions.set(id, controller);
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        signal.addEventListener("abort", () => resolve(withdrawn), { once: true });
+        (async () => handler({ signal }))().then(resolve, reject);
+      });
+    } finally {
+      if (id !== null) this.#openQuestions.delete(id);
+    }
+  }
+
   async #handleServerRequest(req: JsonRpcRequest): Promise<unknown> {
     const params = (req.params ?? {}) as Record<string, unknown>;
     if (req.method === "session/request_permission") {
       if (this.#isThrowaway(params)) return { outcome: { outcome: "cancelled" } };
-      return await (this.#onPermissionRequest ?? rejectAllPermissions)(params as unknown as RequestPermissionRequest);
+      return await this.#ask<RequestPermissionResponse>(req.id, { outcome: { outcome: "cancelled" } }, (context) =>
+        (this.#onPermissionRequest ?? rejectAllPermissions)(params as unknown as RequestPermissionRequest, context),
+      );
     }
 
     if (req.method === "elicitation/create") {
       // Before the session exists, a question names the `session/new` request it belongs to.
       const setup = this.#pending.get(params.requestId as string | number);
       if (this.#isThrowaway(params) || setup?.throwaway) return { action: "cancel" };
-      return await (this.#onElicitationRequest ?? declineAllElicitations)(
-        params as unknown as CreateElicitationRequest,
+      return await this.#ask<CreateElicitationResponse>(req.id, { action: "cancel" }, (context) =>
+        (this.#onElicitationRequest ?? declineAllElicitations)(params as unknown as CreateElicitationRequest, context),
       );
     }
 
