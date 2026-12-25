@@ -1490,6 +1490,60 @@ describe("mountAcpChat", () => {
     });
   });
 
+  test("tool cards say when they shorten a text and show all on request; rawOutput shows without content", async () => {
+    let more!: () => void;
+    const agent = mockAgent({}, async (send, id) => {
+      const update = (u: object) =>
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
+      const text = `${"ok\n".repeat(2000)}FAILED: one test`;
+      const content = [{ type: "content", content: { type: "text", text } }];
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "t1",
+        status: "in_progress",
+        rawInput: { a: 1 },
+        content,
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "t2",
+        status: "completed",
+        rawOutput: { structuredContent: { issues: ["ACP-1"] } },
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "t3",
+        status: "completed",
+        rawOutput: { text: "same" },
+        content: [{ type: "content", content: { type: "text", text: "same" } }],
+      });
+      more = () => {
+        update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "failed" });
+        finish(send, id, "done");
+      };
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    const sending = chat.send("test it");
+    const bodies = () => Array.from(chat.shadowRoot.querySelectorAll(".tool-body"));
+    await until(() => bodies().length === 3);
+    const texts = (i: number) => Array.from(bodies()[i]!.querySelectorAll("pre")).map((p) => p.textContent);
+    expect(texts(0).map((t) => t.length)).toEqual([JSON.stringify({ a: 1 }, null, 2).length, 2000, 2000]);
+    expect(texts(0)[2]).toEndWith("FAILED: one test");
+    expect(bodies()[0]!.textContent).toContain("2,016 characters not shown");
+    expect(texts(1)[0]).toContain('"ACP-1"');
+    expect(texts(2)).toEqual(["same"]);
+
+    bodies()[0]!.querySelector("button")!.click();
+    expect(texts(0)[1]).toBe(`${"ok\n".repeat(2000)}FAILED: one test`);
+    more();
+    await sending;
+    expect(texts(0).map((t) => t.length)).toEqual([JSON.stringify({ a: 1 }, null, 2).length, 6016]);
+    chat.destroy();
+  });
+
   test("an agent without MCP over ACP gets a visible notice, an event and toolsAvailable false", async () => {
     const agent = mockAgent({}, async (send, id) => finish(send, id, "hi"));
     const el = host();

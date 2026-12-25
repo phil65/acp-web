@@ -358,6 +358,9 @@ function matchScore(query: string, ...fields: (string | null | undefined)[]): nu
   return fields.some((f) => f?.toLowerCase().includes(q)) ? 1 : -1;
 }
 
+/** Longer input and output of a tool call shows shortened at first. */
+const TOOL_TEXT_CHARS = 4000;
+
 const STATUS_ICON: Record<string, string> = { completed: "✓", failed: "✕" };
 
 const STOP_NOTES: Record<string, string> = {
@@ -1374,6 +1377,25 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
   }
 
+  /** A tool's input or output; of a long one the start and the end until someone asks for all of it. */
+  function toolText(body: HTMLElement, text: string): HTMLElement[] {
+    if (text.length <= TOOL_TEXT_CHARS || body.classList.contains("all")) return [h("pre", { text })];
+    const half = TOOL_TEXT_CHARS / 2;
+    const middle = h("div", { class: "row small muted" });
+    const rest = h("pre", { text: text.slice(-half) });
+    const showAll = () => {
+      body.classList.add("all"); // stays when the tool call is updated
+      middle.previousElementSibling?.remove();
+      middle.remove();
+      rest.textContent = text;
+    };
+    middle.append(
+      `… ${(text.length - TOOL_TEXT_CHARS).toLocaleString("en")} characters not shown …`,
+      h("button", { type: "button", text: "Show all", onclick: showAll }),
+    );
+    return [h("pre", { text: text.slice(0, half) }), middle, rest];
+  }
+
   function updateTool(view: MessageView, tc: CollectedToolCall): void {
     let tv = view.toolViews!.get(tc.toolCallId);
     if (!tv) {
@@ -1400,15 +1422,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (tc.rawInput !== undefined && tc.rawInput !== null) {
       parts.push(
         h("div", { class: "small muted", text: "Input" }),
-        h("pre", { text: JSON.stringify(tc.rawInput, null, 2).slice(0, 4000) }),
+        ...toolText(tv.body, JSON.stringify(tc.rawInput, null, 2)),
       );
     }
-    const output = tc.content
+    let output = tc.content
       .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
       .map((b) => b.text)
       .join("\n");
-    if (output)
-      parts.push(h("div", { class: "small muted", text: "Output" }), h("pre", { text: output.slice(0, 4000) }));
+    // Some results come only as `rawOutput`, e.g. an MCP tool's structured content.
+    if (!output && !tc.diffs?.length && !tc.content.some((b) => b.type === "image") && tc.rawOutput != null)
+      output = typeof tc.rawOutput === "string" ? tc.rawOutput : JSON.stringify(tc.rawOutput, null, 2);
+    if (output) parts.push(h("div", { class: "small muted", text: "Output" }), ...toolText(tv.body, output));
     tv.body.replaceChildren(...parts);
     const imgs = tc.content.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image");
     showImages(tv.gallery, tv.images, imgs, `${tc.title || "Tool"} image`);
