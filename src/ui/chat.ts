@@ -47,6 +47,7 @@ import {
   keyRequired,
   loadSettings,
   probeBridge,
+  saveChangedSettings,
   saveSettings,
   settingsReady,
   type AcpChatMode,
@@ -882,7 +883,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       model.currentValue !== settings.model
     ) {
       settings.model = model.currentValue;
-      saveSettings(storage, storageKey, settings);
+      saveChangedSettings(storage, storageKey, settings, ["model"]);
       renderConnection();
     }
   }
@@ -2179,7 +2180,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     },
     updateSettings(patch) {
       Object.assign(settings, patch);
-      saveSettings(storage, storageKey, settings);
+      saveChangedSettings(storage, storageKey, settings, Object.keys(patch) as (keyof AcpChatSettings)[]);
       disposeStore();
       syncSettingsForm();
     },
@@ -2241,7 +2242,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
             get: () => settings.ghostText,
             set: (on) => {
               settings.ghostText = on;
-              saveSettings(storage, storageKey, settings);
+              saveChangedSettings(storage, storageKey, settings, ["ghostText"]);
             },
           },
         });

@@ -293,6 +293,28 @@ describe("settings storage", () => {
     expect(form.hidden).toBe(true);
     chat.destroy();
   });
+
+  test("a second tab saves only what is changed in it", async () => {
+    const storage = memoryStorage({ k: JSON.stringify({ apiKey: "old", model: "m1" }) });
+    const saved = () => JSON.parse(storage.data.get("k")!);
+    const list = { data: ["m1", "m2", "m3"].map((id) => ({ id })) };
+    const fetch: FetchLike = async () => new NativeResponse(JSON.stringify(list), { status: 200 });
+    const open = () => mountAcpChat(host(), { storage, storageKey: "k", fetch });
+    const [first, second] = [open(), open()];
+    const pick = async (chat: AcpChat, model: string) => {
+      await chat.connect();
+      await chat.store!.setModel(model);
+    };
+    first.updateSettings({ apiKey: "new" });
+    await pick(second, "m2");
+    expect(saved()).toMatchObject({ apiKey: "new", model: "m2" });
+    // The first tab changes the provider: a model of the old one means nothing there.
+    first.updateSettings({ provider: "ollama", baseUrl: "http://localhost:11434/v1", model: "llama3.3" });
+    await pick(second, "m3");
+    expect(saved()).toMatchObject({ apiKey: "new", provider: "ollama", model: "llama3.3" });
+    first.destroy();
+    second.destroy();
+  });
 });
 
 describe("a message or connection that fails", () => {
