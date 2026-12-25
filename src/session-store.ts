@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import { callSafely } from "./callbacks.js";
 import {
   AcpClient,
   type AcpClientOptions,
@@ -625,7 +626,7 @@ export class AcpSessionStore {
   }
 
   #onSessionUpdate(u: SessionUpdate): void {
-    this.#options.onUpdate?.(u);
+    callSafely(this.#options.onUpdate, u);
     switch (u.sessionUpdate) {
       case "user_message_chunk":
         this.#onUserMessageChunk(u.messageId, u.content);
