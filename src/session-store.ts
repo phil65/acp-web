@@ -8,6 +8,7 @@ import {
   type ResumeSessionOptions,
   type ToolCallDiff,
 } from "./client.js";
+import { MessageParts } from "./message-parts.js";
 import {
   AcpError,
   REQUEST_CANCELLED,
@@ -22,10 +23,12 @@ import {
   type QuotaStatusResponse,
   type SessionConfigOption,
   type SessionUpdate,
+  type SessionUpdateNotification,
   type StopReason,
   type Usage,
   type UsageState,
 } from "./protocol.js";
+import { isToolCallStart } from "./v1-tool-calls.js";
 
 export type AcpSessionStatus = "idle" | "connecting" | "ready" | "streaming" | "error";
 
@@ -46,6 +49,7 @@ export const RESOURCE_META_KEY = "acp-web/resource";
 export interface AcpUiMessage {
   id: string;
   role: "user" | "assistant";
+  /** For an assistant: all messages of the turn, with a blank line between two. */
   text: string;
   thoughts: string;
   toolCalls: CollectedToolCall[];
@@ -130,11 +134,14 @@ interface PendingSend {
   createdAt: number;
 }
 
+const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
 interface AssistantStream {
   assistantId: string;
-  chunkedMessages: Set<string>;
-  chunkedThoughts: Set<string>;
-  images: { data: string; mimeType: string }[];
+  messages: MessageParts;
+  thoughts: MessageParts;
+  /** Its turn is over. */
+  ended: boolean;
 }
 
 function resourceMeta(block: ContentBlock): { uri?: unknown; name?: unknown } | null {
@@ -186,6 +193,35 @@ function replayedResource(content: ContentBlock, before: string): { uri: string;
   return text.endsWith(uri) ? { uri, before: text.slice(0, -uri.length) } : null;
 }
 
+/** `userParts` of a message the agent sent back, which may have its resources as text. */
+function echoedParts(blocks: readonly ContentBlock[]): ReturnType<typeof userParts> {
+  const kept: ContentBlock[] = [];
+  const uris: string[] = [];
+  for (const block of blocks) {
+    const last = kept.at(-1);
+    const replayed = replayedResource(block, last?.type === "text" ? last.text : "");
+    if (!replayed) {
+      kept.push(block);
+      continue;
+    }
+    if (last?.type === "text") kept[kept.length - 1] = { ...last, text: replayed.before };
+    uris.push(replayed.uri);
+  }
+  const parts = userParts(kept);
+  return uris.length ? { ...parts, resources: [...(parts.resources ?? []), ...uris.map((uri) => ({ uri }))] } : parts;
+}
+
+/** Whether `content` is the user's message `sent` coming back: the same text, however it is split. */
+function isEcho(content: readonly ContentBlock[], sent: readonly ContentBlock[]): boolean {
+  const squash = (text: string) => text.replace(/\s+/g, "");
+  const texts = (blocks: readonly ContentBlock[]) =>
+    squash(blocks.map((block) => (block.type === "text" ? block.text : "")).join(""));
+  return (
+    content.length > 0 &&
+    (texts(content) === texts(sent) || squash(echoedParts(content).text) === squash(userParts(sent).text))
+  );
+}
+
 function collectToolImages(toolCalls: readonly CollectedToolCall[]): { data: string; mimeType: string }[] {
   const out: { data: string; mimeType: string }[] = [];
   for (const tc of toolCalls) {
@@ -222,10 +258,16 @@ export class AcpSessionStore {
   #generation = 0;
   /** The assistant message receiving the agent's output, `null` between turns. */
   #stream: AssistantStream | null = null;
+  /** The session's assistant messages by id: what came earlier can still change. */
+  readonly #streams = new Map<string, AssistantStream>();
+  /** The content of the messages sent here, by the id the agent gave them. */
+  readonly #sent = new Map<string, ContentBlock[]>();
   /** The running turn's `token_usage` updates added up; `null` without any (and between turns). */
   #turnUsage: Usage | null = null;
   /** No turn runs (the last `state_update` was `idle`, or none came yet). */
   #agentIdle = true;
+  /** The agent said right behind `session/new` that it works, but has shown nothing yet. */
+  #earlyRun = false;
 
   #snapshot: AcpSessionSnapshot = {
     status: "idle",
@@ -292,20 +334,20 @@ export class AcpSessionStore {
           if (this.#client === client) this.#setState({ quota });
         });
 
-        // Commands an agent announces right after `session/new`, before the store listens.
-        let earlyCommands: AvailableCommand[] | undefined;
-        const offEarly = client.onUpdate((n) => {
-          if (n.update.sessionUpdate === "available_commands_update") earlyCommands = n.update.availableCommands;
-        });
+        // Updates an agent sends right behind its `session/new` answer: they arrive before the
+        // answer is handled here, so they wait until the session is known.
+        const early: SessionUpdateNotification[] = [];
+        const offEarly = client.onUpdate((n) => early.push(n));
         const initRes = await client.initialize();
         // Quota belongs to the connection, not the session: asked for at once, never awaited (a
         // failure only means the quota is unknown).
         if (client.supportsQuota) client.quotaStatus().catch(() => {});
-        const sessRes = await client.newSession(this.#options.sessionParams).finally(offEarly);
+        const sessRes = await client.newSession(this.#options.sessionParams);
         if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         client.onUpdate((n) => {
           if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
         });
+        offEarly();
 
         this.#setState({
           status: this.#outstanding > 0 ? "streaming" : "ready",
@@ -314,9 +356,16 @@ export class AcpSessionStore {
           agentCapabilities: initRes.capabilities ?? null,
           promptDelivery: client.promptDelivery,
           configOptions: sessRes.configOptions ?? [],
-          availableCommands: earlyCommands ?? sessRes.availableCommands ?? [],
+          availableCommands: sessRes.availableCommands ?? [],
           error: null,
         });
+        // Initial options that were set one by one came after the early updates: they stay.
+        const optionsSet = !client.supportsSessionOptions && this.#options.sessionParams?.configOptions?.length;
+        for (const { sessionId, update } of early) {
+          if (sessionId !== sessRes.sessionId) continue;
+          if (update.sessionUpdate === "config_option_update" && optionsSet) continue;
+          this.#onSessionUpdate(update);
+        }
         return sessRes.sessionId;
       } catch (err) {
         // After `reset()` / `dispose()` the failure belongs to a client that is already gone.
@@ -548,6 +597,7 @@ export class AcpSessionStore {
     } else {
       this.#setState({ pending: this.#pendingView() });
     }
+    if (messageId) this.#sent.set(messageId, entry.blocks);
   }
 
   /**
@@ -582,13 +632,31 @@ export class AcpSessionStore {
 
   /**
    * A `user_message` update: the agent inserted a message, possibly before answering its
-   * `session/prompt` (or one from another client of the same session).
+   * `session/prompt` (or one from another client of the same session). For a message that is
+   * there already, `content` is its new content.
    */
-  #onUserMessage(messageId: string, content: ContentBlock[]): void {
-    if (this.#snapshot.messages.some((m) => m.role === "user" && m.id === messageId)) return;
+  #onUserMessage(messageId: string, content?: ContentBlock[] | null): void {
+    const msgs = this.#snapshot.messages;
+    const known = msgs.find((m) => m.role === "user" && m.id === messageId);
+    if (known) {
+      if (content === undefined) return;
+      const sent = this.#sent.get(messageId);
+      const echoed = echoedParts(content ?? []);
+      // An echo may lack the images, and have the resources as text.
+      const own = sent && isEcho(content ?? [], sent) ? userParts(sent) : null;
+      const { resources, ...parts } = own
+        ? { ...own, images: echoed.images.length ? echoed.images : own.images }
+        : echoed;
+      const { resources: before, ...rest } = known;
+      // The agent may send a resource back without the name that only this page knew.
+      const named = resources?.map((r) => (r.name ? r : { ...before?.find((b) => b.uri === r.uri), ...r }));
+      const updated: AcpUiMessage = { ...rest, ...parts, ...(named ? { resources: named } : {}) };
+      this.#setState({ messages: msgs.map((m) => (m === known ? updated : m)) });
+      return;
+    }
     // Which pending send this is only shows with its response (`#onInserted`, matched by
     // request): until then it stays in `pending` too, usually for a moment.
-    this.#appendUserMessage(messageId, content);
+    this.#appendUserMessage(messageId, content ?? []);
   }
 
   /** Appends an inserted user message; the agent's next output starts a new assistant message. */
@@ -608,21 +676,94 @@ export class AcpSessionStore {
     this.#stream = null;
   }
 
-  #startAssistantMessage(): string {
+  #startAssistantMessage(): AssistantStream {
+    if (this.#earlyRun) this.#onRunning();
     const id = `msg_${this.#msgSeq++}`;
-    this.#stream = { assistantId: id, chunkedMessages: new Set(), chunkedThoughts: new Set(), images: [] };
+    const stream = { assistantId: id, messages: new MessageParts(), thoughts: new MessageParts(), ended: false };
+    this.#stream = stream;
+    this.#streams.set(id, stream);
     this.#setState({
       messages: [
         ...this.#snapshot.messages,
         { id, role: "assistant", text: "", thoughts: "", toolCalls: [], images: [], createdAt: Date.now() },
       ],
     });
-    return id;
+    return stream;
   }
 
-  #patchAssistant(updater: (cur: AcpUiMessage) => AcpUiMessage): void {
-    const id = this.#stream?.assistantId ?? this.#startAssistantMessage();
+  #patchAssistant(updater: (cur: AcpUiMessage) => AcpUiMessage, stream = this.#currentStream()): void {
+    const id = stream.assistantId;
     this.#setState({ messages: this.#snapshot.messages.map((m) => (m.id === id ? updater(m) : m)) });
+  }
+
+  /** Shows what the assistant message's parts say now; `images` when those may have changed. */
+  #showParts(stream: AssistantStream, images: boolean): void {
+    this.#patchAssistant(
+      (m) => ({
+        ...m,
+        text: stream.messages.text,
+        thoughts: stream.thoughts.text,
+        ...(images ? { images: [...stream.messages.images, ...collectToolImages(m.toolCalls)] } : {}),
+      }),
+      stream,
+    );
+  }
+
+  /** The assistant message a message or thought of the agent is in, if it came before. */
+  #streamWith(kind: "messages" | "thoughts", messageId: string): AssistantStream | undefined {
+    if (this.#stream?.[kind].has(messageId)) return this.#stream;
+    return [...this.#streams.values()].reverse().find((stream) => stream[kind].has(messageId));
+  }
+
+  /**
+   * The assistant message to put a tool call update in. Ids are unique in a session, so the call may
+   * be in an earlier message: it goes on in the background after its turn, or a message was
+   * steered in while it ran. `starts`: the agent said that it is a new call, so an earlier message
+   * has another one that had the same id.
+   */
+  #streamForTool(toolCallId: string, status?: string | null, starts = false): AssistantStream {
+    const { messages } = this.#snapshot;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const call = messages[i]!.toolCalls.find((t) => t.toolCallId === toolCallId);
+      const stream = call && this.#streams.get(messages[i]!.id);
+      if (!stream) continue;
+      // An agent that does not keep to that and uses the id of a finished call again: a new call.
+      const again = stream.ended && FINISHED.has(call.status) && (status === "pending" || status === "in_progress");
+      return again || (starts && stream !== this.#stream) ? this.#currentStream() : stream;
+    }
+    return this.#currentStream();
+  }
+
+  /** A chunk goes on with its message, also behind a steered one, but not with one of an earlier turn. */
+  #onAgentChunk(kind: "messages" | "thoughts", messageId: string, content: ContentBlock): void {
+    let stream = this.#streamWith(kind, messageId);
+    if (!stream || stream.ended) stream = this.#currentStream();
+    stream[kind].append(messageId, content);
+    this.#showParts(stream, content.type === "image");
+  }
+
+  /**
+   * A full message replaces what came for its id, also after its turn. Without `content` it changes
+   * nothing. While a later turn runs it is a message of that one: agents may count their messages
+   * anew in each turn (or send no ids), and an answer must not replace an earlier one.
+   */
+  #onAgentMessage(kind: "messages" | "thoughts", messageId: string, content?: ContentBlock[] | null): void {
+    let known = this.#streamWith(kind, messageId);
+    if (known?.ended && (!messageId || !this.#agentIdle)) known = undefined;
+    if (content === undefined || (!known && !content?.length)) return;
+    const stream = known ?? this.#currentStream();
+    stream[kind].replace(messageId, content);
+    this.#showParts(stream, true);
+  }
+
+  /** The agent works on a turn. */
+  #onRunning(): void {
+    this.#earlyRun = false;
+    if (this.#agentIdle) {
+      this.#agentIdle = false;
+      this.#turnUsage = null;
+    }
+    if (this.#snapshot.status === "ready") this.#setState({ status: "streaming" });
   }
 
   #onSessionUpdate(u: SessionUpdate): void {
@@ -632,65 +773,22 @@ export class AcpSessionStore {
         this.#onUserMessageChunk(u.messageId, u.content);
         break;
       case "user_message":
-        this.#onUserMessage(u.messageId, u.content ?? []);
+        this.#onUserMessage(u.messageId, u.content);
         break;
-      case "agent_message_chunk": {
-        const stream = this.#currentStream();
-        stream.chunkedMessages.add(u.messageId);
-        if (u.content.type === "text") {
-          const chunk = u.content.text;
-          this.#patchAssistant((m) => ({ ...m, text: m.text + chunk }));
-        } else if (u.content.type === "image") {
-          stream.images.push({ data: u.content.data, mimeType: u.content.mimeType });
-          this.#patchAssistant((m) => ({
-            ...m,
-            images: [...stream.images, ...collectToolImages(m.toolCalls)],
-          }));
-        }
+      case "agent_message_chunk":
+        this.#onAgentChunk("messages", u.messageId, u.content);
         break;
-      }
-      case "agent_message": {
-        const stream = this.#currentStream();
-        if (!stream.chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
-          let addedText = "";
-          let addedImg = false;
-          for (const block of u.content) {
-            if (block.type === "text") addedText += block.text;
-            else if (block.type === "image") {
-              stream.images.push({ data: block.data, mimeType: block.mimeType });
-              addedImg = true;
-            }
-          }
-          if (addedText || addedImg) {
-            this.#patchAssistant((m) => ({
-              ...m,
-              text: m.text + addedText,
-              images: addedImg ? [...stream.images, ...collectToolImages(m.toolCalls)] : m.images,
-            }));
-          }
-        }
+      case "agent_message":
+        this.#onAgentMessage("messages", u.messageId, u.content);
         break;
-      }
       case "agent_thought_chunk":
-        this.#currentStream().chunkedThoughts.add(u.messageId);
-        if (u.content.type === "text") {
-          const chunk = u.content.text;
-          this.#patchAssistant((m) => ({ ...m, thoughts: m.thoughts + chunk }));
-        }
+        this.#onAgentChunk("thoughts", u.messageId, u.content);
         break;
       case "agent_thought":
-        if (!this.#currentStream().chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
-          const addedThought = u.content
-            .filter((b): b is { type: "text"; text: string } => b.type === "text")
-            .map((b) => b.text)
-            .join("");
-          if (addedThought) {
-            this.#patchAssistant((m) => ({ ...m, thoughts: m.thoughts + addedThought }));
-          }
-        }
+        this.#onAgentMessage("thoughts", u.messageId, u.content);
         break;
       case "tool_call_update": {
-        const stream = this.#currentStream();
+        const stream = this.#streamForTool(u.toolCallId, u.status, isToolCallStart(u));
         this.#patchAssistant((m) => {
           const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
           const updatedTools = [...m.toolCalls];
@@ -740,9 +838,9 @@ export class AcpSessionStore {
           return {
             ...m,
             toolCalls: updatedTools,
-            images: [...stream.images, ...collectToolImages(updatedTools)],
+            images: [...stream.messages.images, ...collectToolImages(updatedTools)],
           };
-        });
+        }, stream);
         break;
       }
       case "tool_call_content_chunk":
@@ -764,9 +862,9 @@ export class AcpSessionStore {
               });
             }
             return { ...m, toolCalls: updatedTools };
-          });
+          }, this.#streamForTool(u.toolCallId));
         } else if (u.content.type === "content") {
-          const stream = this.#currentStream();
+          const stream = this.#streamForTool(u.toolCallId);
           const block = u.content.content;
           this.#patchAssistant((m) => {
             const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
@@ -785,9 +883,9 @@ export class AcpSessionStore {
             return {
               ...m,
               toolCalls: updatedTools,
-              images: [...stream.images, ...collectToolImages(updatedTools)],
+              images: [...stream.messages.images, ...collectToolImages(updatedTools)],
             };
-          });
+          }, stream);
         }
         break;
       case "config_option_update":
@@ -808,9 +906,16 @@ export class AcpSessionStore {
           // The turn's `token_usage` updates are its usage; the idle state's `usage` only
           // from an agent that sent none (one in transition sends both, for the same tokens).
           const usage = this.#turnUsage ?? u.usage;
-          if (this.#stream) {
+          // A message steered in last may have got no output of its own: the turn ends with the
+          // assistant message before it.
+          let last = this.#stream;
+          for (const stream of this.#streams.values()) {
+            if (!this.#stream && !stream.ended) last = stream;
+            stream.ended = true;
+          }
+          if (last) {
             const stopReason = u.stopReason ?? "end_turn";
-            this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }));
+            this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }), last);
           }
           const nextStatus =
             this.#outstanding === 0 && this.#snapshot.status === "streaming" ? ("ready" as const) : undefined;
@@ -824,22 +929,20 @@ export class AcpSessionStore {
           this.#stream = null;
           this.#turnUsage = null;
           this.#agentIdle = true;
+          this.#earlyRun = false;
         } else {
-          if (this.#agentIdle) {
-            this.#agentIdle = false;
-            this.#turnUsage = null;
-          }
-          if (this.#snapshot.status === "ready") {
-            this.#setState({ status: "streaming" });
-          }
+          // Nobody asked for a turn right behind `session/new`: it must not block `send()` before
+          // it shows something, its end may never come.
+          this.#earlyRun =
+            this.#connectPromise !== null && this.#snapshot.sessionId !== null && !this.#snapshot.messages.length;
+          if (!this.#earlyRun) this.#onRunning();
         }
         break;
     }
   }
 
   #currentStream(): AssistantStream {
-    if (!this.#stream) this.#startAssistantMessage();
-    return this.#stream!;
+    return this.#stream ?? this.#startAssistantMessage();
   }
 
   /**
@@ -896,6 +999,9 @@ export class AcpSessionStore {
     this.#outstanding = 0;
     this.#error = null;
     this.#stream = null;
+    this.#streams.clear();
+    this.#sent.clear();
+    this.#earlyRun = false;
     this.#turnUsage = null;
     this.#agentIdle = true;
     if (this.#client) {
