@@ -234,7 +234,10 @@ export interface AcpChat {
    */
   readonly toolsAvailable: boolean | null;
   readonly isOpen: boolean;
-  /** Sends a message (connects first when needed). */
+  /**
+   * Sends a message (connects first when needed). One that could not be sent shows as the chat's error
+   * (`acp-error`); only what the user wrote goes back into the input.
+   */
   send(text: string): Promise<void>;
   /** Stops the running turn. */
   cancel(): Promise<void>;
@@ -619,7 +622,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         class: "chip",
         text: s.label,
         title: s.prompt,
-        onclick: () => void chat.send(s.prompt),
+        onclick: () => void submit(s.prompt),
       }),
     ),
   );
@@ -1481,24 +1484,57 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     };
   }
 
-  async function send(text: string): Promise<void> {
+  async function send(text: string): Promise<boolean> {
     const raw = text.trim();
-    await sendContent(raw ? [{ type: "text", text: raw }] : []);
+    return sendContent(raw ? [{ type: "text", text: raw }] : []);
   }
 
-  /** Sends a message: `content` plus the attachments, page context and attached resources. */
-  async function sendContent(content: ContentBlock[]): Promise<void> {
-    if (destroyed) return;
+  /** Sends what the user wrote; a message that could not be sent goes back into the composer. */
+  async function submit(text: string): Promise<void> {
+    if (!(await send(text))) putBack(text);
+  }
+
+  /** Behind what is in the input by now, so typing on is not disturbed. */
+  function putBack(text: string): void {
+    if (destroyed || !text.trim()) return;
+    const { value, selectionStart, selectionEnd } = input;
+    if (!value.trim()) input.value = text;
+    else {
+      input.value = `${value.trimEnd()}\n\n${text}`;
+      input.setSelectionRange(selectionStart, selectionEnd);
+    }
+    autosize();
+  }
+
+  /**
+   * Sends a message: `content` plus the attachments, page context and attached resources. `false`
+   * when the agent did not get it: attachments and resources are back in the composer then.
+   */
+  async function sendContent(content: ContentBlock[]): Promise<boolean> {
+    if (destroyed) return true;
     const picked = attached.splice(0);
     renderAttached();
-    if (content.length === 0 && picked.length === 0) return;
+    if (content.length === 0 && picked.length === 0) return true;
+    const boxes = attachBoxes.filter(({ box }) => box.checked);
+    if (!(await undelivered(content, picked, boxes))) return true;
+    for (const { box } of boxes) box.checked = true;
+    for (const r of picked) if (!attached.some((a) => a.uri === r.uri)) attached.push(r);
+    renderAttached();
+    return false;
+  }
+
+  /** Sends the message and says whether it failed; not when it was withdrawn or its conversation is gone. */
+  async function undelivered(
+    content: ContentBlock[],
+    picked: readonly PageResource[],
+    boxes: typeof attachBoxes,
+  ): Promise<boolean> {
     if (settingsOpen && ready()) {
       settingsOpen = false;
       syncSettingsForm();
     }
     const images: string[] = [];
-    for (const { attachment, box } of attachBoxes) {
-      if (!box.checked) continue;
+    for (const { attachment, box } of boxes) {
       box.checked = false;
       try {
         const url = await attachment.capture();
@@ -1542,7 +1578,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const imageBlocks: ContentBlock[] = images.map((url) => ({ type: "image", ...dataUrlImage(url)! }));
     if (head.length === 0 && outgoing.length === 0 && imageBlocks.length === 0) {
       render();
-      return;
+      return false;
     }
 
     localError = null;
@@ -1566,7 +1602,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (resuming) {
       if (!(await resuming)) {
         if (preparing === shown) preparing = null;
-        return;
+        return false;
       }
       // Failing has cleared the chat; the message is still to be sent.
       preparing = shown;
@@ -1581,8 +1617,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         preparing = null;
         localError = errorText(err);
         render();
+        return true;
       }
-      return;
+      return false;
     }
     if (outgoing.length > 0) {
       // Whether resources go embedded depends on the agent's capabilities: connect first.
@@ -1592,9 +1629,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         // the store shows the error
         if (gen === generation && preparing === shown) preparing = null;
         render();
-        return;
+        return gen === generation;
       }
-      if (gen !== generation || s !== store) return;
+      if (gen !== generation || s !== store) return false;
     }
     const caps = s.getSnapshot().agentCapabilities;
     const blocks = [...head, ...outgoing.map((r) => resourceBlock(r, caps)), ...imageBlocks];
@@ -1602,7 +1639,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const sending = s.send(blocks);
     render();
     scrollToEnd();
-    await sending;
+    return !(await sending) && gen === generation && s.getSnapshot().error !== null;
   }
 
   // ----- prompts and resources -------------------------------------------------------------
@@ -1842,26 +1879,28 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (argsRunBtn.disabled) return;
     closeArgs();
     input.focus();
-    void runPrompt(state.prompt, args, state.extra);
+    void runPrompt(state.prompt, args, state.extra).then((sent) => {
+      if (!sent && !destroyed && !argsState) openArgs(state.prompt, args, state.extra);
+    });
   }
 
   /** Fills in a page prompt and sends it (with `extra` text the user typed after it). */
-  async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<void> {
+  async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<boolean> {
     let content: ContentBlock[];
     try {
       content = await renderPagePrompt(prompt, args);
     } catch (err) {
       localError = `Prompt /${prompt.name} failed: ${errorText(err)}`;
       render();
-      return;
+      return false;
     }
     if (extra) content = [...content, { type: "text", text: extra }];
     emit("acp-prompt-run", { name: prompt.name, arguments: args, content });
-    await sendContent(content);
+    return sendContent(content);
   }
 
   /** Runs a typed page prompt, or asks for its arguments first; `false` when it must wait. */
-  function startPrompt(prompt: PagePrompt, rest: string): boolean {
+  function startPrompt(prompt: PagePrompt, rest: string, typed: string): boolean {
     const declared = prompt.arguments ?? [];
     const values: Record<string, string> = {};
     let extra = "";
@@ -1872,7 +1911,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       return true;
     }
     if (sendBtn.disabled) return false;
-    void runPrompt(prompt, values, extra);
+    void runPrompt(prompt, values, extra).then((sent) => sent || putBack(typed));
     return true;
   }
 
@@ -1942,7 +1981,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const text = input.value;
     const typed = typedPrompt(text);
     if (typed) {
-      if (startPrompt(typed.prompt, typed.rest)) {
+      if (startPrompt(typed.prompt, typed.rest, text)) {
         input.value = "";
         autosize();
       }
@@ -1951,7 +1990,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (sendBtn.disabled) return;
     input.value = "";
     autosize();
-    void send(text);
+    void submit(text);
   });
   const autosize = () => {
     input.style.height = "auto";
@@ -2034,7 +2073,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     get isOpen() {
       return isOpen;
     },
-    send,
+    async send(text) {
+      await send(text);
+    },
     async cancel() {
       await store?.cancel();
     },

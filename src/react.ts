@@ -19,8 +19,11 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
   connect: () => Promise<string>;
   /** Connects and resumes an existing ACP session (`session/resume`), folding replayed updates. */
   resume: (sessionId: string, options?: AcpResumeOptions) => Promise<string>;
-  /** See `AcpSessionStore.send()`: pass `{ delivery: "steer" | "queue" }` while streaming. */
-  send: (content: string | ContentBlock[], options?: AcpSendOptions) => Promise<void>;
+  /**
+   * See `AcpSessionStore.send()`: pass `{ delivery: "steer" | "queue" }` while streaming. Resolves with
+   * `false` when the agent did not take the message, so the UI can keep its text.
+   */
+  send: (content: string | ContentBlock[], options?: AcpSendOptions) => Promise<boolean>;
   /** Withdraws a pending message by its `pending[].id` (no effect once inserted). */
   withdraw: (pendingId: string) => void;
   /** Cancels the running turn; pending messages stay and go next. */

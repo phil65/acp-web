@@ -118,6 +118,20 @@ describe("a store whose connection is lost", () => {
     expect(texts(store)).toEqual(["wait", "ok", "two", "ok"]);
   });
 
+  test("send() says whether the agent took the message, and none is left waiting", async () => {
+    let down = true;
+    const a = agent({ unreachable: () => down });
+    using store = new AcpSessionStore({ createTransport: a.createTransport });
+    expect(await store.send("one")).toBe(false);
+    expect(store.getSnapshot()).toMatchObject({ status: "error", pending: [], messages: [] });
+    down = false;
+    expect(await store.send("two")).toBe(true);
+    const turn = store.send("wait");
+    while (texts(store).length < 4) await new Promise((r) => setTimeout(r, 0));
+    a.drop("connection reset");
+    expect(await turn).toBe(true); // it was taken: sending it again would ask twice
+  });
+
   test("an agent without the session any more gets a new one", async () => {
     const a = agent({ keepsSessions: false });
     using store = new AcpSessionStore({ createTransport: a.createTransport });

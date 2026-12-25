@@ -359,6 +359,8 @@ When the connection is lost, `status` is `"error"` with the reason in `error`, a
 The next `send()` (or `connect()`) calls `createTransport` again and goes on with the session
 (`session/resume`). An agent that no longer has it gets a new one: `sessionId` changes, and the agent
 does not know the earlier messages. `AcpClient` reports the loss with `onClose(listener)` and `closed`.
+`send()` resolves with `false` when the agent did not take the message. It is then neither in
+`messages` nor in `pending`, so put its text back into your input.
 
 ### 6. Steer and Queue: Messages Sent While the Agent Works
 

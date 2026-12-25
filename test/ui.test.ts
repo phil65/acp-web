@@ -1,7 +1,8 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import type { FetchLike, JsonRpcMessage } from "../src/index.js";
+import type { AcpTransport, FetchLike, JsonRpcMessage } from "../src/index.js";
+import type { AcpChat } from "../src/ui/index.js";
 
 // happy-dom replaces fetch, Response, WebSocket, …: keep Bun's for the mocked network.
 const NativeResponse = Response;
@@ -74,6 +75,8 @@ function host(): HTMLElement {
   document.body.append(el);
   return el;
 }
+
+const composerInput = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector("textarea")!;
 
 /** Every element in a subtree, for safety checks. */
 function allElements(root: ParentNode): Element[] {
@@ -288,6 +291,149 @@ describe("settings storage", () => {
     expect(saved.apiKey).toBe("sk-or-test");
     expect(saved.provider).toBe("openrouter");
     expect(form.hidden).toBe(true);
+    chat.destroy();
+  });
+});
+
+describe("a message that could not be sent", () => {
+  type Agent = { refuse: string | null; prompts: string[]; drop(): void; connect(): AcpTransport };
+  /** An agent that takes a prompt, or answers it with the error `refuse`; `queue` leaves later ones waiting. */
+  function agentThat({ queue = false } = {}): Agent {
+    const agent: Agent = {
+      refuse: null,
+      prompts: [],
+      drop: () => {},
+      connect() {
+        const [client, side] = createMemoryTransportPair();
+        const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        side.onMessage((raw) => {
+          const { id, method, params } = raw as unknown as { id: number; method: string; params: { prompt: object[] } };
+          const prompt = { embeddedContext: {}, ...(queue ? { delivery: { queue: {} } } : {}) };
+          if (method === "initialize")
+            send({
+              id,
+              result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: { prompt } } },
+            });
+          if (method === "session/new") send({ id, result: { sessionId: "s" } });
+          if (method !== "session/prompt") return;
+          if (agent.refuse) return send({ id, error: { code: -32000, message: agent.refuse } });
+          agent.prompts.push(params.prompt.map((b) => (b as { text?: string; type: string }).text ?? "+").join("|"));
+          if (queue && agent.prompts.length > 1) return;
+          send({ id, result: { messageId: `u${id}` } });
+          const update = { sessionUpdate: "state_update", state: queue ? "running" : "idle", stopReason: "end_turn" };
+          send({ method: "session/update", params: { sessionId: "s", update } });
+        });
+        agent.drop = () => side.close();
+        return client;
+      },
+    };
+    return agent;
+  }
+  const mount = (createTransport: () => AcpTransport, options: object = {}) =>
+    mountAcpChat(host(), {
+      createTransport,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+      ...options,
+    });
+  const write = (chat: AcpChat, text: string) => {
+    const input = composerInput(chat);
+    input.value = text;
+    chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+    return input;
+  };
+  const errorOf = (chat: AcpChat) => chat.shadowRoot.querySelector(".error")!.textContent;
+
+  test("without an API key it goes back into the input, with its screenshot", async () => {
+    const attachments = [{ label: "View", capture: () => "data:image/png;base64,AAAA" }];
+    const chat = mountAcpChat(host(), { storage: null, attachments });
+    const box = chat.shadowRoot.querySelector<HTMLInputElement>(".attach input")!;
+    box.checked = true;
+    const input = write(chat, "a long message");
+    expect(input.value).toBe("");
+    await until(() => input.value);
+    expect([input.value, box.checked]).toEqual(["a long message", true]);
+    expect(errorOf(chat)).toContain("API key");
+    chat.destroy();
+  });
+
+  test("refused by the agent: text and resources go back, and can be sent again", async () => {
+    const agent = agentThat();
+    agent.refuse = "Rate limit";
+    const chat = mount(agent.connect, { resources: [{ uri: "p://r", name: "R", read: () => "r" }] });
+    const input = composerInput(chat);
+    input.value = "@R";
+    input.setSelectionRange(2, 2);
+    input.dispatchEvent(new Event("input"));
+    chat.shadowRoot.querySelector<HTMLElement>(".menu-item")!.click();
+    write(chat, "first");
+    // What the user types on with meanwhile stays where it is.
+    input.value = "typing on";
+    input.setSelectionRange(3, 3);
+    await until(() => input.value !== "typing on");
+    expect([input.value, input.selectionStart]).toEqual(["typing on\n\nfirst", 3]);
+    expect(chat.shadowRoot.querySelectorAll(".res-chips .res-chip")).toHaveLength(1);
+    agent.refuse = null;
+    write(chat, "first");
+    await until(() => agent.prompts.length);
+    expect(agent.prompts).toEqual(["first|+"]);
+    expect([input.value, errorOf(chat)]).toEqual(["", ""]);
+    chat.destroy();
+  });
+
+  test("the connection fails: it is not shown as waiting any more", async () => {
+    const chat = mount(() => {
+      throw new Error("bridge down");
+    });
+    const input = write(chat, "first");
+    await until(() => input.value);
+    expect(input.value).toBe("first");
+    expect(chat.store!.getSnapshot().pending).toEqual([]);
+    expect(chat.shadowRoot.querySelector(".msg-user")).toBeNull();
+    // Text an app sends is not the user's: it stays out of the input.
+    input.value = "";
+    await chat.send("from the page");
+    expect(input.value).toBe("");
+    chat.destroy();
+  });
+
+  test("a queued one goes back when the connection is lost, but not with a new conversation", async () => {
+    for (const lose of [true, false]) {
+      const agent = agentThat({ queue: true });
+      const chat = mount(agent.connect);
+      const input = write(chat, "one");
+      await until(() => chat.store?.getSnapshot().messages.length);
+      write(chat, "two");
+      await until(() => agent.prompts.length === 2);
+      if (lose) agent.drop();
+      else chat.newSession();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(input.value).toBe(lose ? "two" : "");
+      chat.destroy();
+    }
+  });
+
+  test("a page prompt goes back as it was typed, or into its form", async () => {
+    const agent = agentThat();
+    agent.refuse = "no";
+    const args = ["a", "b"].map((name) => ({ name, required: true }));
+    const prompts = [
+      { name: "hello", template: "Hello!" },
+      { name: "form", arguments: args, template: "{a} {b}" },
+    ];
+    const chat = mount(agent.connect, { prompts });
+    const input = write(chat, "/hello and more");
+    expect(input.value).toBe("");
+    await until(() => input.value);
+    expect(input.value).toBe("/hello and more");
+    write(chat, "/form");
+    const fields = () => Array.from(chat.shadowRoot.querySelectorAll<HTMLInputElement>(".prompt-args input"));
+    fields().forEach((el, i) => (el.value = `v${i}`));
+    chat.shadowRoot.querySelector<HTMLElement>(".prompt-args button.primary")!.click();
+    expect(fields()).toEqual([]);
+    await until(() => fields().length);
+    expect(fields().map((el) => el.value)).toEqual(["v0", "v1"]);
     chat.destroy();
   });
 });
@@ -1300,7 +1446,6 @@ describe("prompts and resources", () => {
     return { transport: client, prompts };
   }
 
-  const composerInput = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector("textarea")!;
   const menuItems = (chat: { shadowRoot: ShadowRoot }) =>
     Array.from(chat.shadowRoot.querySelectorAll(".menu:not([hidden]) .menu-item")).map(
       (el) => el.querySelector(".menu-name")!.textContent,
