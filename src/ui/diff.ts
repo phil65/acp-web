@@ -45,6 +45,42 @@ function languageOf(path: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+const ESCAPES: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+
+/** A path as git writes it: quoted, with C escapes (UTF-8 bytes in octal), when it is unusual. */
+function unquote(path: string): string {
+  if (!/^".*"$/.test(path)) return path;
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (const [, octal, escaped, plain] of path.slice(1, -1).matchAll(/\\([0-7]{3})|\\(.)|([^\\]+)/g)) {
+    if (octal) bytes.push(parseInt(octal, 8));
+    else bytes.push(...encoder.encode(escaped ? (ESCAPES[escaped] ?? escaped) : plain));
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+/** The path of a `---` or `+++` line, without git's `a/` or `b/`. */
+function headerPath(line: string, prefix: RegExp): string {
+  return unquote(line.slice(4).replace(/\t.*$/, "")).replace(prefix, "");
+}
+
+/**
+ * The new path of a `diff --git` line, with git's `a/` and `b/` or, as ACP asks for, without.
+ * "" when spaces make it ambiguous (two different paths): the lines after it name them.
+ */
+function gitHeaderPath(line: string): string {
+  const paths = line.slice("diff --git ".length);
+  const quoted = /^("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$/.exec(paths);
+  if (quoted) {
+    const [from, to] = [unquote(quoted[1]!), unquote(quoted[2]!)];
+    return from.startsWith("a/") && to.startsWith("b/") ? to.slice(2) : to;
+  }
+  const prefixed = /^a\/(.+) b\/(.+)$/.exec(paths);
+  if (prefixed) return prefixed[2]!;
+  const middle = (paths.length - 1) / 2;
+  return paths[middle] === " " && paths.slice(0, middle) === paths.slice(middle + 1) ? paths.slice(0, middle) : "";
+}
+
 interface PatchFile {
   path: string;
   lines: string[];
@@ -81,9 +117,8 @@ function splitPatch(patch: string): PatchFile[] {
       }
       continue;
     }
-    const git = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
-    if (git) {
-      start(git[2]!);
+    if (line.startsWith("diff --git ")) {
+      start(gitHeaderPath(line));
       continue;
     }
     const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
@@ -96,20 +131,21 @@ function splitPatch(patch: string): PatchFile[] {
     if (line.startsWith("--- ")) {
       const file: PatchFile =
         current && !(current as PatchFile).lines.some((l) => l.startsWith("@@")) ? current : start("");
-      const from = line.slice(4).replace(/^a\//, "").replace(/\t.*$/, "");
+      const from = headerPath(line, /^a\//);
       if (!file.path && from !== "/dev/null") file.path = from;
       continue;
     }
     if (line.startsWith("+++ ")) {
-      const to = line.slice(4).replace(/^b\//, "").replace(/\t.*$/, "");
+      const to = headerPath(line, /^b\//);
       if (current && to !== "/dev/null") (current as PatchFile).path = to;
       continue;
     }
-    if (
-      /^(index |new file mode|deleted file mode|old mode|new mode|similarity index|rename from|rename to|copy from|copy to)/.test(
-        line,
-      )
-    )
+    const target = /^(?:rename|copy) to (.+)$/.exec(line);
+    if (target && current) {
+      (current as PatchFile).path = unquote(target[1]!);
+      continue;
+    }
+    if (/^(index |new file mode|deleted file mode|old mode|new mode|similarity index|rename from|copy from)/.test(line))
       continue;
     (current ?? start("")).lines.push(line);
   }
@@ -168,7 +204,7 @@ function fileView(path: string, lines: string[], open: boolean, options: DiffVie
   return details;
 }
 
-const OPERATION: Record<string, string> = { add: "A", modify: "M", delete: "D", rename: "R", copy: "C" };
+const OPERATION: Record<string, string> = { add: "A", modify: "M", delete: "D", move: "R", copy: "C" };
 
 /** The built-in diff view. */
 export function renderDiffView(diff: ToolCallDiff | V1Diff, element: HTMLElement, options: DiffViewOptions = {}): void {
@@ -181,18 +217,18 @@ export function renderDiffView(diff: ToolCallDiff | V1Diff, element: HTMLElement
       const op = String(change.operation ?? "");
       item.append(el("span", `diff-op ${op}`, OPERATION[op] ?? op.slice(0, 1).toUpperCase()));
       const target =
-        change.fromPath && change.toPath && change.fromPath !== change.toPath
-          ? `${change.fromPath} → ${change.toPath}`
-          : (change.path ?? change.toPath ?? change.fromPath ?? "");
+        change.oldPath && change.path && change.oldPath !== change.path
+          ? `${change.oldPath} → ${change.path}`
+          : (change.path ?? change.oldPath ?? "");
       item.append(el("span", "diff-path", target));
       if (change.fileType && change.fileType !== "text") item.append(el("span", "diff-type", change.fileType));
       item.title = op;
       list.append(item);
     }
     if (diff.changes.length > 0) element.append(list);
-    const content = diff.patch?.content;
-    if (typeof content === "string" && content) {
-      const files = splitPatch(content);
+    const text = diff.patch?.text;
+    if (typeof text === "string" && text) {
+      const files = splitPatch(text);
       const total = files.reduce((n, f) => n + f.lines.length, 0);
       for (const f of files) element.append(fileView(f.path, f.lines, total <= FOLD_LINES, options));
     }

@@ -888,10 +888,10 @@ describe("diff view", () => {
         type: "diff",
         changes: [
           { operation: "modify", path: "src/app.ts" },
-          { operation: "rename", fromPath: "old.md", toPath: "README.md" },
+          { operation: "move", oldPath: "old.md", path: "README.md" },
           { operation: "add", path: "logo.png", fileType: "binary" },
         ],
-        patch: { format: "git_patch", content: patch },
+        patch: { format: "git_patch", text: patch },
       },
       el,
     );
@@ -913,6 +913,57 @@ describe("diff view", () => {
     expect((first as HTMLDetailsElement).open).toBe(true);
   });
 
+  test("ACP v2 patches: absolute paths without a/ and b/, moves, copies, quoted paths", () => {
+    const view = (changes: object[], text?: string) => {
+      const el = document.createElement("div");
+      renderDiffView({ type: "diff", changes, ...(text ? { patch: { format: "git_patch", text } } : {}) } as never, el);
+      return {
+        files: Array.from(el.querySelectorAll(".diff-files li")).map((li) => li.textContent),
+        patch: Array.from(el.querySelectorAll(".diff-file")).map((d) => [
+          d.querySelector(".diff-path")!.textContent,
+          ...Array.from(d.querySelectorAll(".diff-line")).map((l) => l.textContent),
+        ]),
+      };
+    };
+    // What codex-acp sends for an edit (from its snapshot tests), here for two files.
+    const edit = (path: string) =>
+      `diff --git ${path} ${path}\n--- ${path}\n+++ ${path}\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n`;
+    const lines = ["@@ -1,3 +1,3 @@", " one", "-two", "+TWO", " three"];
+    expect(
+      view(
+        [
+          { operation: "modify", path: "/workspace/edit.ts" },
+          { operation: "modify", path: "/workspace/my file.ts" },
+        ],
+        edit("/workspace/edit.ts") + edit("/workspace/my file.ts"),
+      ),
+    ).toEqual({
+      files: ["M/workspace/edit.ts", "M/workspace/my file.ts"],
+      patch: [
+        ["/workspace/edit.ts", ...lines],
+        ["/workspace/my file.ts", ...lines],
+      ],
+    });
+    expect(
+      view(
+        [
+          { operation: "move", oldPath: "/w/old name.ts", path: "/w/new name.ts" },
+          { operation: "copy", oldPath: "/w/a.ts", path: "/w/b.ts" },
+        ],
+        "diff --git /w/old name.ts /w/new name.ts\nsimilarity index 80%\nrename from /w/old name.ts\nrename to /w/new name.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      ),
+    ).toEqual({
+      files: ["R/w/old name.ts → /w/new name.ts", "C/w/a.ts → /w/b.ts"],
+      patch: [["/w/new name.ts", "@@ -1 +1 @@", "-a", "+b"]],
+    });
+    expect(
+      view(
+        [{ operation: "add", path: '/w/"ü".txt' }],
+        'diff --git "/w/\\"\\303\\274\\".txt" "/w/\\"\\303\\274\\".txt"\nnew file mode 100644\n--- /dev/null\n+++ "/w/\\"\\303\\274\\".txt"\n@@ -0,0 +1 @@\n+x\n',
+      ).patch,
+    ).toEqual([['/w/"ü".txt', "@@ -0,0 +1 @@", "+x"]]);
+  });
+
   test("ACP v1 old/new text, and long patches start folded", () => {
     const el = document.createElement("div");
     renderDiffView({ type: "diff", path: "a.txt", oldText: "<b>old</b>", newText: "new" }, el);
@@ -924,7 +975,7 @@ describe("diff view", () => {
       {
         type: "diff",
         changes: [],
-        patch: { format: "git_patch", content: `--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,200 @@\n${lines.join("\n")}` },
+        patch: { format: "git_patch", text: `--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,200 @@\n${lines.join("\n")}` },
       },
       long,
     );
@@ -937,7 +988,7 @@ describe("diff view", () => {
         changes: [],
         patch: {
           format: "git_patch",
-          content: "diff --git a/a b/a\n@@ -1,9 +1,9 @@\n-a\n+b\ndiff --git a/c b/c\n@@ -1 +1 @@\n-c\n+d",
+          text: "diff --git a/a b/a\n@@ -1,9 +1,9 @@\n-a\n+b\ndiff --git a/c b/c\n@@ -1 +1 @@\n-c\n+d",
         },
       },
       wrong,
@@ -950,7 +1001,7 @@ describe("diff view", () => {
     const diff = {
       type: "diff",
       changes: [{ operation: "modify", path: "a.ts" }],
-      patch: { format: "git_patch", content: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" },
+      patch: { format: "git_patch", text: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" },
     };
     const [client, agent] = createMemoryTransportPair();
     agent.onMessage((msg) => {

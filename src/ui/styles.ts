@@ -340,7 +340,7 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 }
 .diff-op.add { color: var(--_ok); }
 .diff-op.delete { color: var(--_danger); }
-.diff-op.modify, .diff-op.rename, .diff-op.copy { color: var(--_warn); }
+.diff-op.modify, .diff-op.move, .diff-op.copy { color: var(--_warn); }
 .diff-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .diff-type { color: var(--_muted); }
 .diff-file { border: 1px solid var(--_border); border-radius: 6px; overflow: hidden; background: var(--_code-bg); }

@@ -617,7 +617,7 @@ and failed loads stay plain. Without a bundler, map one more name:
 `highlight: { load: (path) => import(\`@pierre/highlights/${path}\`) }`.
 
 **Diffs.** A tool call's ACP `diff` content shows as the list of changed files (operation, path,
-`from → to` for renames) and, when the agent sends a `patch`, a unified view per file: hunks,
+`old → new` for moves and copies) and, when the agent sends a `patch`, a unified view per file: hunks,
 added and removed lines, files folded when the patch is long, highlighted when `highlight` is on.
 The chat computes no diffs itself; patch text is only ever set as text. For a richer view, pass
 `renderDiff(diff, element)`, for example with [`@pierre/diffs`](https://diffs.com) (heavier: it
