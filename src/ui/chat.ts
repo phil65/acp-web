@@ -2038,6 +2038,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         await s.resume(sessionId, { replayFrom: { type: "start" }, ...resumeOptions });
         if (gen !== generation) throw new ConnectionReset();
         render();
+        replaying = false; // in the same step: an update in between would not be drawn
       })().finally(() => {
         if (gen === generation) replaying = false;
       });

@@ -745,6 +745,42 @@ describe("mountAcpChat", () => {
     expect(await reads(20)).toBe(await reads(1));
   });
 
+  test("what comes right behind the replay is drawn, however soon it comes", async () => {
+    // The answer to `session/resume` passes through several promises: hit each step in between.
+    for (let steps = 0; steps < 20; steps++) {
+      const [client, agent] = createMemoryTransportPair();
+      const send = (m: object) => void agent.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+      const update = (u: object) => send({ method: "session/update", params: { sessionId: "s", update: u } });
+      let sent = false;
+      agent.onMessage(async (msg) => {
+        const { id, method } = msg as { id?: number; method?: string };
+        const content = { type: "text", text: "live answer" };
+        if (method === "session/resume") {
+          update({ sessionUpdate: "user_message", messageId: "u", content: [{ type: "text", text: "question" }] });
+          update({ sessionUpdate: "state_update", state: "running" });
+        }
+        const result = { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} };
+        if (id !== undefined) send({ id, result });
+        if (method !== "session/resume") return;
+        for (let n = 0; n < steps; n++) await null;
+        update({ sessionUpdate: "agent_message_chunk", messageId: "a", content });
+        sent = true;
+      });
+      const chat = mountAcpChat(host(), {
+        storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://a.example" }) }),
+        createTransport: () => client,
+      });
+      await chat.resume("s");
+      await until(() => sent && chat.store!.getSnapshot().messages.length === 2);
+      await new Promise((r) => setTimeout(r, 0));
+      expect([steps, chat.shadowRoot.querySelector(".msg-assistant")?.textContent]).toEqual([
+        steps,
+        expect.stringContaining("live answer"),
+      ]);
+      chat.destroy();
+    }
+  });
+
   test("a replayed message keeps what the person wrote about its resources", async () => {
     const context = (uri: string) => `<context ref="${uri}">\nx\n</context>`;
     const replay = async (chunks: string[]) => {
