@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import { callSafely } from "./callbacks.js";
 import {
   AcpClient,
   type AcpClientOptions,
@@ -261,7 +262,7 @@ export class AcpSessionStore {
 
   #setState(patch: Partial<AcpSessionSnapshot>): void {
     this.#snapshot = { ...this.#snapshot, ...patch };
-    for (const cb of this.#listeners) cb();
+    for (const cb of this.#listeners) callSafely(cb);
   }
 
   /** Connects to the transport, runs ACP `initialize`, and opens a new session. */
@@ -625,7 +626,7 @@ export class AcpSessionStore {
   }
 
   #onSessionUpdate(u: SessionUpdate): void {
-    this.#options.onUpdate?.(u);
+    callSafely(this.#options.onUpdate, u);
     switch (u.sessionUpdate) {
       case "user_message_chunk":
         this.#onUserMessageChunk(u.messageId, u.content);

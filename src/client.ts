@@ -49,6 +49,7 @@ import {
   type ToolKind,
   type Usage,
 } from "./protocol.js";
+import { callSafely } from "./callbacks.js";
 import { isV1ModelOrModeConfigId, wrapV1CompatTransport } from "./v1-compat.js";
 import { VERSION } from "./version.js";
 
@@ -485,7 +486,7 @@ export class AcpClient {
     if (!raw || typeof raw !== "object" || !Array.isArray((raw as { pools?: unknown }).pools)) return null;
     const snapshot = raw as QuotaStatusResponse;
     this.#quota = snapshot;
-    for (const listener of this.#quotaListeners) listener(snapshot);
+    for (const listener of this.#quotaListeners) callSafely(listener, snapshot);
     return snapshot;
   }
 
@@ -509,18 +510,10 @@ export class AcpClient {
     if ("method" in msg && !("id" in msg)) {
       const notifMsg = msg as JsonRpcNotification;
       if (this.#isThrowaway(notifMsg.params)) return;
-      for (const listener of this.#notificationListeners) {
-        try {
-          listener(notifMsg.method, notifMsg.params);
-        } catch {
-          // a throwing observer must not stop the client's own handling
-        }
-      }
+      for (const listener of this.#notificationListeners) callSafely(listener, notifMsg.method, notifMsg.params);
       if (notifMsg.method === "session/update" && notifMsg.params && typeof notifMsg.params === "object") {
         const notif = notifMsg.params as SessionUpdateNotification;
-        for (const listener of this.#updateListeners) {
-          listener(notif);
-        }
+        for (const listener of this.#updateListeners) callSafely(listener, notif);
         return;
       }
 
@@ -532,9 +525,7 @@ export class AcpClient {
 
       if (notifMsg.method === "elicitation/complete" && notifMsg.params && typeof notifMsg.params === "object") {
         const notif = notifMsg.params as CompleteElicitationNotification;
-        for (const listener of this.#elicitationCompleteListeners) {
-          listener(notif);
-        }
+        for (const listener of this.#elicitationCompleteListeners) callSafely(listener, notif);
         return;
       }
 
@@ -1099,7 +1090,7 @@ export class AcpClient {
     let turnUsage: Usage | null = null;
 
     const collect = (u: SessionUpdate) => {
-      options.onUpdate?.(u);
+      callSafely(options.onUpdate, u);
       switch (u.sessionUpdate) {
         case "token_usage":
           turnUsage = addUsage(turnUsage, u.usage);
@@ -1210,7 +1201,7 @@ export class AcpClient {
       messageId = (result as PromptResponse | null)?.messageId ?? "";
       const pending = buffered;
       buffered = null;
-      options.onInserted?.(messageId);
+      callSafely(options.onInserted, messageId);
       const start = messageId
         ? pending.findIndex((u) => u.sessionUpdate === "user_message" && u.messageId === messageId)
         : -1;
