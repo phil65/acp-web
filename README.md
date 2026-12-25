@@ -241,8 +241,9 @@ session of the stream that brought it. ACP cannot resume a dropped stream yet (n
 In a browser on another origin the server must expose the header
 (`Access-Control-Expose-Headers: Acp-Connection-Id`). A server that answers `initialize` without
 that header is spoken to the older way: every POST's replies come in its own response (JSON, or
-SSE events dispatched as they arrive; a request whose response holds no answer for it fails), and
-an `Acp-Session-Id` / `Mcp-Session-Id` header it returns is sent back.
+SSE events dispatched as they arrive; a request whose response holds no answer for it fails, and a
+turn whose response ends too early ends with an error), and an `Acp-Session-Id` /
+`Mcp-Session-Id` header it returns is sent back.
 
 ### 4. Connect to a Local Stdio ACP Agent (v2 or v1, with optional `--mcp` injection)
 

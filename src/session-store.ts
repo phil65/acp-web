@@ -262,7 +262,7 @@ export class AcpSessionStore {
 
   #setState(patch: Partial<AcpSessionSnapshot>): void {
     this.#snapshot = { ...this.#snapshot, ...patch };
-    for (const cb of this.#listeners) cb();
+    for (const cb of this.#listeners) callSafely(cb);
   }
 
   /** Connects to the transport, runs ACP `initialize`, and opens a new session. */

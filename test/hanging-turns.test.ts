@@ -56,4 +56,16 @@ describe("a listener that throws", () => {
     expect(store.getSnapshot().messages.at(-1)).toMatchObject({ text: "Done.", stopReason: "end_turn" });
     expect(report).toHaveBeenCalledTimes(2);
   });
+
+  test("does not keep a subscriber's store from ending the turn", async () => {
+    report.mockImplementation(() => {});
+    using store = new AcpSessionStore({ createTransport: agent });
+    let heard = 0;
+    store.subscribe(bug);
+    store.subscribe(() => heard++);
+    await store.send("hi");
+    expect(store.getSnapshot()).toMatchObject({ status: "ready", error: null });
+    expect(store.getSnapshot().messages.map((m) => m.text)).toEqual(["hi", "Done."]);
+    expect(report).toHaveBeenCalledTimes(heard);
+  });
 });

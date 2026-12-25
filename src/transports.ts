@@ -271,6 +271,13 @@ const idleSession = (params: unknown): string | undefined =>
     ? sessionIdIn(params)
     : undefined;
 
+/**
+ * Whether the turn goes on after this `session/prompt` result: a v2 agent acknowledges the prompt at
+ * once, with the message's id. A v1 agent answers when the turn is over, some without `stopReason`.
+ */
+const turnGoesOn = (result: unknown): boolean =>
+  isJsonObject(result) && typeof result.messageId === "string" && !("stopReason" in result);
+
 /** A JSON-RPC id as a map key (`1` and `"1"` are different ids). */
 const idKey = (id: unknown): string | undefined =>
   typeof id === "number" ? `n:${id}` : typeof id === "string" ? `s:${id}` : undefined;
@@ -391,8 +398,8 @@ async function readSseStream(
  *   message is POSTed with `Accept: text/event-stream, application/json` and its replies come
  *   in that response, as JSON or as SSE events dispatched as they arrive (so `session/update`
  *   notifications stream in before the final response). A request whose response has none for
- *   it fails, and when the last response that could bring a running turn's end is over, the
- *   transport closes with the reason. An `Acp-Session-Id` / `Mcp-Session-Id` header from the
+ *   it fails, and when the last response that could bring a running turn's end is over, that turn
+ *   ends with an error (an `idle` with the `stopReason` `error`); other sessions go on. An `Acp-Session-Id` / `Mcp-Session-Id` header from the
  *   server is sent back on later requests.
  */
 export function createHttpSseTransport(url: string, options: HttpSseTransportOptions = {}): HttpSseTransport {
@@ -508,14 +515,16 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
 
   /**
    * A response is over. Only one of the session itself or of no session could still bring the end of
-   * its running turn: without one, nothing would ever settle the turn.
+   * its running turn: without one, nothing would ever settle the turn, so it ends here.
    */
   function replyOver(reply: { sessionId?: string }, reason: string): void {
     openReplies.delete(reply);
     for (const sessionId of runningSessions) {
       if ([...openReplies].some((r) => !r.sessionId || r.sessionId === sessionId)) continue;
-      shutDown(reason);
-      return;
+      runningSessions.delete(sessionId);
+      const error = { code: -32000, message: reason };
+      const update = { sessionUpdate: "state_update", state: "idle", stopReason: "error", error };
+      dispatch({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
     }
   }
 
@@ -547,12 +556,11 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
           }
         } else if (requestId && idKey(msg.id) === requestId) {
           answered = true;
-          // A v2 prompt is acknowledged at once, and its turn runs until `idle` (which may even
-          // come first); a v1 prompt's answer (with `stopReason`) ends it.
+          // The turn of an acknowledged prompt runs until `idle`, which may even come first.
           const result = (msg as { result?: unknown }).result;
           if (isJsonObject(result) && sessionId && "method" in message) {
             const { method } = message;
-            if (method === "session/prompt" && !idle && !("stopReason" in result)) runningSessions.add(sessionId);
+            if (method === "session/prompt" && !idle && turnGoesOn(result)) runningSessions.add(sessionId);
             if (method === "session/close" || method === "session/delete") runningSessions.delete(sessionId);
           }
         }
@@ -639,12 +647,9 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
         if (sessionId) ensureSessionStream(sessionId);
         if (request.sessionId) {
           const ok = "result" in m;
-          // A v2 prompt is acknowledged at once and its turn runs until `idle`; a v1 prompt's
-          // answer (with `stopReason`) ends it.
           if (request.method === "session/prompt" && ok) {
-            const done = isJsonObject(m.result) && "stopReason" in m.result;
-            if (done) runningSessions.delete(request.sessionId);
-            else runningSessions.add(request.sessionId);
+            if (turnGoesOn(m.result)) runningSessions.add(request.sessionId);
+            else runningSessions.delete(request.sessionId);
           }
           if ((request.method === "session/close" || request.method === "session/delete") && ok) {
             closedSession = request.sessionId;

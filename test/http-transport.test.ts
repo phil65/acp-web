@@ -964,9 +964,9 @@ describe("replies in the POST's response: nothing left hanging", () => {
       return { transport, prompts, closed: () => closed };
     };
 
-    test("closes the transport, so the store shows an error", async () => {
+    test("ends the turn with an error, and the session goes on", async () => {
       for (const reset of [false, true]) {
-        const { transport, prompts } = scripted();
+        const { transport, prompts, closed } = scripted();
         using store = new AcpSessionStore({ createTransport: () => transport });
         const turn = store.send("hi");
         await until(() => prompts.length === 1);
@@ -980,6 +980,14 @@ describe("replies in the POST's response: nothing left hanging", () => {
         expect(status).toBe("error");
         expect(error).toContain(reset ? "reset by peer" : "ended before the turn did");
         expect(messages.map((m) => m.text)).toEqual(["hi", "Half"]);
+        const next = store.send("again");
+        await until(() => prompts.length === 2);
+        prompts[1]!.say(prompts[1]!.ack);
+        prompts[1]!.say(idle("s"));
+        prompts[1]!.body.close();
+        await next;
+        expect(store.getSnapshot()).toMatchObject({ status: "ready", error: null });
+        expect(closed()).toBeUndefined();
       }
     });
 
@@ -987,6 +995,10 @@ describe("replies in the POST's response: nothing left hanging", () => {
       const { transport, prompts, closed } = scripted();
       using client = new AcpClient(transport);
       await client.initialize();
+      const ended: string[] = [];
+      client.onUpdate(({ sessionId, update: u }) => {
+        if (u.sessionUpdate === "state_update" && u.state === "idle") ended.push(`${sessionId}: ${u.stopReason}`);
+      });
       const send = (sessionId: string) =>
         client.request("session/prompt", { sessionId, prompt: [] }).then(settle, () => {});
       // Steered in: its response is over at once, the turn goes on in the first one.
@@ -1002,20 +1014,50 @@ describe("replies in the POST's response: nothing left hanging", () => {
       other.body.close();
       await Promise.all(sent);
       await settle();
-      expect(closed()).toBeUndefined();
+      expect(ended).toEqual(["other: end_turn"]);
       first.say(idle("s"));
       first.body.close();
       await settle();
-      expect(closed()).toBeUndefined();
-      // The other session's response cannot bring the end of this one's turn.
+      expect(ended).toEqual(["other: end_turn", "s: end_turn"]);
+      // The other session's response cannot bring the end of this one's turn, and goes on.
       const more = [send("s"), send("other")];
       await until(() => prompts.length === 5);
       prompts[4]!.say(prompts[4]!.ack);
       prompts[3]!.say(prompts[3]!.ack);
       await Promise.all(more);
       prompts[3]!.body.close();
-      await until(() => closed() !== undefined);
-      expect(String(closed())).toContain("ended before the turn did");
+      await until(() => ended.length === 3);
+      prompts[4]!.say(idle("other"));
+      prompts[4]!.body.close();
+      await until(() => ended.length === 4);
+      expect(ended.slice(2)).toEqual(["s: error", "other: end_turn"]);
+      expect(closed()).toBeUndefined();
+    });
+
+    test("the answer of a v1 agent ends the turn, also without a stopReason", async () => {
+      const fetchFn: FetchLike = async (_input, init) => {
+        const { id, method } = JSON.parse(init!.body as string) as Rpc;
+        if (method === "session/prompt")
+          return sse([
+            update("s", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello" } }),
+            { jsonrpc: "2.0", id, result: {} },
+          ]);
+        const result =
+          method === "initialize"
+            ? { protocolVersion: 1, agentInfo: { name: "a", version: "1" }, agentCapabilities: {} }
+            : { sessionId: "s" };
+        return Response.json({ jsonrpc: "2.0", id, result });
+      };
+      using store = new AcpSessionStore({
+        createTransport: () => createHttpSseTransport("http://x/acp", { fetch: fetchFn }),
+      });
+      await store.send("one");
+      await settle();
+      await store.send("two");
+      const { status, error, messages } = store.getSnapshot();
+      expect({ status, error }).toEqual({ status: "ready", error: null });
+      expect(messages.map((m) => m.text)).toEqual(["one", "Hello", "two", "Hello"]);
+      expect(messages[1]!.stopReason).toBe("end_turn");
     });
   });
 
