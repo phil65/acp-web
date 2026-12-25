@@ -2074,9 +2074,9 @@ describe("prompt delivery (steer / queue, RFD #1261)", () => {
 
       // The steer's user_message came before its response, with output in between.
       expect(inserted).toEqual([b.messageId]);
-      expect(b.text).toBe("[steered: use the helper] step 2.");
+      expect(b.text).toBe("[steered: use the helper] \n\nstep 2.");
       expect(b.thoughts).toBe("");
-      expect(a.text).toBe("step 1 of slow A. [steered: use the helper] step 2.");
+      expect(a.text).toBe("step 1 of slow A. \n\n[steered: use the helper] \n\nstep 2.");
       expect(a.stopReason).toBe("end_turn");
       expect(b.stopReason).toBe("end_turn");
       expect(b.usage).toEqual(a.usage!);
@@ -2097,7 +2097,7 @@ describe("prompt delivery (steer / queue, RFD #1261)", () => {
         },
       });
       const [a, q] = await Promise.all([first, queued]);
-      expect(a.text).toBe("step 1 of slow A. step 2.");
+      expect(a.text).toBe("step 1 of slow A. \n\nstep 2.");
       expect(q.text).toBe("v2 echo: run the tests");
       expect(q.thoughts).toBe("Checking v2 request...");
       // Inserted only after the first turn's idle
@@ -2125,7 +2125,7 @@ describe("prompt delivery (steer / queue, RFD #1261)", () => {
       expect((err as AcpError).code).toBe(REQUEST_CANCELLED);
       expect(inserted).toEqual([]);
 
-      expect((await first).text).toBe("step 1 of slow A. step 2.");
+      expect((await first).text).toBe("step 1 of slow A. \n\nstep 2.");
       await new Promise((r) => setTimeout(r, 20));
       const userMessages = updates.filter((u) => u.sessionUpdate === "user_message");
       expect(userMessages.length).toBe(1);
@@ -2351,7 +2351,7 @@ describe("prompt delivery in the BYOK agent and the session store", () => {
         ["user", "slow A"],
         ["assistant", "step 1 of slow A. "],
         ["user", "use the helper"],
-        ["assistant", "[steered: use the helper] step 2."],
+        ["assistant", "[steered: use the helper] \n\nstep 2."],
         ["user", "run the tests"],
         ["assistant", "v2 echo: run the tests"],
       ]);
@@ -2592,7 +2592,7 @@ describe("prompt delivery review fixes", () => {
       const q1 = client.prompt(sessionId, "slow Q1", { delivery: "queue" });
       const q2 = client.prompt(sessionId, "last", { delivery: "queue" });
       const [, r1, r2] = await Promise.all([first, q1, q2]);
-      expect(r1.text).toBe("step 1 of slow Q1. step 2.");
+      expect(r1.text).toBe("step 1 of slow Q1. \n\nstep 2.");
       expect(r2.text).toBe("v2 echo: last");
     } finally {
       await bridge.close();

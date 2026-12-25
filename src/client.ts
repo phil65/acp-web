@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import { MessageParts } from "./message-parts.js";
 import {
   AcpError,
   PROTOCOL_VERSION,
@@ -242,6 +243,7 @@ export interface PromptTurnSummary {
   /** The inserted user message's id (the `session/prompt` response). */
   messageId: string;
   stopReason: StopReason;
+  /** The text of the agent's messages; a blank line separates two messages. */
   text: string;
   thoughts: string;
   toolCalls: CollectedToolCall[];
@@ -1089,11 +1091,10 @@ export class AcpClient {
       throw new AcpError(REQUEST_CANCELLED, "Prompt withdrawn before it was sent");
     }
 
-    let text = "";
-    let thoughts = "";
+    const messages = new MessageParts();
+    const thoughts = new MessageParts();
     const chunkedMessages = new Set<string>();
     const chunkedThoughts = new Set<string>();
-    const messageImages: { data: string; mimeType: string }[] = [];
     const toolMap = new Map<string, CollectedToolCall>();
     // The turn's model calls, when the agent reports them as `token_usage` updates.
     let turnUsage: Usage | null = null;
@@ -1106,30 +1107,20 @@ export class AcpClient {
           break;
         case "agent_message_chunk":
           chunkedMessages.add(u.messageId);
-          if (u.content.type === "text") text += u.content.text;
-          else if (u.content.type === "image") {
-            messageImages.push({ data: u.content.data, mimeType: u.content.mimeType });
-          }
+          messages.append(u.messageId, u.content);
           break;
         case "agent_message":
           if (!chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
-            for (const block of u.content) {
-              if (block.type === "text") text += block.text;
-              else if (block.type === "image") {
-                messageImages.push({ data: block.data, mimeType: block.mimeType });
-              }
-            }
+            for (const block of u.content) messages.append(u.messageId, block);
           }
           break;
         case "agent_thought_chunk":
           chunkedThoughts.add(u.messageId);
-          if (u.content.type === "text") thoughts += u.content.text;
+          thoughts.append(u.messageId, u.content);
           break;
         case "agent_thought":
           if (!chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
-            for (const block of u.content) {
-              if (block.type === "text") thoughts += block.text;
-            }
+            for (const block of u.content) thoughts.append(u.messageId, block);
           }
           break;
         case "tool_call_update": {
@@ -1274,7 +1265,7 @@ export class AcpClient {
       }
 
       const toolCalls = Array.from(toolMap.values());
-      const images: { data: string; mimeType: string }[] = [...messageImages];
+      const images: { data: string; mimeType: string }[] = [...messages.images];
       for (const tc of toolCalls) {
         for (const block of tc.content) {
           if (block.type === "image") {
@@ -1286,8 +1277,8 @@ export class AcpClient {
       return {
         messageId,
         stopReason,
-        text,
-        thoughts,
+        text: messages.text,
+        thoughts: thoughts.text,
         toolCalls,
         images,
         // `token_usage` updates win over the idle state's `usage` (the same tokens).

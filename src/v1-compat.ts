@@ -47,6 +47,10 @@ interface SessionState {
   configOptions: JsonRecord[];
   activePromptId: RequestId | null;
   turnSeq: number;
+  /** Counts the messages of an agent that sends no message ids; see `speaker`. */
+  messageSeq: number;
+  /** Who the last chunk was from; `null` when the next chunk starts a new message anyway. */
+  speaker: "user" | "agent" | null;
 }
 
 const V1_MODEL_CONFIG_ID = "__v1_model__";
@@ -596,7 +600,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
   const getSession = (sessionId: string): SessionState => {
     let state = sessions.get(sessionId);
     if (!state) {
-      state = { configOptions: [], activePromptId: null, turnSeq: 0 };
+      state = { configOptions: [], activePromptId: null, turnSeq: 0, messageSeq: 0, speaker: null };
       sessions.set(sessionId, state);
     }
     return state;
@@ -816,7 +820,16 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         const kind = update.sessionUpdate;
 
         if (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk") {
-          const messageId = typeof update.messageId === "string" ? update.messageId : `v1-${kind}-${session.turnSeq}`;
+          // Without message ids a new message starts after a tool call and when the speaker changes.
+          const speaker = kind === "user_message_chunk" ? "user" : "agent";
+          if (session.speaker !== speaker) {
+            session.speaker = speaker;
+            session.messageSeq++;
+          }
+          const messageId =
+            typeof update.messageId === "string"
+              ? update.messageId
+              : `v1-${kind}-${session.turnSeq}-${session.messageSeq}`;
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",
@@ -826,6 +839,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         }
 
         if (kind === "tool_call" || kind === "tool_call_update") {
+          if (kind === "tool_call") session.speaker = null;
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",

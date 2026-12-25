@@ -7,6 +7,7 @@ import {
   type ResumeSessionOptions,
   type ToolCallDiff,
 } from "./client.js";
+import { MessageParts } from "./message-parts.js";
 import {
   AcpError,
   REQUEST_CANCELLED,
@@ -45,6 +46,7 @@ export const RESOURCE_META_KEY = "acp-web/resource";
 export interface AcpUiMessage {
   id: string;
   role: "user" | "assistant";
+  /** For an assistant: all messages of the turn, with a blank line between two. */
   text: string;
   thoughts: string;
   toolCalls: CollectedToolCall[];
@@ -131,9 +133,10 @@ interface PendingSend {
 
 interface AssistantStream {
   assistantId: string;
+  messages: MessageParts;
+  thoughts: MessageParts;
   chunkedMessages: Set<string>;
   chunkedThoughts: Set<string>;
-  images: { data: string; mimeType: string }[];
 }
 
 function resourceMeta(block: ContentBlock): { uri?: unknown; name?: unknown } | null {
@@ -609,7 +612,13 @@ export class AcpSessionStore {
 
   #startAssistantMessage(): string {
     const id = `msg_${this.#msgSeq++}`;
-    this.#stream = { assistantId: id, chunkedMessages: new Set(), chunkedThoughts: new Set(), images: [] };
+    this.#stream = {
+      assistantId: id,
+      messages: new MessageParts(),
+      thoughts: new MessageParts(),
+      chunkedMessages: new Set(),
+      chunkedThoughts: new Set(),
+    };
     this.#setState({
       messages: [
         ...this.#snapshot.messages,
@@ -624,6 +633,16 @@ export class AcpSessionStore {
     this.#setState({ messages: this.#snapshot.messages.map((m) => (m.id === id ? updater(m) : m)) });
   }
 
+  /** Shows what the assistant message's parts say now; `images` when those may have changed. */
+  #showParts(stream: AssistantStream, images: boolean): void {
+    this.#patchAssistant((m) => ({
+      ...m,
+      text: stream.messages.text,
+      thoughts: stream.thoughts.text,
+      ...(images ? { images: [...stream.messages.images, ...collectToolImages(m.toolCalls)] } : {}),
+    }));
+  }
+
   #onSessionUpdate(u: SessionUpdate): void {
     this.#options.onUpdate?.(u);
     switch (u.sessionUpdate) {
@@ -636,58 +655,33 @@ export class AcpSessionStore {
       case "agent_message_chunk": {
         const stream = this.#currentStream();
         stream.chunkedMessages.add(u.messageId);
-        if (u.content.type === "text") {
-          const chunk = u.content.text;
-          this.#patchAssistant((m) => ({ ...m, text: m.text + chunk }));
-        } else if (u.content.type === "image") {
-          stream.images.push({ data: u.content.data, mimeType: u.content.mimeType });
-          this.#patchAssistant((m) => ({
-            ...m,
-            images: [...stream.images, ...collectToolImages(m.toolCalls)],
-          }));
-        }
+        stream.messages.append(u.messageId, u.content);
+        this.#showParts(stream, u.content.type === "image");
         break;
       }
       case "agent_message": {
         const stream = this.#currentStream();
         if (!stream.chunkedMessages.has(u.messageId) && Array.isArray(u.content)) {
-          let addedText = "";
-          let addedImg = false;
-          for (const block of u.content) {
-            if (block.type === "text") addedText += block.text;
-            else if (block.type === "image") {
-              stream.images.push({ data: block.data, mimeType: block.mimeType });
-              addedImg = true;
-            }
-          }
-          if (addedText || addedImg) {
-            this.#patchAssistant((m) => ({
-              ...m,
-              text: m.text + addedText,
-              images: addedImg ? [...stream.images, ...collectToolImages(m.toolCalls)] : m.images,
-            }));
-          }
+          for (const block of u.content) stream.messages.append(u.messageId, block);
+          this.#showParts(stream, true);
         }
         break;
       }
-      case "agent_thought_chunk":
-        this.#currentStream().chunkedThoughts.add(u.messageId);
-        if (u.content.type === "text") {
-          const chunk = u.content.text;
-          this.#patchAssistant((m) => ({ ...m, thoughts: m.thoughts + chunk }));
+      case "agent_thought_chunk": {
+        const stream = this.#currentStream();
+        stream.chunkedThoughts.add(u.messageId);
+        stream.thoughts.append(u.messageId, u.content);
+        this.#showParts(stream, false);
+        break;
+      }
+      case "agent_thought": {
+        const stream = this.#currentStream();
+        if (!stream.chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
+          for (const block of u.content) stream.thoughts.append(u.messageId, block);
+          this.#showParts(stream, false);
         }
         break;
-      case "agent_thought":
-        if (!this.#currentStream().chunkedThoughts.has(u.messageId) && Array.isArray(u.content)) {
-          const addedThought = u.content
-            .filter((b): b is { type: "text"; text: string } => b.type === "text")
-            .map((b) => b.text)
-            .join("");
-          if (addedThought) {
-            this.#patchAssistant((m) => ({ ...m, thoughts: m.thoughts + addedThought }));
-          }
-        }
-        break;
+      }
       case "tool_call_update": {
         const stream = this.#currentStream();
         this.#patchAssistant((m) => {
@@ -739,7 +733,7 @@ export class AcpSessionStore {
           return {
             ...m,
             toolCalls: updatedTools,
-            images: [...stream.images, ...collectToolImages(updatedTools)],
+            images: [...stream.messages.images, ...collectToolImages(updatedTools)],
           };
         });
         break;
@@ -784,7 +778,7 @@ export class AcpSessionStore {
             return {
               ...m,
               toolCalls: updatedTools,
-              images: [...stream.images, ...collectToolImages(updatedTools)],
+              images: [...stream.messages.images, ...collectToolImages(updatedTools)],
             };
           });
         }
