@@ -17,8 +17,8 @@ export interface HighlightOptions {
   /**
    * Loads a module of `@pierre/highlights` by its subpath (`"core"`, `"langs/rust"`,
    * `"themes/pierre-dark"`). Default: `import()` next to `@pierre/highlights/core` as the page
-   * resolves it (an import map entry for `@pierre/highlights/core` is enough). With a bundler that
-   * can't follow that, pass `(path) => import(\`@pierre/highlights/${path}\`)`.
+   * resolves it (an import map entry for `@pierre/highlights/core` is enough). A bundler can't
+   * follow that: pass `loadHighlights` of `acp-web/ui/highlight` there.
    */
   load?: (path: string) => Promise<unknown>;
 }
@@ -147,7 +147,14 @@ export function createLazyHighlighter(options: HighlightOptions = {}): LazyHighl
         themeNames = { light: themes[0]!.name, dark: themes[1]!.name };
         return { core: core as { createHighlighter(o: unknown): Promise<HighlighterInstance> }, themes };
       },
-      () => null,
+      (err) => {
+        console.warn(
+          "acp-web: code is not highlighted, as @pierre/highlights could not be loaded. In a bundled app, pass " +
+            "`highlight: { load: loadHighlights }` with `loadHighlights` from acp-web/ui/highlight.",
+          err,
+        );
+        return null;
+      },
     );
     return base;
   }

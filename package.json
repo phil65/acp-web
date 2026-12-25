@@ -46,6 +46,10 @@
       "types": "./dist/ui/index.d.ts",
       "import": "./dist/ui/index.js"
     },
+    "./ui/highlight": {
+      "types": "./dist/ui/highlight-modules.d.ts",
+      "import": "./dist/ui/highlight-modules.js"
+    },
     "./ui/ghost": {
       "types": "./dist/ui/ghost.d.ts",
       "import": "./dist/ui/ghost.js"
