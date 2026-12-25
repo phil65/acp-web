@@ -49,6 +49,11 @@ export interface AcpBridgeOptions {
    * Loopback origins (`http://localhost:*`, `http://127.0.0.1:*`) and origin-less native clients are always allowed.
    */
   allowOrigins?: string[];
+  /**
+   * An agent is asked to end (SIGTERM) when its client leaves and by `close()`. One that still runs
+   * after this many milliseconds is killed. Default 3000.
+   */
+  killAfterMs?: number;
   /** Optional stderr hook for the spawned ACP agent process. */
   onStderr?: (chunk: string) => void;
   /** Optional connection lifecycle logger. */
@@ -61,6 +66,7 @@ export interface AcpBridgeHandle {
   readonly port: number;
   /** Absolute working directory of the spawned agents (also reported on `/health`). */
   readonly cwd: string;
+  /** Stops listening and ends all agents; resolves when they are gone. */
   close(): Promise<void>;
 }
 
@@ -158,7 +164,23 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
   const allowOrigins = options.allowOrigins ?? [];
   const injectedMcpServers = options.mcpServers ?? [];
   const activeSockets = new Set<Duplex>();
-  const activeChildren = new Set<ChildProcess>();
+  /** The agents that run, each with its end once it was asked to. */
+  const agents = new Map<ChildProcess, Promise<void> | null>();
+
+  function endAgent(child: ChildProcess): Promise<void> {
+    const ending = agents.get(child);
+    if (ending !== null) return ending ?? Promise.resolve(); // already on its way, or gone
+    const gone = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    agents.set(child, gone);
+    child.stdin?.end();
+    child.kill("SIGTERM");
+    const timer = setTimeout(() => {
+      options.onLog?.("The ACP agent did not end by itself: killing it");
+      child.kill("SIGKILL");
+    }, options.killAfterMs ?? 3000);
+    void gone.then(() => clearTimeout(timer));
+    return gone;
+  }
 
   function isOriginAllowed(origin: string | undefined): boolean {
     if (!origin) return true; // Non-browser clients (Node, Bun, CLI)
@@ -250,7 +272,8 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       env: buildAgentEnv(options),
       stdio: ["pipe", "pipe", "pipe"],
     });
-    activeChildren.add(child);
+    if (child.pid !== undefined) agents.set(child, null); // else it could not start: "error" follows
+    child.on("exit", () => agents.delete(child));
 
     let closed = false;
     let stdoutBuf = "";
@@ -273,15 +296,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       if (closed) return;
       closed = true;
       activeSockets.delete(socket);
-      activeChildren.delete(child);
-      try {
-        child.stdin?.end();
-      } catch {
-        // ignore
-      }
-      if (!child.killed && child.exitCode === null) {
-        child.kill("SIGTERM");
-      }
+      void endAgent(child);
       if (!socket.destroyed) {
         socket.end();
       }
@@ -433,15 +448,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
     cwd: agentCwd,
     port: actualPort,
     async close() {
-      for (const child of activeChildren) {
-        try {
-          child.stdin?.end();
-          if (!child.killed && child.exitCode === null) child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-      }
-      activeChildren.clear();
+      const gone = Array.from(agents.keys(), endAgent);
       for (const s of activeSockets) {
         try {
           sendWsClose(s, 1001, "bridge shutting down");
@@ -454,6 +461,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
+      await Promise.all(gone);
     },
   };
 }
