@@ -216,3 +216,30 @@ test("AcpClient.onClose() reports the loss once, and not dispose()", async () =>
   expect(disposed.closed).toBe(true);
   expect(reasons).toHaveLength(1);
 });
+
+test("a turn of another client shows as running, also after or around a message that failed", async () => {
+  const [client, side] = createMemoryTransportPair();
+  const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+  const state = (s: string) => {
+    send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "state_update", state: s } } });
+    return new Promise((r) => setTimeout(r, 0));
+  };
+  side.onMessage((raw) => {
+    const { id, method } = raw as unknown as Msg;
+    const capabilities = { session: { prompt: { delivery: { steer: {} } } } };
+    if (method === "initialize")
+      send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities } });
+    if (method === "session/new") send({ id, result: { sessionId: "s" } });
+    if (method === "session/prompt") send({ id, error: { code: -32000, message: "Rate limit" } });
+  });
+  using store = new AcpSessionStore({ createTransport: () => client });
+  const now = () => [store.getSnapshot().status, store.getSnapshot().error];
+  await store.send("mine");
+  expect(now()).toEqual(["error", "Rate limit"]);
+  await state("running");
+  expect(now()).toEqual(["streaming", null]);
+  await store.send("steered");
+  expect(now()).toEqual(["streaming", "Rate limit"]);
+  await state("idle");
+  expect(now()).toEqual(["ready", "Rate limit"]);
+});

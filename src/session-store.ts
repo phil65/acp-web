@@ -611,7 +611,8 @@ export class AcpSessionStore {
     this.#error = null;
     this.#setState(
       error !== null
-        ? { status: "error", error }
+        ? // The agent may work on without this message: that turn can still be cancelled.
+          { status: this.#client && !this.#agentIdle ? "streaming" : "error", error }
         : this.#client
           ? { status: this.#agentIdle ? "ready" : "streaming" }
           : { status: this.#snapshot.error === null ? "idle" : "error" }, // lost right after the turn
@@ -829,7 +830,10 @@ export class AcpSessionStore {
       this.#agentIdle = false;
       this.#turnUsage = null;
     }
-    if (this.#snapshot.status === "ready") this.#setState({ status: "streaming" });
+    // Also after a message that failed: another client's turn, or the agent goes on by itself.
+    const { status } = this.#snapshot;
+    if (this.#client && (status === "ready" || (status === "error" && this.#snapshot.sessionId)))
+      this.#setState({ status: "streaming", error: null });
   }
 
   #onSessionUpdate(u: SessionUpdate): void {
