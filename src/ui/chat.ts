@@ -745,10 +745,37 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const imageEl = (src: string, alt: string) =>
     h("img", { src, alt, title: "Click to enlarge", onclick: () => openLightbox(src) });
 
-  const nearBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 48;
+  const toBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+  /**
+   * The list stays at its end until the user scrolls up, and again once they are back there. The
+   * distance alone can't tell: Markdown is drawn a frame after `render()`, and one frame may add a lot.
+   */
+  let following = true;
+  let lastTop = 0;
   const scrollToEnd = () => {
+    following = true;
     messagesEl.scrollTop = messagesEl.scrollHeight;
+    lastTop = messagesEl.scrollTop;
   };
+  const noticeScroll = () => {
+    const top = messagesEl.scrollTop;
+    if (top < lastTop) following = toBottom() < 2;
+    else if (top > lastTop && toBottom() < 48) following = true;
+    lastTop = top;
+  };
+  const follow = () => {
+    noticeScroll(); // the event comes a frame later, and this would undo the user's scrolling before
+    if (following) scrollToEnd();
+  };
+  messagesEl.addEventListener("scroll", noticeScroll);
+  // Opening a card at the end must not scroll its top away.
+  messagesEl.addEventListener("click", (e) => {
+    if ((e.target as Element).closest("summary")) following = false;
+  });
+  messagesEl.addEventListener("toggle", () => (following ||= toBottom() < 48), true);
+  // The messages (their text is drawn later, images load later) and the list itself.
+  const resized = typeof ResizeObserver === "function" ? new ResizeObserver(follow) : null;
+  resized?.observe(messagesEl);
 
   const preset = () => findPreset(providers, settings.provider);
   const ready = () => settingsReady(settings, providers);
@@ -1059,9 +1086,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     for (const p of pendingPermissions) p.resolve({ outcome: { outcome: "cancelled" } });
     pendingPermissions.clear();
     permissionsEl.replaceChildren();
-    for (const view of views.values()) view.md?.dispose();
+    for (const view of views.values()) dropView(view);
     views.clear();
-    listEl.replaceChildren();
     seenTools.clear();
     endedTurns.clear();
     announced.clear();
@@ -1320,9 +1346,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
   }
 
+  function dropView(view: MessageView): void {
+    view.md?.dispose();
+    resized?.unobserve(view.el);
+    view.el.remove();
+  }
+
   function render(): void {
     if (destroyed) return;
-    const stick = nearBottom();
     const snap = snapshot;
     const messages = snap?.messages ?? [];
     const working = Boolean(preparing) || snap?.status === "streaming" || snap?.status === "connecting";
@@ -1335,6 +1366,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       if (!view) {
         view = m.role === "user" ? { el: userView(m, null), message: m, streaming: false } : assistantView();
         views.set(m.id, view);
+        resized?.observe(view.el);
         if (m.role === "user" && !announced.has(m.id)) {
           announced.add(m.id);
           if (!replaying) emit("acp-message", { message: m });
@@ -1342,6 +1374,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       } else if (m.role === "user" && view.message !== m) {
         // A replayed message may come in pieces.
         const el = userView(m, null);
+        resized?.unobserve(view.el);
+        resized?.observe(el);
         view.el.replaceWith(el);
         view.el = el;
         view.message = m;
@@ -1354,8 +1388,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     });
     for (const [id, view] of views) {
       if (!live.has(id)) {
-        view.md?.dispose();
-        view.el.remove();
+        dropView(view);
         views.delete(id);
       }
     }
@@ -1430,7 +1463,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
     renderOptions();
     renderConnection();
-    if (stick) scrollToEnd();
+    follow();
   }
 
   // ----- sending ---------------------------------------------------------------------------
@@ -2150,6 +2183,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       disposeStore();
       destroyed = true;
       offHighlight?.();
+      resized?.disconnect();
       ghost?.dispose();
       ghost = null;
       if (typeof document === "object") document.removeEventListener("keydown", onKey);

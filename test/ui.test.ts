@@ -292,6 +292,71 @@ describe("settings storage", () => {
   });
 });
 
+describe("reading along", () => {
+  /** A chat whose list has sizes (happy-dom has no layout); `grow` is what the browser does after drawing. */
+  function tallChat() {
+    let resized = () => {};
+    const Native = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(callback: () => void) {
+        resized = callback;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    const chat = mountAcpChat(host(), { storage: null });
+    globalThis.ResizeObserver = Native;
+    const list = chat.shadowRoot.querySelector<HTMLElement>(".messages")!;
+    const size = { height: 500, top: 0 };
+    Object.defineProperties(list, {
+      clientHeight: { value: 500 },
+      scrollHeight: { get: () => size.height },
+      scrollTop: { get: () => size.top, set: (v: number) => (size.top = Math.min(v, size.height - 500)) },
+    });
+    return {
+      chat,
+      grow(by: number) {
+        size.height += by;
+        resized();
+      },
+      scroll(to: number) {
+        list.scrollTop = to;
+        list.dispatchEvent(new Event("scroll"));
+      },
+      left: () => size.height - 500 - size.top,
+      list,
+    };
+  }
+
+  test("the list follows what is drawn later, however much, until the user scrolls up", () => {
+    const { chat, grow, scroll, left, list } = tallChat();
+    grow(300);
+    grow(2000);
+    expect(left()).toBe(0);
+    scroll(2290); // a little is enough
+    grow(100);
+    expect(left()).toBe(110);
+    scroll(2360); // back near the end
+    grow(700);
+    expect(left()).toBe(0);
+    list.scrollTop = 1000; // the scroll event has not come yet
+    grow(100);
+    expect(list.scrollTop).toBe(1000);
+    chat.destroy();
+  });
+
+  test("a card opened at the end keeps its place", () => {
+    const { chat, grow, left, list } = tallChat();
+    grow(1000);
+    const summary = list.appendChild(document.createElement("details")).appendChild(document.createElement("summary"));
+    summary.click();
+    grow(400);
+    expect(left()).toBe(400);
+    chat.destroy();
+  });
+});
+
 describe("mountAcpChat", () => {
   let storage: ReturnType<typeof memoryStorage>;
   beforeEach(() => {
