@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import {
   AcpClient,
   AcpError,
+  AcpSessionStore,
   approveAllPermissions,
   createHttpSseTransport,
   type FetchLike,
@@ -601,6 +602,9 @@ const initAnswer = (id: unknown, connection = "conn_x") =>
     { headers: { "content-type": "application/json", "acp-connection-id": connection } },
   );
 const settle = () => new Promise((r) => setTimeout(r, 5));
+const until = async (done: () => boolean) => {
+  while (!done()) await settle();
+};
 const initialize = { jsonrpc: "2.0" as const, id: 1, method: "initialize", params: {} };
 
 describe("Streamable HTTP: close() at each await", () => {
@@ -921,6 +925,98 @@ describe("replies in the POST's response: nothing left hanging", () => {
     await client.initialize();
     await expect(client.request("session/list", {})).rejects.toThrow(/no answer/);
     await client.notify("session/cancel", { sessionId: "s" });
+  });
+
+  describe("a response that ends before its turn", () => {
+    const update = (sessionId: string, u: object) => ({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId, update: u },
+    });
+    const idle = (sessionId: string) =>
+      update(sessionId, { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+    const half = (sessionId: string) =>
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "a1",
+        content: { type: "text", text: "Half" },
+      });
+    /** Each prompt gets a response the test writes to; everything else an empty result. */
+    const scripted = () => {
+      const prompts: { ack: object; body: ReadableStreamDefaultController<Uint8Array>; say: (m: object) => void }[] =
+        [];
+      const { fetchFn } = replyFetch((call) => {
+        const { id, method } = call.body!;
+        const answer = (result: object) => ({ jsonrpc: "2.0", id, result });
+        if (method === "session/new") return Response.json(answer({ sessionId: "s" }));
+        if (method !== "session/prompt") return Response.json(answer({}));
+        const stream = new ReadableStream<Uint8Array>({
+          start(body) {
+            const say = (m: object) => body.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(m)}\n\n`));
+            prompts.push({ ack: answer({ messageId: `u${prompts.length}` }), body, say });
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      });
+      const transport = createHttpSseTransport("http://x/acp", { fetch: fetchFn });
+      let closed: unknown;
+      transport.onClose?.((reason) => (closed = reason ?? "closed"));
+      return { transport, prompts, closed: () => closed };
+    };
+
+    test("closes the transport, so the store shows an error", async () => {
+      for (const reset of [false, true]) {
+        const { transport, prompts } = scripted();
+        using store = new AcpSessionStore({ createTransport: () => transport });
+        const turn = store.send("hi");
+        await until(() => prompts.length === 1);
+        prompts[0]!.say(prompts[0]!.ack);
+        prompts[0]!.say(half("s"));
+        await until(() => store.getSnapshot().messages.length === 2);
+        if (reset) prompts[0]!.body.error(new Error("reset by peer"));
+        else prompts[0]!.body.close();
+        await turn;
+        const { status, error, messages } = store.getSnapshot();
+        expect(status).toBe("error");
+        expect(error).toContain(reset ? "reset by peer" : "ended before the turn did");
+        expect(messages.map((m) => m.text)).toEqual(["hi", "Half"]);
+      }
+    });
+
+    test("not while another response of the session is open, nor after idle", async () => {
+      const { transport, prompts, closed } = scripted();
+      using client = new AcpClient(transport);
+      await client.initialize();
+      const send = (sessionId: string) =>
+        client.request("session/prompt", { sessionId, prompt: [] }).then(settle, () => {});
+      // Steered in: its response is over at once, the turn goes on in the first one.
+      const sent = [send("s"), send("s"), send("other")];
+      await until(() => prompts.length === 3);
+      const [first, steered, other] = prompts as [(typeof prompts)[0], (typeof prompts)[0], (typeof prompts)[0]];
+      first.say(first.ack);
+      steered.say(steered.ack);
+      steered.body.close();
+      // An agent may even end the turn before it acknowledges the prompt.
+      other.say(idle("other"));
+      other.say(other.ack);
+      other.body.close();
+      await Promise.all(sent);
+      await settle();
+      expect(closed()).toBeUndefined();
+      first.say(idle("s"));
+      first.body.close();
+      await settle();
+      expect(closed()).toBeUndefined();
+      // The other session's response cannot bring the end of this one's turn.
+      const more = [send("s"), send("other")];
+      await until(() => prompts.length === 5);
+      prompts[4]!.say(prompts[4]!.ack);
+      prompts[3]!.say(prompts[3]!.ack);
+      await Promise.all(more);
+      prompts[3]!.body.close();
+      await until(() => closed() !== undefined);
+      expect(String(closed())).toContain("ended before the turn did");
+    });
   });
 
   test("a listener that throws lets go of the response", async () => {

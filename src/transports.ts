@@ -262,6 +262,15 @@ const isJsonObject = (value: unknown): value is Json =>
 const sessionIdIn = (value: unknown): string | undefined =>
   isJsonObject(value) && typeof value.sessionId === "string" ? value.sessionId : undefined;
 
+/** The session whose turn a `session/update` with these params ends. */
+const idleSession = (params: unknown): string | undefined =>
+  isJsonObject(params) &&
+  isJsonObject(params.update) &&
+  params.update.sessionUpdate === "state_update" &&
+  params.update.state === "idle"
+    ? sessionIdIn(params)
+    : undefined;
+
 /** A JSON-RPC id as a map key (`1` and `"1"` are different ids). */
 const idKey = (id: unknown): string | undefined =>
   typeof id === "number" ? `n:${id}` : typeof id === "string" ? `s:${id}` : undefined;
@@ -382,8 +391,9 @@ async function readSseStream(
  *   message is POSTed with `Accept: text/event-stream, application/json` and its replies come
  *   in that response, as JSON or as SSE events dispatched as they arrive (so `session/update`
  *   notifications stream in before the final response). A request whose response has none for
- *   it fails. An `Acp-Session-Id` / `Mcp-Session-Id` header from the server is sent back on
- *   later requests.
+ *   it fails, and when the last response that could bring a running turn's end is over, the
+ *   transport closes with the reason. An `Acp-Session-Id` / `Mcp-Session-Id` header from the
+ *   server is sent back on later requests.
  */
 export function createHttpSseTransport(url: string, options: HttpSseTransportOptions = {}): HttpSseTransport {
   const fetchFn: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -403,6 +413,8 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
 
   // Replies in the POST's response
   let replySessionId: string | undefined;
+  /** The responses still being read, and the session each belongs to, when the request named one. */
+  const openReplies = new Set<{ sessionId?: string }>();
 
   // Streamable HTTP
   let connectionId: string | undefined;
@@ -494,7 +506,23 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
 
   // --- Replies in the POST's response --------------------------------------------------------
 
+  /**
+   * A response is over. Only one of the session itself or of no session could still bring the end of
+   * its running turn: without one, nothing would ever settle the turn.
+   */
+  function replyOver(reply: { sessionId?: string }, reason: string): void {
+    openReplies.delete(reply);
+    for (const sessionId of runningSessions) {
+      if ([...openReplies].some((r) => !r.sessionId || r.sessionId === sessionId)) continue;
+      shutDown(reason);
+      return;
+    }
+  }
+
   async function handleReply(message: JsonRpcMessage, response: Response, controller: AbortController): Promise<void> {
+    const sessionId = "method" in message ? sessionIdIn(message.params) : undefined;
+    const reply = { sessionId };
+    openReplies.add(reply);
     // An open SSE body keeps its controller registered until it ends, so close() can abort it.
     let streaming = false;
     try {
@@ -509,8 +537,25 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
 
       const requestId = "method" in message && "id" in message ? idKey(message.id) : undefined;
       let answered = false;
+      let idle = false;
       const deliver = (msg: JsonRpcMessage) => {
-        if (requestId && !("method" in msg) && idKey(msg.id) === requestId) answered = true;
+        if ("method" in msg) {
+          const ended = msg.method === "session/update" ? idleSession(msg.params) : undefined;
+          if (ended) {
+            runningSessions.delete(ended);
+            idle ||= ended === sessionId;
+          }
+        } else if (requestId && idKey(msg.id) === requestId) {
+          answered = true;
+          // A v2 prompt is acknowledged at once, and its turn runs until `idle` (which may even
+          // come first); a v1 prompt's answer (with `stopReason`) ends it.
+          const result = (msg as { result?: unknown }).result;
+          if (isJsonObject(result) && sessionId && "method" in message) {
+            const { method } = message;
+            if (method === "session/prompt" && !idle && !("stopReason" in result)) runningSessions.add(sessionId);
+            if (method === "session/close" || method === "session/delete") runningSessions.delete(sessionId);
+          }
+        }
         dispatch(msg);
       };
       // Nothing else could bring the answer: a request left without one fails.
@@ -526,9 +571,16 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
         // stream is open.
         streaming = true;
         void readSseStream(response.body, deliver)
-          .then(unanswered, (err) => {
-            if (!closed) failRequest(message, errorText(err));
-          })
+          .then(
+            () => {
+              unanswered();
+              replyOver(reply, "The ACP server's response ended before the turn did");
+            },
+            (err) => {
+              if (!closed) failRequest(message, errorText(err));
+              replyOver(reply, `The ACP server's response failed before the turn ended: ${errorText(err)}`);
+            },
+          )
           .finally(() => release(controller));
         return;
       }
@@ -540,7 +592,10 @@ export function createHttpSseTransport(url: string, options: HttpSseTransportOpt
       }
       unanswered();
     } finally {
-      if (!streaming) release(controller);
+      if (!streaming) {
+        release(controller);
+        replyOver(reply, "The ACP server's response ended before the turn did");
+      }
     }
   }
 
