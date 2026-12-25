@@ -384,8 +384,11 @@ describe("createHttpSseTransport over Streamable HTTP", () => {
     transport.close();
     await transport.closed;
     expect(server.log.deletes).toEqual(["conn_1"]);
-    expect(server.connection.main.res).toBeUndefined();
-    expect([...server.connection.sessions.values()].every((box) => !box.res)).toBe(true);
+    // The server sees the end of its streams on their own connections, maybe after the DELETE.
+    const { main, sessions } = server.connection;
+    const open = () => [main, ...sessions.values()].some((box) => box.res);
+    for (let i = 0; i < 200 && open(); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(open()).toBe(false);
     await expect(transport.send({ jsonrpc: "2.0", method: "x" })).rejects.toThrow(/closed/);
     client.dispose();
   });
