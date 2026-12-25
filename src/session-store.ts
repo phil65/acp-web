@@ -131,6 +131,8 @@ interface PendingSend {
   createdAt: number;
 }
 
+const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
 interface AssistantStream {
   assistantId: string;
   messages: MessageParts;
@@ -681,6 +683,24 @@ export class AcpSessionStore {
     return undefined;
   }
 
+  /**
+   * The assistant message to put a tool call update in. Ids are unique in a session, so the call may
+   * be in an earlier message: it goes on in the background after its turn, or a message was
+   * steered in while it ran.
+   */
+  #streamForTool(toolCallId: string, status?: string | null): AssistantStream {
+    const { messages } = this.#snapshot;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const call = messages[i]!.toolCalls.find((t) => t.toolCallId === toolCallId);
+      const stream = call && this.#streams.get(messages[i]!.id);
+      if (!stream) continue;
+      // An agent that does not keep to that and uses the id of a finished call again: a new call.
+      const again = stream.ended && FINISHED.has(call.status) && (status === "pending" || status === "in_progress");
+      return again ? this.#currentStream() : stream;
+    }
+    return this.#currentStream();
+  }
+
   /** A chunk goes on with its message, also behind a steered one, but not with one of an earlier turn. */
   #onAgentChunk(kind: "messages" | "thoughts", messageId: string, content: ContentBlock): void {
     let stream = this.#streamWith(kind, messageId);
@@ -720,7 +740,7 @@ export class AcpSessionStore {
         this.#onAgentMessage("thoughts", u.messageId, u.content);
         break;
       case "tool_call_update": {
-        const stream = this.#currentStream();
+        const stream = this.#streamForTool(u.toolCallId, u.status);
         this.#patchAssistant((m) => {
           const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
           const updatedTools = [...m.toolCalls];
@@ -772,7 +792,7 @@ export class AcpSessionStore {
             toolCalls: updatedTools,
             images: [...stream.messages.images, ...collectToolImages(updatedTools)],
           };
-        });
+        }, stream);
         break;
       }
       case "tool_call_content_chunk":
@@ -794,9 +814,9 @@ export class AcpSessionStore {
               });
             }
             return { ...m, toolCalls: updatedTools };
-          });
+          }, this.#streamForTool(u.toolCallId));
         } else if (u.content.type === "content") {
-          const stream = this.#currentStream();
+          const stream = this.#streamForTool(u.toolCallId);
           const block = u.content.content;
           this.#patchAssistant((m) => {
             const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
@@ -817,7 +837,7 @@ export class AcpSessionStore {
               toolCalls: updatedTools,
               images: [...stream.messages.images, ...collectToolImages(updatedTools)],
             };
-          });
+          }, stream);
         }
         break;
       case "config_option_update":
@@ -838,9 +858,16 @@ export class AcpSessionStore {
           // The turn's `token_usage` updates are its usage; the idle state's `usage` only
           // from an agent that sent none (one in transition sends both, for the same tokens).
           const usage = this.#turnUsage ?? u.usage;
-          if (this.#stream) {
+          // A message steered in last may have got no output of its own: the turn ends with the
+          // assistant message before it.
+          let last = this.#stream;
+          for (const stream of this.#streams.values()) {
+            if (!this.#stream && !stream.ended) last = stream;
+            stream.ended = true;
+          }
+          if (last) {
             const stopReason = u.stopReason ?? "end_turn";
-            this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }));
+            this.#patchAssistant((m) => ({ ...m, stopReason, ...(usage ? { usage } : {}) }), last);
           }
           const nextStatus =
             this.#outstanding === 0 && this.#snapshot.status === "streaming" ? ("ready" as const) : undefined;
@@ -851,7 +878,6 @@ export class AcpSessionStore {
             });
           }
           // The turn is over: anything after it (the next turn) starts a new assistant message.
-          for (const stream of this.#streams.values()) stream.ended = true;
           this.#stream = null;
           this.#turnUsage = null;
           this.#agentIdle = true;

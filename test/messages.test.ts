@@ -172,3 +172,90 @@ describe("messages of one turn", () => {
     expect(message!.resources).toEqual([{ uri: "file:///a.txt", name: "A" }]);
   });
 });
+
+describe("tool call updates that come late", () => {
+  const calls = (store: AcpSessionStore) =>
+    store.getSnapshot().messages.map((m) => [m.role, ...m.toolCalls.map((t) => `${t.title}: ${t.status}`)]);
+  const start = {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "t1",
+    title: "npm run build",
+    kind: "execute",
+    rawInput: { command: "npm run build" },
+    status: "in_progress",
+  };
+
+  test("after the end of the turn they change the call where it is", async () => {
+    let later!: Update;
+    const turn = (update: Update) => {
+      later = update;
+      update(start);
+      update({ ...idle, background: [{ type: "tool_call", toolCallId: "t1" }] });
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+    await store.send("build");
+    const block = (t: string) => ({ type: "content", content: text(t) });
+    later({ sessionUpdate: "tool_call_content_chunk", toolCallId: "t1", content: block("built") });
+    later({
+      sessionUpdate: "tool_call_content_chunk",
+      toolCallId: "t1",
+      content: { type: "diff", changes: [{ operation: "add", path: "/w/out.js" }] },
+    });
+    later({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls(store)).toEqual([["user"], ["assistant", "npm run build: completed"]]);
+    const [call] = store.getSnapshot().messages[1]!.toolCalls;
+    expect(call).toMatchObject({ rawInput: { command: "npm run build" }, content: [text("built")] });
+    expect(call!.diffs).toHaveLength(1);
+    expect(store.getSnapshot().messages[1]!.stopReason).toBe("end_turn");
+  });
+
+  test("after a steered message too, and the answer goes below that message", async () => {
+    const turn = (update: Update, { count }: { count: number }) => {
+      update({ sessionUpdate: "state_update", state: "running" });
+      if (count === 1) {
+        update({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text("Building") });
+        update(start);
+        return;
+      }
+      update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" });
+      update({ sessionUpdate: "agent_message_chunk", messageId: "m2", content: text("Done.") });
+      update(idle);
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+    const first = store.send("build");
+    while (store.getSnapshot().messages.length < 2) await new Promise((r) => setTimeout(r, 0));
+    await store.send("use npm ci", { delivery: "steer" });
+    await first;
+    expect(calls(store)).toEqual([["user"], ["assistant", "npm run build: completed"], ["user"], ["assistant"]]);
+    expect(store.getSnapshot().messages.map((m) => m.text)).toEqual(["build", "Building", "use npm ci", "Done."]);
+  });
+
+  test("a turn that ends without output after a steered message ends with the message before it", async () => {
+    const turn = (update: Update, { count }: { count: number }) => {
+      if (count === 1) return update(start);
+      update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" });
+      update(idle);
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+    const first = store.send("build");
+    while (store.getSnapshot().messages.length < 2) await new Promise((r) => setTimeout(r, 0));
+    await store.send("and stop then", { delivery: "steer" });
+    await first;
+    expect(calls(store)).toEqual([["user"], ["assistant", "npm run build: completed"], ["user"]]);
+    expect(store.getSnapshot().messages[1]!.stopReason).toBe("end_turn");
+  });
+
+  test("an id used again for a new call in a later turn starts that call there", async () => {
+    const turn = (update: Update) => {
+      update(start);
+      update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" });
+      update(idle);
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+    await store.send("one");
+    await store.send("two");
+    const call = "npm run build: completed";
+    expect(calls(store)).toEqual([["user"], ["assistant", call], ["user"], ["assistant", call]]);
+  });
+});
