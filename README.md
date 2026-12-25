@@ -505,7 +505,9 @@ Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp
 `acp-ghost-suggestion` (`{ text, source }`) and `acp-ghost-accepted` (`{ text, source, partial }`).
 
 **Going on with a conversation.** Keep the session's id when the chat connects, and resume it later,
-e.g. after a reload. The agent has to support `session/resume`; the replayed past fires no events:
+e.g. after a reload. The agent has to support `session/resume`, or `session/load` if it speaks ACP v1 (with
+only v1's `session/resume` the session goes on, but its past is not shown). The replayed past fires no
+events:
 
 ```ts
 el.addEventListener("acp-connect", (e) => localStorage.setItem("chat", e.detail.snapshot.sessionId));
