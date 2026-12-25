@@ -574,6 +574,71 @@ describe("a message or connection that fails", () => {
   });
 });
 
+describe("reading along", () => {
+  /** A chat whose list has sizes (happy-dom has no layout); `grow` is what the browser does after drawing. */
+  function tallChat() {
+    let resized = () => {};
+    const Native = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(callback: () => void) {
+        resized = callback;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    const chat = mountAcpChat(host(), { storage: null });
+    globalThis.ResizeObserver = Native;
+    const list = chat.shadowRoot.querySelector<HTMLElement>(".messages")!;
+    const size = { height: 500, top: 0 };
+    Object.defineProperties(list, {
+      clientHeight: { value: 500 },
+      scrollHeight: { get: () => size.height },
+      scrollTop: { get: () => size.top, set: (v: number) => (size.top = Math.min(v, size.height - 500)) },
+    });
+    return {
+      chat,
+      grow(by: number) {
+        size.height += by;
+        resized();
+      },
+      scroll(to: number) {
+        list.scrollTop = to;
+        list.dispatchEvent(new Event("scroll"));
+      },
+      left: () => size.height - 500 - size.top,
+      list,
+    };
+  }
+
+  test("the list follows what is drawn later, however much, until the user scrolls up", () => {
+    const { chat, grow, scroll, left, list } = tallChat();
+    grow(300);
+    grow(2000);
+    expect(left()).toBe(0);
+    scroll(2290); // a little is enough
+    grow(100);
+    expect(left()).toBe(110);
+    scroll(2360); // back near the end
+    grow(700);
+    expect(left()).toBe(0);
+    list.scrollTop = 1000; // the scroll event has not come yet
+    grow(100);
+    expect(list.scrollTop).toBe(1000);
+    chat.destroy();
+  });
+
+  test("a card opened at the end keeps its place", () => {
+    const { chat, grow, left, list } = tallChat();
+    grow(1000);
+    const summary = list.appendChild(document.createElement("details")).appendChild(document.createElement("summary"));
+    summary.click();
+    grow(400);
+    expect(left()).toBe(400);
+    chat.destroy();
+  });
+});
+
 describe("mountAcpChat", () => {
   let storage: ReturnType<typeof memoryStorage>;
   beforeEach(() => {
@@ -838,6 +903,134 @@ describe("mountAcpChat", () => {
     await sending;
     expect(chat.shadowRoot.querySelector(".permission")).toBeNull();
     expect((answer as unknown as { result: unknown }).result).toEqual({ outcome: { outcome: "cancelled" } });
+    chat.destroy();
+  });
+
+  test("an image opens from the keyboard too, in a dialog that can be closed", async () => {
+    const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+    const agent = mockAgent({}, async (send, id) => {
+      const update = { sessionUpdate: "agent_message", messageId: "a", content: [image] };
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update } } as never);
+      finish(send, id, "Here.");
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    await chat.send("draw");
+    await until(() => chat.shadowRoot.querySelector(".gallery img"));
+    chat.shadowRoot.querySelector<HTMLButtonElement>(".gallery button")!.click();
+    const dialog = chat.shadowRoot.querySelector("dialog")!;
+    expect(dialog.open).toBe(true);
+    expect(dialog.querySelector("img")!.getAttribute("src")).toBe("data:image/png;base64,AAAA");
+    dialog.querySelector("button")!.click();
+    expect(dialog.open).toBe(false);
+    chat.destroy();
+  });
+
+  test("notices, waiting messages and the activity stay as they are while an answer streams in", async () => {
+    let send!: (m: object) => void;
+    const chat = mountAcpChat(host(), {
+      storage: null,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example" },
+      tools: [{ name: "t", handler: () => "" }],
+      systemPrompt: "Be brief.",
+      createTransport: () => {
+        const [client, side] = createMemoryTransportPair();
+        send = (m) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        let prompts = 0;
+        side.onMessage((raw) => {
+          const { id, method } = raw as unknown as { id: number; method: string };
+          const capabilities = { session: { prompt: { delivery: { queue: {} } } } };
+          if (method === "initialize")
+            send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities } });
+          if (method === "session/new") send({ id, result: { sessionId: "s" } });
+          if (method === "session/prompt" && prompts++ === 0) send({ id, result: { messageId: "u1" } });
+        });
+        return client;
+      },
+    });
+    const { shadowRoot: root } = chat;
+    void chat.send("one");
+    await until(() => chat.store?.getSnapshot().messages.length);
+    void chat.send("two");
+    const update = (text: string) => {
+      const content = { type: "text", text };
+      const chunk = { sessionUpdate: "agent_thought_chunk", messageId: "a", content };
+      send({ method: "session/update", params: { sessionId: "s", update: chunk } });
+    };
+    update("Hm");
+    await until(() => root.querySelector(".msg-assistant"));
+    const nodes = () => [
+      ...Array.from(root.querySelectorAll(".notice, .msg-pending, .activity > span:last-child"), (el) => el.firstChild),
+      ...Array.from(root.querySelectorAll(".notice, .msg-pending")),
+    ];
+    const before = nodes();
+    expect(before).toHaveLength(7);
+    update("m, I see");
+    await until(() => chat.store!.getSnapshot().messages.at(-1)!.thoughts === "Hmm, I see");
+    nodes().forEach((node, i) => expect(node === before[i]).toBe(true));
+    chat.destroy();
+  });
+
+  test("the focus stays with the options when one changes, and goes on after a permission", async () => {
+    const [client, side] = createMemoryTransportPair();
+    const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+    const values = ["m1", "m2", "m3"].map((value) => ({ value, name: value }));
+    const configOptions = (currentValue: string) => [
+      { configId: "model", name: "Model", type: "select", currentValue, options: values },
+    ];
+    const changes: { id: number; value: string }[] = [];
+    side.onMessage((raw) => {
+      const { id, method, params } = raw as unknown as { id: number; method: string; params: { value: string } };
+      if (method === "initialize")
+        send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } } });
+      if (method === "session/new") send({ id, result: { sessionId: "s", configOptions: configOptions("m1") } });
+      if (method === "session/set_config_option") changes.push({ id, value: params.value });
+    });
+    const chat = mountAcpChat(host(), {
+      storage: null,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example" },
+      createTransport: () => client,
+    });
+    const { shadowRoot: root } = chat;
+    await chat.connect();
+    const select = () => root.querySelector<HTMLSelectElement>(".options select")!;
+    select().focus();
+    const pick = (value: string) => {
+      select().value = value;
+      select().dispatchEvent(new Event("change"));
+    };
+    pick("m2");
+    pick("m3");
+    await until(() => changes.length === 2);
+    expect([select().disabled, root.activeElement]).toEqual([false, select()]);
+    // The answer to the first pick must not set the control back.
+    for (const { id, value } of changes) {
+      send({ id, result: { configOptions: configOptions(value) } });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(select().value).toBe("m3");
+    }
+    await until(() => !root.querySelector("[aria-busy]"));
+    expect(root.activeElement).toBe(select());
+
+    for (const id of ["p1", "p2"]) {
+      const options = [{ optionId: "y", name: "Allow", kind: "allow_once" }];
+      send({ id, method: "session/request_permission", params: { sessionId: "s", title: id, options } });
+    }
+    const cards = () => Array.from(root.querySelectorAll<HTMLElement>(".permission"));
+    const answer = () => {
+      const button = cards()[0]!.querySelector("button")!;
+      button.focus();
+      button.click();
+    };
+    await until(() => cards().length === 2);
+    answer();
+    expect(root.activeElement).toBe(cards()[0]!);
+    answer();
+    expect(root.activeElement).toBe(root.querySelector("textarea"));
     chat.destroy();
   });
 
@@ -1728,7 +1921,7 @@ describe("prompts and resources", () => {
     const tags = Array.from(chat.shadowRoot.querySelectorAll(".menu-item .menu-tag")).map((t) => t.textContent);
     expect(tags).toEqual(["page", "page", "agent", "agent"]);
     expect(chat.shadowRoot.querySelector(".menu-item .menu-hint")?.textContent).toBe("<file> [focus]");
-    expect(composerInput(chat).getAttribute("aria-expanded")).toBe("true");
+    expect(composerInput(chat).getAttribute("aria-activedescendant")).toBe("acp-menu-0");
     type(chat, "/rev");
     expect(menuItems(chat)).toEqual(["/review", "/review-pr"]);
     type(chat, "/comp");
