@@ -22,6 +22,7 @@ import {
   type QuotaStatusResponse,
   type SessionConfigOption,
   type SessionUpdate,
+  type SessionUpdateNotification,
   type StopReason,
   type Usage,
   type UsageState,
@@ -316,20 +317,20 @@ export class AcpSessionStore {
           if (this.#client === client) this.#setState({ quota });
         });
 
-        // Commands an agent announces right after `session/new`, before the store listens.
-        let earlyCommands: AvailableCommand[] | undefined;
-        const offEarly = client.onUpdate((n) => {
-          if (n.update.sessionUpdate === "available_commands_update") earlyCommands = n.update.availableCommands;
-        });
+        // Updates an agent sends right behind its `session/new` answer: they arrive before the
+        // answer is handled here, so they wait until the session is known.
+        const early: SessionUpdateNotification[] = [];
+        const offEarly = client.onUpdate((n) => early.push(n));
         const initRes = await client.initialize();
         // Quota belongs to the connection, not the session: asked for at once, never awaited (a
         // failure only means the quota is unknown).
         if (client.supportsQuota) client.quotaStatus().catch(() => {});
-        const sessRes = await client.newSession(this.#options.sessionParams).finally(offEarly);
+        const sessRes = await client.newSession(this.#options.sessionParams);
         if (generation !== this.#generation) throw new Error("AcpSessionStore was reset while connecting");
         client.onUpdate((n) => {
           if (n.sessionId === sessRes.sessionId && this.#client === client) this.#onSessionUpdate(n.update);
         });
+        offEarly();
 
         this.#setState({
           status: this.#outstanding > 0 ? "streaming" : "ready",
@@ -338,9 +339,16 @@ export class AcpSessionStore {
           agentCapabilities: initRes.capabilities ?? null,
           promptDelivery: client.promptDelivery,
           configOptions: sessRes.configOptions ?? [],
-          availableCommands: earlyCommands ?? sessRes.availableCommands ?? [],
+          availableCommands: sessRes.availableCommands ?? [],
           error: null,
         });
+        // Initial options that were set one by one came after the early updates: they stay.
+        const optionsSet = !client.supportsSessionOptions && this.#options.sessionParams?.configOptions?.length;
+        for (const { sessionId, update } of early) {
+          if (sessionId !== sessRes.sessionId) continue;
+          if (update.sessionUpdate === "config_option_update" && optionsSet) continue;
+          this.#onSessionUpdate(update);
+        }
         return sessRes.sessionId;
       } catch (err) {
         // After `reset()` / `dispose()` the failure belongs to a client that is already gone.

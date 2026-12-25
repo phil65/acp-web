@@ -259,3 +259,63 @@ describe("tool call updates that come late", () => {
     expect(calls(store)).toEqual([["user"], ["assistant", call], ["user"], ["assistant", call]]);
   });
 });
+
+describe("updates right behind the session/new answer", () => {
+  const option = (currentValue: string) => [
+    {
+      configId: "mode",
+      name: "Mode",
+      type: "select",
+      currentValue,
+      options: ["ask", "code"].map((value) => ({ value, name: value })),
+    },
+  ];
+  /** Sends the updates in the same tick as its answer to `session/new`. */
+  function earlyAgent() {
+    const [client, side] = createMemoryTransportPair();
+    const send: Send = (m) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+    const update = (sessionId: string, u: object) =>
+      send({ method: "session/update", params: { sessionId, update: u } });
+    side.onMessage((m) => {
+      if (!("method" in m) || !("id" in m)) return;
+      const { id, method } = m;
+      if (method === "initialize")
+        send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } } });
+      if (method === "session/set_config_option")
+        send({ id, result: { configOptions: option((m.params as { value: string }).value) } });
+      if (method !== "session/new") return;
+      send({ id, result: { sessionId: "s", configOptions: option("ask"), availableCommands: [] } });
+      const command = { type: "command", name: "review", description: "Review" };
+      update("other", { sessionUpdate: "usage_update", used: 9, size: 10 });
+      update("s", { sessionUpdate: "available_commands_update", availableCommands: [command] });
+      update("s", { sessionUpdate: "config_option_update", configOptions: option("code") });
+      update("s", { sessionUpdate: "usage_update", used: 1200, size: 200000 });
+    });
+    return client;
+  }
+
+  test("they are applied once the session is known", async () => {
+    const seen: string[] = [];
+    using store = new AcpSessionStore({
+      createTransport: earlyAgent,
+      onUpdate: (u) => seen.push(u.sessionUpdate),
+    });
+    await store.connect();
+    const snapshot = store.getSnapshot();
+    expect(snapshot.configOptions[0]!.currentValue).toBe("code");
+    expect(snapshot.context).toMatchObject({ used: 1200, size: 200000 });
+    expect(snapshot.availableCommands.map((c) => c.name)).toEqual(["review"]);
+    expect(snapshot.status).toBe("ready");
+    expect(seen).toEqual(["available_commands_update", "config_option_update", "usage_update"]);
+  });
+
+  test("an initial option set after them stays", async () => {
+    using store = new AcpSessionStore({
+      createTransport: earlyAgent,
+      sessionParams: { configOptions: [{ configId: "mode", type: "id", value: "ask" }] },
+    });
+    await store.connect();
+    expect(store.getSnapshot().configOptions[0]!.currentValue).toBe("ask");
+    expect(store.getSnapshot().context).toMatchObject({ used: 1200 });
+  });
+});
