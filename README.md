@@ -334,6 +334,15 @@ without someone agreeing. Ask the user, or pass `onPermissionRequest: approveAll
 auto-approve explicitly only where the agent may act unattended. The in-browser BYOK agent never
 requests permissions.
 
+An agent may ask with little more than a tool call's id (codex-acp does), so the handler gets
+`subject.toolCall` with everything the agent sent about that call before: title, `rawInput`,
+`locations` and `content` with its diffs. A handler that asks a person should show all of it: the
+whole input, and for a file edit the lines that change. A diff has them as `patch.text` (ACP v2) or
+as `oldText` and `newText` (v1 agents, kept by the compat layer); `renderDiffView(diff, element,
+{ complete: true })` from `acp-web/ui` shows either. The chat's own prompt does this: it shows the
+input and the changes in full, in a scroll area, and marks invisible and direction-changing
+characters with their code point.
+
 ### 5. React Hook (`acp-web/react`) & Headless `AcpSessionStore`
 
 ```tsx
@@ -658,7 +667,8 @@ mountAcpChat(el, { highlight: { langs: ["typescript", "toml"], load } });
 **Diffs.** A tool call's ACP `diff` content shows as the list of changed files (operation, path,
 `old → new` for moves and copies) and, when the agent sends a `patch`, a unified view per file: hunks,
 added and removed lines, files folded when the patch is long, highlighted when `highlight` is on.
-The chat computes no diffs itself; patch text is only ever set as text. For a richer view, pass
+Of the old and new text an ACP v1 agent sends, it shows the part that differs. The chat computes no
+diffs itself; patch text is only ever set as text. For a richer view, pass
 `renderDiff(diff, element)`, for example with [`@pierre/diffs`](https://diffs.com) (heavier: it
 brings Shiki and more, so it is not a dependency here).
 

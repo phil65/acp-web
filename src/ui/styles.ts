@@ -235,10 +235,22 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
   border: 1px solid color-mix(in srgb, var(--_warn) 50%, var(--_border));
   background: color-mix(in srgb, var(--_warn) 7%, var(--_bg));
 }
-.permission-title { font-weight: 600; }
+/* One scroll area for all of the request, so that the buttons stay in view. Nothing in it is cut:
+   long lines wrap, and code reads in the order it was sent whatever its script. */
+.permission-body { display: flex; flex-direction: column; gap: 8px; max-height: min(420px, 50vh); overflow: auto; }
+.permission-title { font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+.permission-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .permission pre {
-  margin: 0; max-height: 180px; overflow: auto; padding: 6px 8px; border-radius: 6px;
-  font: 11.5px/1.45 var(--_mono); background: var(--_code-bg); white-space: pre-wrap; word-break: break-word;
+  margin: 0; padding: 6px 8px; border-radius: 6px; flex-shrink: 0;
+  font: 11.5px/1.45 var(--_mono); background: var(--_code-bg); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.permission pre, .permission .diff-path, .permission .diff-code { direction: ltr; unicode-bidi: bidi-override; }
+.permission .diff-body { max-height: none; }
+.permission .diff-line { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.permission .diff-path { white-space: pre-wrap; overflow-wrap: anywhere; }
+.hidden-char {
+  padding: 0 3px; border-radius: 3px; font: 0.85em var(--_mono); color: var(--_text);
+  background: color-mix(in srgb, var(--_warn) 35%, transparent);
 }
 .permission .row button.allow { border-color: var(--_ok); }
 .permission .row button.reject { border-color: color-mix(in srgb, var(--_danger) 60%, var(--_border)); }
@@ -365,7 +377,6 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 .diff-sign { display: inline-block; width: 1.2em; color: var(--_muted); user-select: none; }
 .diff-line.add .diff-sign { color: var(--_ok); }
 .diff-line.del .diff-sign { color: var(--_danger); }
-.diff-text { margin: 0; padding: 6px 8px; max-height: 300px; overflow: auto; font: 11.5px/1.5 var(--_mono); white-space: pre; }
 
 /* Markdown (words' DOM renderer: data-markdown="…" elements). */
 .md { overflow-wrap: anywhere; }

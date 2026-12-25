@@ -13,6 +13,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionConfigOption,
+  ToolCallUpdate,
 } from "../protocol.js";
 import {
   AcpSessionStore,
@@ -57,6 +58,7 @@ import {
   type SettingsStorage,
 } from "./settings.js";
 import { CHAT_CSS } from "./styles.js";
+import { visibleText } from "./visible.js";
 
 /** Renders a tool call's own content (e.g. a preview) into `element`, again on every update. */
 export type ToolRenderer = (ctx: { toolCall: CollectedToolCall; element: HTMLElement; chat: AcpChat }) => void;
@@ -1150,12 +1152,42 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   ): Promise<RequestPermissionResponse> {
     return new Promise((resolve) => {
       const subject = params.subject;
-      let detail = "";
-      if (subject?.type === "command") detail = `$ ${subject.command}\n(in ${subject.cwd})`;
-      else if (subject?.type === "tool_call" && subject.toolCall?.rawInput !== undefined) {
-        detail = JSON.stringify(subject.toolCall.rawInput, null, 2).slice(0, 2000);
-      }
       const what = params.title || (subject?.type === "tool_call" ? subject.toolCall?.title : "") || "an action";
+      const title = h("div", { class: "permission-title" }, "The agent wants to: ");
+      title.append(visibleText(what));
+      const body = h("div", { class: "permission-body", tabindex: "0" }, title);
+      if (params.description) {
+        const description = h("div", { class: "permission-text muted" });
+        description.append(visibleText(params.description));
+        body.append(description);
+      }
+      if (subject?.type === "tool_call") {
+        const details = subject.toolCall ? toolCallDetails(subject.toolCall, what) : [];
+        if (details.length === 0) details.push(h("div", { class: "muted", text: "The agent sent no details." }));
+        body.append(...details);
+      } else if (subject) {
+        // A kind of request this chat does not know shows as the agent sent it.
+        const pre = h("pre");
+        pre.append(
+          visibleText(
+            subject.type === "command"
+              ? `$ ${subject.command}\n(in ${subject.cwd})`
+              : JSON.stringify(subject as unknown, null, 2),
+          ),
+        );
+        body.append(pre);
+      }
+      const more = h("div", {
+        class: "small muted",
+        text: "There is more below: scroll to see all of it.",
+        hidden: true,
+      });
+      const updateMore = () => {
+        more.hidden = body.scrollHeight - body.clientHeight - body.scrollTop < 8;
+      };
+      body.addEventListener("scroll", updateMore);
+      body.addEventListener("toggle", updateMore, true); // a file of a diff was folded
+
       const entry = { el: h("div"), resolve: (r: RequestPermissionResponse) => resolve(r) };
       const finish = (r: RequestPermissionResponse, click?: MouseEvent) => {
         if (!pendingPermissions.delete(entry)) return;
@@ -1167,14 +1199,15 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         resolve(r);
         render();
       };
-      const buttons = params.options.map((o) =>
-        h("button", {
+      const buttons = params.options.map((o) => {
+        const button = h("button", {
           type: "button",
           class: o.kind.startsWith("allow") ? "allow" : o.kind.startsWith("reject") ? "reject" : "",
-          text: o.name,
           onclick: (e: MouseEvent) => finish({ outcome: { outcome: "selected", optionId: o.optionId } }, e),
-        }),
-      );
+        });
+        button.append(visibleText(o.name));
+        return button;
+      });
       if (buttons.length === 0) {
         buttons.push(
           h("button", {
@@ -1193,17 +1226,53 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           "aria-label": "Permission request",
           tabindex: "-1",
         },
-        h("div", { class: "permission-title", text: `The agent wants to: ${what}` }),
-        params.description ? h("div", { class: "muted", text: params.description }) : null,
-        detail ? h("pre", { text: detail }) : null,
+        body,
+        more,
         h("div", { class: "row" }, ...buttons),
       );
       pendingPermissions.add(entry);
       signal.addEventListener("abort", () => finish({ outcome: { outcome: "cancelled" } }));
       permissionsEl.append(entry.el);
+      // Also runs when the chat is opened or its width changes.
+      if (typeof ResizeObserver === "function") new ResizeObserver(updateMore).observe(body);
       render();
       scrollToEnd();
     });
+  }
+
+  /** What a tool call that needs permission does: everything the agent said about it. */
+  function toolCallDetails(call: ToolCallUpdate, shownTitle: string): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    const block = (label: string, text: string) => {
+      const pre = h("pre");
+      pre.append(visibleText(text));
+      out.push(h("div", { class: "small muted", text: label }), pre);
+    };
+    const name = call.title || call.name;
+    if (name && name !== shownTitle) {
+      const line = h("div", { class: "permission-text" });
+      line.append(visibleText(name));
+      out.push(line);
+    }
+    const listed = new Set<string>();
+    for (const item of call.content ?? []) {
+      if (item.type === "diff") {
+        for (const change of item.changes ?? []) if (change.path) listed.add(change.path);
+        const box = h("div", { part: "diff" });
+        renderDiffView(item, box, { complete: true });
+        out.push(box);
+      } else if (item.type === "content" && item.content?.type === "text") {
+        block("Details", item.content.text);
+      } else if (item.type === "content" && item.content?.type === "image") {
+        out.push(imageEl(`data:${item.content.mimeType};base64,${item.content.data}`, "Image"));
+      } else {
+        block("Details", JSON.stringify(item, null, 2));
+      }
+    }
+    const paths = (call.locations ?? []).map((l) => l.path).filter((path) => path && !listed.has(path));
+    if (paths.length > 0) block("Files", paths.join("\n"));
+    if (call.rawInput !== undefined && call.rawInput !== null) block("Input", JSON.stringify(call.rawInput, null, 2));
+    return out;
   }
 
   // ----- messages --------------------------------------------------------------------------
