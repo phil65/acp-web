@@ -269,7 +269,7 @@ describe("settings storage", () => {
     const s = loadSettings(store, "k", defaultSettings());
     expect(s.apiKey).toBe("sk-1");
     expect(s.mode).toBe("bridge");
-    expect(s.model).toBe("anthropic/claude-sonnet-4");
+    expect(s.model).toBe(defaultSettings().model);
     expect("evil" in s).toBe(false);
     expect(loadSettings(memoryStorage({ k: "not json" }), "k", defaultSettings()).apiKey).toBe("");
   });
@@ -289,6 +289,60 @@ describe("settings storage", () => {
     expect(saved.provider).toBe("openrouter");
     expect(form.hidden).toBe(true);
     chat.destroy();
+  });
+
+  test("the presets' default model is one of their models", () => {
+    for (const p of ui.DEFAULT_PROVIDERS) if (!p.custom) expect(p.models!.map((m) => m.id)).toContain(p.defaultModel);
+  });
+
+  test("a saved default that was retired is replaced, a picked model and an app's own preset are not", () => {
+    const model = (saved: object, options = {}) => {
+      const chat = mountAcpChat(host(), {
+        storage: memoryStorage({ k: JSON.stringify(saved) }),
+        storageKey: "k",
+        ...options,
+      });
+      const { settings } = chat;
+      chat.destroy();
+      return settings.model;
+    };
+    const old = { provider: "anthropic", model: "claude-sonnet-4-20250514" };
+    expect(model(old)).not.toBe(old.model);
+    expect(model(old)).toBe(ui.DEFAULT_PROVIDERS.find((p) => p.id === "anthropic")!.defaultModel);
+    expect(model({ ...old, model: "claude-opus-4-8" })).toBe("claude-opus-4-8");
+    const providers = [{ id: "anthropic", label: "Proxy", baseUrl: "https://proxy.example/v1", defaultModel: "x" }];
+    expect(model(old, { providers })).toBe(old.model);
+  });
+
+  test("a default the provider's list lacks gives way to a listed preset model, and that is saved", async () => {
+    const providers = [
+      {
+        id: "p",
+        label: "P",
+        baseUrl: "https://p.example/v1",
+        defaultModel: "retired",
+        models: [{ id: "retired" }, { id: "gone-too" }, { id: "current" }],
+      },
+    ];
+    const asked: unknown[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      if (String(url).endsWith("/models"))
+        return new NativeResponse(JSON.stringify({ data: [{ id: "a" }, { id: "current" }] }));
+      asked.push(JSON.parse(String(init?.body)).model);
+      return sse([{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }, "[DONE]"]);
+    };
+    const run = async (model?: string) => {
+      const storage = memoryStorage({ k: JSON.stringify({ apiKey: "key", ...(model ? { model } : {}) }) });
+      const chat = mountAcpChat(host(), { storage, storageKey: "k", providers, fetch });
+      await chat.connect();
+      await until(() => JSON.stringify(chat.store!.getSnapshot().configOptions).includes('"a"'));
+      await chat.send("hi");
+      const { settings } = chat;
+      chat.destroy();
+      return [asked.pop(), settings.model, JSON.parse(storage.data.get("k")!).model];
+    };
+    expect(await run()).toEqual(["current", "current", "current"]);
+    expect(await run("my-own")).toEqual(["my-own", "my-own", "my-own"]); // picked by the user: stays
   });
 });
 

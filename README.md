@@ -72,7 +72,7 @@ const transport = createByokTransport({
   apiKey: userApiKey,
   // provider: "openai" (default: OpenRouter/OpenAI/Ollama) | "anthropic" | "gemini"
   provider: "openai",
-  model: "anthropic/claude-sonnet-4",
+  model: "~anthropic/claude-sonnet-latest",
   baseUrl: "https://openrouter.ai/api/v1",
   systemPrompt: "You are a helpful coding & CAD assistant.",
   storage: window.localStorage, // optional: persist sessions across page reloads
@@ -89,8 +89,8 @@ const transport = createByokTransport({
 });
 
 // Direct Anthropic or Gemini browser CORS calls:
-// createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" })
-// createByokTransport({ provider: "gemini",    apiKey, model: "gemini-2.5-pro" })
+// createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-5-6" })
+// createByokTransport({ provider: "gemini",    apiKey, model: "gemini-flash-latest" })
 
 const client = new AcpClient(transport);
 await client.initialize();
@@ -116,11 +116,16 @@ Every BYOK session has a `model` config option (`configOptions`, change it with 
 
 The list is read without code per provider: OpenAI's shape (`{ data: [{ id }] }`) with OpenRouter's fields (`name`, `description`, `context_length`, `pricing`, `architecture.output_modalities`) and the other spellings of the same facts (Vercel AI Gateway's `context_window` / `modalities` / `type`, Anthropic's `display_name`, Gemini's `models/…` names). What a list doesn't have is left out: plain OpenAI gives ids, OpenRouter context size and prices (shown in the option's description). Models that don't output text are filtered out, and lists above 20 models are grouped by vendor prefix (`anthropic/…`). With `storage`, a loaded list is reused for 24 hours.
 
+Providers retire models: prefer an alias that goes on with the newest one, such as OpenRouter's
+`~anthropic/claude-sonnet-latest` or Gemini's `gemini-flash-latest`. OpenAI's larger current models (GPT-6 Astra, GPT-6.1
+Sol and later) call tools over its Responses API only, which this agent does not speak, so with tools they work through OpenRouter.
+
 ```ts
 createByokTransport({
   apiKey,
-  model: "anthropic/claude-sonnet-4",
-  availableModels: [{ id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" }], // until the list is there
+  model: "~anthropic/claude-sonnet-latest",
+  availableModels: [{ id: "~anthropic/claude-sonnet-latest", name: "Claude Sonnet" }], // until the list is there
+  fallbackModels: ["anthropic/claude-sonnet-5.6"], // when the provider no longer lists `model`
   // true: provider list, availableModels as fallback | false: availableModels only | your own source:
   // discoverModels: async ({ baseUrl, apiKey, fetch }) => [{ id: "my-model", name: "My model" }],
   discoverModels: true,
@@ -157,7 +162,7 @@ import { AcpClient, createByokTransport } from "acp-web";
 
 const transport = createByokTransport({
   apiKey: userOpenRouterKey,
-  model: "anthropic/claude-sonnet-4",
+  model: "~anthropic/claude-sonnet-latest",
   mcpHandlers: [createMcpHandler()],
 });
 
@@ -339,7 +344,7 @@ export function ChatPanel({ apiKey }: { apiKey: string }) {
   const { messages, pending, status, send, withdraw, cancel, setModel } = useAcpSession({
     resetKey: apiKey,
     createTransport: () =>
-      createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" }),
+      createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-5-6" }),
   });
   // Render messages (text, thoughts, toolCalls, images) and call send("...")!
 }
@@ -591,7 +596,7 @@ mountAcpChat(el, {
   message; `max_tokens` 24, one line) to the user's BYOK provider, in BYOK mode only. It is a paid
   request like the messages, and the setting says so. The model is `ghost.model`, else the preset's
   `ghostModel`, else a small fast default per provider (`google/gemini-2.5-flash-lite` on
-  OpenRouter and Gemini, `gpt-4.1-nano` on OpenAI, `claude-haiku-5-5` on Anthropic), else the
+  OpenRouter, `gpt-6-luna` on OpenAI, `claude-haiku-5-5` on Anthropic, `gemini-3.5-flash-lite` on Gemini), else the
   chat's own model (Ollama, custom URLs). `"builtin"` uses the browser's built-in model (Chrome's
   [Prompt API](https://developer.chrome.com/docs/ai/prompt-api), Gemini Nano) on the device, only
   when it reports `available`: it never starts the model download itself, and other browsers get no

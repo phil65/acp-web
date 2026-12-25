@@ -35,10 +35,14 @@ export interface ProviderPreset {
   api?: ByokProvider;
   /** Empty for a `custom` preset (the user enters it). */
   baseUrl: string;
+  /** Prefer an alias of the provider that goes on with its newest model: a dated id gets retired. */
   defaultModel: string;
   /** A small fast model for ghost-text suggestions (`ghost: { source: "byok" }`). */
   ghostModel?: string;
-  /** Shown in the Model option until the provider's own list (`/models`) arrives. */
+  /**
+   * Shown in the Model option until the provider's own list (`/models`) arrives. When that list
+   * lacks `defaultModel`, the first of these that it has takes its place.
+   */
   models?: ModelInfo[];
   /** Default `true`; local servers usually run without a key. */
   keyRequired?: boolean;
@@ -54,12 +58,13 @@ export const DEFAULT_PROVIDERS: ProviderPreset[] = [
     id: "openrouter",
     label: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1",
-    defaultModel: "anthropic/claude-sonnet-4",
+    // https://openrouter.ai/docs/guides/routing/routers/latest-resolution
+    defaultModel: "~anthropic/claude-sonnet-latest",
     models: [
-      { id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" },
-      { id: "google/gemini-2.5-pro", name: "Gemini 2.5 Pro" },
-      { id: "openai/gpt-4.1", name: "GPT-4.1" },
-      { id: "deepseek/deepseek-r1", name: "DeepSeek R1" },
+      { id: "~anthropic/claude-sonnet-latest", name: "Claude Sonnet (latest)" },
+      { id: "~google/gemini-flash-latest", name: "Gemini Flash (latest)" },
+      { id: "~openai/gpt-sol-latest", name: "GPT Sol (latest)" },
+      { id: "~deepseek/deepseek-pro-latest", name: "DeepSeek Pro (latest)" },
     ],
     keyPlaceholder: "sk-or-v1-…",
     headers: ({ appName }) => ({
@@ -71,11 +76,12 @@ export const DEFAULT_PROVIDERS: ProviderPreset[] = [
     id: "openai",
     label: "OpenAI",
     baseUrl: "https://api.openai.com/v1",
-    defaultModel: "gpt-4.1",
+    // Not Astra or the newer Sol: they call tools over the Responses API only.
+    defaultModel: "gpt-6-luna",
     models: [
-      { id: "gpt-4.1", name: "GPT-4.1" },
-      { id: "gpt-4.1-mini", name: "GPT-4.1 Mini" },
-      { id: "o4-mini", name: "o4-mini" },
+      { id: "gpt-6-luna", name: "GPT-6 Luna" },
+      { id: "gpt-6-sol", name: "GPT-6 Sol" },
+      { id: "gpt-5.4-mini", name: "GPT-5.4 mini" },
     ],
     keyPlaceholder: "sk-…",
   },
@@ -84,8 +90,12 @@ export const DEFAULT_PROVIDERS: ProviderPreset[] = [
     label: "Anthropic",
     api: "anthropic",
     baseUrl: "https://api.anthropic.com/v1",
-    defaultModel: "claude-sonnet-4-20250514",
-    models: [{ id: "claude-sonnet-4-20250514", name: "Claude Sonnet 4" }],
+    defaultModel: "claude-sonnet-5-6",
+    models: [
+      { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6" },
+      { id: "claude-opus-5-6", name: "Claude Opus 5.6" },
+      { id: "claude-haiku-5-5", name: "Claude Haiku 5.5" },
+    ],
     keyPlaceholder: "sk-ant-…",
   },
   {
@@ -93,8 +103,13 @@ export const DEFAULT_PROVIDERS: ProviderPreset[] = [
     label: "Google Gemini",
     api: "gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    defaultModel: "gemini-2.5-pro",
-    models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+    defaultModel: "gemini-flash-latest",
+    models: [
+      { id: "gemini-flash-latest", name: "Gemini Flash (latest)" },
+      { id: "gemini-helium", name: "Gemini Helium" },
+      { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite" },
+    ],
     keyPlaceholder: "AIza…",
   },
   {
@@ -164,6 +179,21 @@ export function loadSettings(
   } catch {
     return { ...defaults };
   }
+}
+
+/** Earlier `defaultModel`s of `DEFAULT_PROVIDERS` that the providers have retired, or are about to. */
+const RETIRED_DEFAULTS: Record<string, string> = {
+  openrouter: "anthropic/claude-sonnet-4",
+  openai: "gpt-4.1",
+  anthropic: "claude-sonnet-4-20250514",
+  gemini: "gemini-2.5-pro",
+};
+
+/** Replaces a retired default that was saved with the settings by the preset's current one. */
+export function replaceRetiredModel(settings: AcpChatSettings, providers: readonly ProviderPreset[]): void {
+  const preset = findPreset(providers, settings.provider);
+  if (!preset || !DEFAULT_PROVIDERS.includes(preset)) return;
+  if (settings.model === RETIRED_DEFAULTS[preset.id]) settings.model = preset.defaultModel;
 }
 
 export function saveSettings(

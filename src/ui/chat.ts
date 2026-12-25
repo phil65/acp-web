@@ -47,6 +47,7 @@ import {
   keyRequired,
   loadSettings,
   probeBridge,
+  replaceRetiredModel,
   saveSettings,
   settingsReady,
   type AcpChatMode,
@@ -432,6 +433,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       model: providers[0]!.defaultModel,
     });
   }
+  replaceRetiredModel(settings, providers);
   const renderMarkdown = options.renderMarkdown ?? createMarkdownView;
   const highlighter = options.highlight
     ? createLazyHighlighter(options.highlight === true ? {} : options.highlight)
@@ -947,6 +949,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         ...(conn.headers ? { headers: conn.headers } : {}),
         mcpHandlers: Object.values(servers),
         availableModels: p?.models ?? [],
+        ...(conn.model === p?.defaultModel ? { fallbackModels: p.models?.map((m) => m.id) } : {}),
         discoverModels: true,
         ...options.byokOptions,
         ...(fetchImpl ? { fetch: fetchImpl } : {}),
