@@ -355,6 +355,7 @@ const STOP_NOTES: Record<string, string> = {
   max_tokens: "Stopped: the output limit was reached.",
   max_turn_requests: "Stopped: the step limit was reached.",
   refusal: "The model declined to answer.",
+  error: "Stopped by an error.",
 };
 
 type ShownImage = AcpUiMessage["images"][number];
@@ -798,7 +799,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   function renderConnection(): void {
-    const connected = Boolean(snapshot?.sessionId);
+    const connected = Boolean(store?.isConnected);
+    const lost = !connected && Boolean(snapshot?.sessionId);
     let label: string;
     let ok = ready();
     if (settings.mode === "byok") {
@@ -813,7 +815,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       label = ok ? `Remote · ${settings.httpUrl}` : "Remote · set the endpoint URL";
     }
     connDot.className = `dot ${connected ? "ok" : ok ? "" : "warn"}`;
-    connDot.title = connected ? "Connected" : ok ? "Not connected yet" : "Setup needed";
+    connDot.title = connected
+      ? "Connected"
+      : lost
+        ? "Connection lost: the next message connects again"
+        : ok
+          ? "Not connected yet"
+          : "Setup needed";
     connLabel.textContent = label;
   }
 

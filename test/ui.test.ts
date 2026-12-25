@@ -295,7 +295,7 @@ describe("settings storage", () => {
   });
 });
 
-describe("a message that could not be sent", () => {
+describe("a message or connection that fails", () => {
   type Agent = { refuse: string | null; prompts: string[]; drop(): void; connect(): AcpTransport };
   /** An agent that takes a prompt, or answers it with the error `refuse`; `queue` leaves later ones waiting. */
   function agentThat({ queue = false } = {}): Agent {
@@ -345,7 +345,7 @@ describe("a message that could not be sent", () => {
   };
   const errorOf = (chat: AcpChat) => chat.shadowRoot.querySelector(".error")!.textContent;
 
-  test("without an API key it goes back into the input, with its screenshot", async () => {
+  test("without an API key a message goes back into the input, with its screenshot", async () => {
     const attachments = [{ label: "View", capture: () => "data:image/png;base64,AAAA" }];
     const chat = mountAcpChat(host(), { storage: null, attachments });
     const box = chat.shadowRoot.querySelector<HTMLInputElement>(".attach input")!;
@@ -358,7 +358,7 @@ describe("a message that could not be sent", () => {
     chat.destroy();
   });
 
-  test("refused by the agent: text and resources go back, and can be sent again", async () => {
+  test("a message the agent refuses: text and resources go back, and can be sent again", async () => {
     const agent = agentThat();
     agent.refuse = "Rate limit";
     const chat = mount(agent.connect, { resources: [{ uri: "p://r", name: "R", read: () => "r" }] });
@@ -382,7 +382,7 @@ describe("a message that could not be sent", () => {
     chat.destroy();
   });
 
-  test("the connection fails: it is not shown as waiting any more", async () => {
+  test("the connection fails: the message is not shown as waiting any more", async () => {
     const chat = mount(() => {
       throw new Error("bridge down");
     });
@@ -398,7 +398,7 @@ describe("a message that could not be sent", () => {
     chat.destroy();
   });
 
-  test("a queued one goes back when the connection is lost, but not with a new conversation", async () => {
+  test("a queued message goes back when the connection is lost, but not with a new conversation", async () => {
     for (const lose of [true, false]) {
       const agent = agentThat({ queue: true });
       const chat = mount(agent.connect);
@@ -412,6 +412,38 @@ describe("a message that could not be sent", () => {
       expect(input.value).toBe(lose ? "two" : "");
       chat.destroy();
     }
+  });
+
+  test("a lost connection ends the running turn and its tool calls, and the dot is not green any more", async () => {
+    const agent = agentThat({ queue: true });
+    let update!: (u: object) => void;
+    const chat = mount(() => {
+      const transport = agent.connect();
+      const onMessage: AcpTransport["onMessage"] = (listener) => {
+        update = (u) => listener({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: u } });
+        return transport.onMessage(listener);
+      };
+      return { ...transport, onMessage };
+    });
+    const events: string[] = [];
+    chat.element.addEventListener("acp-tool-result", (e) => {
+      events.push((e as CustomEvent<{ toolCall: { status: string } }>).detail.toolCall.status);
+    });
+    chat.element.addEventListener("acp-turn-end", (e) => {
+      events.push((e as CustomEvent<{ stopReason: string }>).detail.stopReason);
+    });
+    const $ = (selector: string) => chat.shadowRoot.querySelector<HTMLElement>(selector)!;
+    write(chat, "build");
+    await until(() => chat.store?.getSnapshot().messages.length);
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t", title: "build", status: "in_progress" });
+    expect([$(".dot").className, $(".tool .status").className]).toEqual(["dot ok", "status in_progress"]);
+    agent.drop();
+    await until(() => events.length);
+    expect(events).toEqual(["failed", "error"]);
+    expect([$(".dot").className, $(".tool .status").className]).toEqual(["dot ", "status failed"]);
+    expect($(".dot").title).toStartWith("Connection lost");
+    expect($(".note").textContent).toBe("Stopped by an error.");
+    chat.destroy();
   });
 
   test("a page prompt goes back as it was typed, or into its form", async () => {

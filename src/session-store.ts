@@ -423,12 +423,24 @@ export class AcpSessionStore {
     if (this.#client !== client) return;
     this.#client = null;
     client.dispose();
-    for (const stream of this.#streams.values()) stream.ended = true;
+    // Nothing more comes for the running turn and calls: end them. (A resumed session may still
+    // say how a call went.)
+    const interrupted = new Set<string>();
+    for (const stream of this.#streams.values()) {
+      if (!stream.ended && !this.#agentIdle) interrupted.add(stream.assistantId);
+      stream.ended = true;
+    }
+    const messages = this.#snapshot.messages.map((m) => {
+      const running = m.toolCalls.some((t) => !FINISHED.has(t.status));
+      if (!running && !interrupted.has(m.id)) return m;
+      const toolCalls = m.toolCalls.map((t) => (FINISHED.has(t.status) ? t : { ...t, status: "failed" }));
+      return { ...m, toolCalls, ...(interrupted.has(m.id) ? { stopReason: "error" } : {}) };
+    });
     this.#stream = null;
     this.#userIds.clear();
     this.#turnUsage = null;
     this.#agentIdle = true;
-    this.#setState({ status: "error", error: err.message });
+    this.#setState({ status: "error", error: err.message, messages });
   }
 
   /**
@@ -1094,6 +1106,11 @@ export class AcpSessionStore {
       }
       this.#client = null;
     }
+  }
+
+  /** Whether there is a connection now. After a loss it is `false`, while `sessionId` stays. */
+  get isConnected(): boolean {
+    return this.#client !== null && this.#snapshot.sessionId !== null;
   }
 
   /** `true` once `dispose()` has been called; a disposed store can no longer connect. */
