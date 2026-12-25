@@ -1,4 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
+import { declineAllElicitations, rejectAllPermissions, type AcpClientOptions } from "./client.js";
 import type { ContentBlock } from "./protocol.js";
 import {
   AcpSessionStore,
@@ -11,7 +12,12 @@ import {
 export interface UseAcpSessionOptions extends AcpSessionStoreOptions {
   /** Automatically initialize and open an ACP session on mount (default `false`; connects lazily on first `send()`). */
   autoConnect?: boolean;
-  /** Changing this key cleanly disposes the previous session/transport and starts a fresh store. */
+  /**
+   * Changing this key cleanly disposes the previous session/transport and starts a fresh store. The
+   * callbacks (`onPermissionRequest`, `onUpdate`, …) are always those of the last render without it.
+   * What a session is made with (`createTransport`, `sessionParams`, `mcpServers`, …) counts from
+   * the next connect on; change the key when it has to apply now, e.g. for another API key.
+   */
   resetKey?: string | number;
 }
 
@@ -33,6 +39,29 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
   store: AcpSessionStore;
 }
 
+/** Store options that lead to those of the last render: the store reads them when it connects. */
+function latestOptions(latest: { readonly current: UseAcpSessionOptions }): AcpSessionStoreOptions {
+  return {
+    createTransport: () => latest.current.createTransport(),
+    onUpdate: (update) => latest.current.onUpdate?.(update),
+    get sessionParams() {
+      return latest.current.sessionParams;
+    },
+    get clientOptions() {
+      const now = () => latest.current.clientOptions;
+      const options: AcpClientOptions = {
+        ...now(),
+        onPermissionRequest: (params, context) => (now()?.onPermissionRequest ?? rejectAllPermissions)(params, context),
+      };
+      // Only with a handler: it makes the client offer elicitation to the agent.
+      if (options.onElicitationRequest)
+        options.onElicitationRequest = (params, context) =>
+          (now()?.onElicitationRequest ?? declineAllElicitations)(params, context);
+      return options;
+    },
+  };
+}
+
 /**
  * React 18/19 hook wrapping `AcpSessionStore` via `useSyncExternalStore`.
  *
@@ -40,18 +69,16 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
  * and remote ACP Streamable HTTP servers (`createHttpSseTransport`).
  */
 export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResult {
+  const latest = useRef(options);
+  // The first effect, so the others and events see the options of the render they belong to.
+  useEffect(() => {
+    latest.current = options;
+  });
   const storeRef = useRef<{ key: string | number | undefined; store: AcpSessionStore } | null>(null);
   if (!storeRef.current || storeRef.current.key !== options.resetKey || storeRef.current.store.isDisposed) {
     storeRef.current?.store.dispose();
-    storeRef.current = {
-      key: options.resetKey,
-      store: new AcpSessionStore({
-        createTransport: options.createTransport,
-        clientOptions: options.clientOptions,
-        sessionParams: options.sessionParams,
-        onUpdate: options.onUpdate,
-      }),
-    };
+    latest.current = options; // a child's effect may use the new store before the effect here
+    storeRef.current = { key: options.resetKey, store: new AcpSessionStore(latestOptions(latest)) };
   }
 
   const store = storeRef.current.store;

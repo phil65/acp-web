@@ -345,6 +345,10 @@ export function ChatPanel({ apiKey }: { apiKey: string }) {
 }
 ```
 
+The hook always calls the callbacks of the last render (`onPermissionRequest`, `onUpdate`, …), so they may
+read state. What a session is made with (`createTransport`, `sessionParams`, `mcpServers`, …) counts from
+the next connect on: change `resetKey` to start a new session with it now.
+
 A tool call (`CollectedToolCall`, in `turn.toolCalls` and the store's messages) carries its
 content blocks as `content` and its ACP `diff` content (changed files and an optional patch) as
 `diffs`.
