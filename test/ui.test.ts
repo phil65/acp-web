@@ -624,6 +624,52 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("notices, waiting messages and the activity stay as they are while an answer streams in", async () => {
+    let send!: (m: object) => void;
+    const chat = mountAcpChat(host(), {
+      storage: null,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example" },
+      tools: [{ name: "t", handler: () => "" }],
+      systemPrompt: "Be brief.",
+      createTransport: () => {
+        const [client, side] = createMemoryTransportPair();
+        send = (m) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        let prompts = 0;
+        side.onMessage((raw) => {
+          const { id, method } = raw as unknown as { id: number; method: string };
+          const capabilities = { session: { prompt: { delivery: { queue: {} } } } };
+          if (method === "initialize")
+            send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities } });
+          if (method === "session/new") send({ id, result: { sessionId: "s" } });
+          if (method === "session/prompt" && prompts++ === 0) send({ id, result: { messageId: "u1" } });
+        });
+        return client;
+      },
+    });
+    const { shadowRoot: root } = chat;
+    void chat.send("one");
+    await until(() => chat.store?.getSnapshot().messages.length);
+    void chat.send("two");
+    const update = (text: string) => {
+      const content = { type: "text", text };
+      const chunk = { sessionUpdate: "agent_thought_chunk", messageId: "a", content };
+      send({ method: "session/update", params: { sessionId: "s", update: chunk } });
+    };
+    update("Hm");
+    await until(() => root.querySelector(".msg-assistant"));
+    const nodes = () => [
+      ...Array.from(root.querySelectorAll(".notice, .msg-pending, .activity > span:last-child"), (el) => el.firstChild),
+      ...Array.from(root.querySelectorAll(".notice, .msg-pending")),
+    ];
+    const before = nodes();
+    expect(before).toHaveLength(7);
+    update("m, I see");
+    await until(() => chat.store!.getSnapshot().messages.at(-1)!.thoughts === "Hmm, I see");
+    nodes().forEach((node, i) => expect(node === before[i]).toBe(true));
+    chat.destroy();
+  });
+
   test("the focus stays with the options when one changes, and goes on after a permission", async () => {
     const [client, side] = createMemoryTransportPair();
     const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);

@@ -296,6 +296,11 @@ function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** Changes the text only when it is another one: screen readers read a live region that changes. */
+function setText(el: HTMLElement, text: string): void {
+  if (el.textContent !== text) el.textContent = text;
+}
+
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -462,6 +467,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let snapshot: AcpSessionSnapshot | null = null;
   /** A message waiting for `prepare` / the first connect, shown until the store takes it. */
   let preparing: { text: string; images: string[]; resources: AcpUiResource[] } | null = null;
+  /** What `pendingEl` shows. */
+  let shownPreparing: object | null = null;
+  let shownPending: AcpSessionSnapshot["pending"] | undefined;
   /** Whether the current store serves the page's MCP server. */
   let pageServed = false;
   /** Resources attached to the next message. */
@@ -1414,23 +1422,27 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
 
     // Messages the agent has not taken yet.
-    pendingEl.replaceChildren(
-      ...(preparing
-        ? [
-            userView(
-              {
-                text: preparing.text,
-                images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean),
-                resources: preparing.resources,
-              },
-              "",
-            ),
-          ]
-        : []),
-      ...(snap?.pending ?? []).map((p) =>
-        userView(p, p.delivery === "queue" ? "Queued" : p.delivery === "steer" ? "Steering in" : ""),
-      ),
-    );
+    if (preparing !== shownPreparing || snap?.pending !== shownPending) {
+      shownPreparing = preparing;
+      shownPending = snap?.pending;
+      pendingEl.replaceChildren(
+        ...(preparing
+          ? [
+              userView(
+                {
+                  text: preparing.text,
+                  images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean),
+                  resources: preparing.resources,
+                },
+                "",
+              ),
+            ]
+          : []),
+        ...(snap?.pending ?? []).map((p) =>
+          userView(p, p.delivery === "queue" ? "Queued" : p.delivery === "steer" ? "Steering in" : ""),
+        ),
+      );
+    }
 
     emptyEl.hidden = messages.length > 0 || Boolean(preparing) || (snap?.pending.length ?? 0) > 0;
 
@@ -1442,17 +1454,21 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         : undefined;
     const writing = last?.role === "assistant" && last.stopReason === undefined && Boolean(last.text) && !running;
     activityEl.hidden = !working || writing || pendingPermissions.size > 0;
-    activityLabel.textContent =
-      preparing || snap?.status === "connecting" ? "Connecting…" : running ? `Running ${running.title}…` : "Thinking…";
-
-    noticesEl.replaceChildren(
-      ...[...notices, ...resourceNotices].map((n) =>
-        h("div", { class: "notice", part: "notice", role: "status", text: n }),
-      ),
+    setText(
+      activityLabel,
+      preparing || snap?.status === "connecting" ? "Connecting…" : running ? `Running ${running.title}…` : "Thinking…",
     );
 
+    const texts = [...notices, ...resourceNotices];
+    texts.forEach((text, i) => {
+      const el = noticesEl.children[i] as HTMLElement | undefined;
+      if (el) setText(el, text);
+      else noticesEl.append(h("div", { class: "notice", part: "notice", role: "status", text }));
+    });
+    while (noticesEl.children.length > texts.length) noticesEl.lastElementChild!.remove();
+
     const error = localError ?? snap?.error ?? null;
-    errorEl.textContent = error ? `Error: ${error}` : "";
+    setText(errorEl, error ? `Error: ${error}` : "");
     errorEl.hidden = !error;
     if (error && error !== lastError) emit("acp-error", { message: error });
     lastError = error;
