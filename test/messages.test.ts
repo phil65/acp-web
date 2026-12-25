@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AcpClient,
   AcpSessionStore,
+  RESOURCE_META_KEY,
   createMemoryTransportPair,
   type AcpTransport,
   type JsonRpcMessage,
@@ -156,6 +157,26 @@ describe("messages of one turn", () => {
     expect(store.getSnapshot().messages.map((m) => m.text)).toEqual(["one", "corrected", "two", "answer\n\nagain m0"]);
   });
 
+  test("a whole message of a running turn never replaces one of an earlier turn", async () => {
+    for (const messageId of ["m1", undefined]) {
+      const turn = (update: Update, { count }: { count: number }) => {
+        update({ sessionUpdate: "state_update", state: "running" });
+        update({ sessionUpdate: "agent_thought", messageId, content: [text(`thought ${count}`)] });
+        update({ sessionUpdate: "agent_message", messageId, content: [text(`draft ${count}`)] });
+        update({ sessionUpdate: "agent_message", messageId, content: [text(`answer ${count}`)] });
+        update(idle);
+        // After the turn it is still a correction, of the newest message with the id.
+        if (messageId) update({ sessionUpdate: "agent_message", messageId, content: [text(`Answer ${count}`)] });
+      };
+      using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+      await store.send("one");
+      await store.send("two");
+      const a = messageId ? "Answer" : "answer";
+      expect(store.getSnapshot().messages.map((m) => m.text)).toEqual(["one", `${a} 1`, "two", `${a} 2`]);
+      expect(store.getSnapshot().messages.map((m) => m.thoughts)).toEqual(["", "thought 1", "", "thought 2"]);
+    }
+  });
+
   test("an echo of the user's message keeps its resources as resources", async () => {
     const turn = (update: Update) => {
       const context = 'file:///a.txt\n<context ref="file:///a.txt">\nlong text\n</context>';
@@ -170,6 +191,31 @@ describe("messages of one turn", () => {
     const [message] = store.getSnapshot().messages;
     expect(message!.text).toBe("look");
     expect(message!.resources).toEqual([{ uri: "file:///a.txt", name: "A" }]);
+  });
+
+  test("an echo that lacks images and marks keeps those of the message that was sent", async () => {
+    const image = { type: "image" as const, mimeType: "image/png", data: "aW1n" };
+    const inlined = "[Resource: a <x:a>]\nlong text";
+    let echo: object[] = [text("look at this"), text(inlined)];
+    const turn = (update: Update, { count }: { count: number }) => {
+      update({ sessionUpdate: "user_message", messageId: `u${count}`, content: echo });
+      update(idle);
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+    const sent = [
+      { type: "text" as const, text: "look at this" },
+      { type: "text" as const, text: inlined, _meta: { [RESOURCE_META_KEY]: { uri: "x:a", name: "a" } } },
+      image,
+    ];
+    await store.send(sent);
+    const own = { text: "look at this", images: [{ data: "aW1n", mimeType: "image/png" }] };
+    expect(store.getSnapshot().messages[0]).toMatchObject({ ...own, resources: [{ uri: "x:a", name: "a" }] });
+    // Other text is new content, not an echo.
+    echo = [text("look at [removed]")];
+    await store.send(sent);
+    const changed = store.getSnapshot().messages[1]!;
+    expect(changed).toMatchObject({ text: "look at [removed]", images: [] });
+    expect(changed.resources).toBeUndefined();
   });
 });
 
@@ -258,6 +304,26 @@ describe("tool call updates that come late", () => {
     const call = "npm run build: completed";
     expect(calls(store)).toEqual([["user"], ["assistant", call], ["user"], ["assistant", call]]);
   });
+
+  test("a v1 tool_call starts a new call in a later turn, whatever its status and the earlier one's", async () => {
+    for (const { status, left } of [
+      { status: "completed", left: false },
+      { status: undefined, left: false },
+      { status: "in_progress", left: true },
+    ]) {
+      const turn = (update: Update, { id, count, send }: { id: number; count: number; send: Send }) => {
+        const cancelled = left && count === 1;
+        update({ sessionUpdate: "tool_call", toolCallId: "call_1", title: `Read ${count}`, ...(status && { status }) });
+        if (!cancelled) update({ sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed" });
+        send({ id, result: { stopReason: cancelled ? "cancelled" : "end_turn" } });
+      };
+      using store = new AcpSessionStore({ createTransport: () => agent(turn, true) });
+      await store.send("one");
+      await store.send("two");
+      const first = `Read 1: ${left ? "in_progress" : "completed"}`;
+      expect(calls(store)).toEqual([["user"], ["assistant", first], ["user"], ["assistant", "Read 2: completed"]]);
+    }
+  });
 });
 
 describe("updates right behind the session/new answer", () => {
@@ -317,5 +383,46 @@ describe("updates right behind the session/new answer", () => {
     await store.connect();
     expect(store.getSnapshot().configOptions[0]!.currentValue).toBe("ask");
     expect(store.getSnapshot().context).toMatchObject({ used: 1200 });
+  });
+
+  test("'running' counts as a turn only once the agent shows something", async () => {
+    let update!: Update;
+    const running = { sessionUpdate: "state_update", state: "running" };
+    const createTransport = () => {
+      const [client, side] = createMemoryTransportPair();
+      const send: Send = (m) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+      update = (u) => send({ method: "session/update", params: { sessionId: "s", update: u } });
+      side.onMessage((m) => {
+        if (!("method" in m) || !("id" in m)) return;
+        const { id, method } = m;
+        if (method === "initialize")
+          send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: {} } });
+        if (method === "session/new") {
+          send({ id, result: { sessionId: "s" } });
+          update(running);
+        }
+        if (method !== "session/prompt") return;
+        send({ id, result: { messageId: "u1" } });
+        update(running);
+        update(idle);
+      });
+      return client;
+    };
+    const greeting = { sessionUpdate: "agent_message_chunk", messageId: "m0", content: text("Welcome") };
+    for (const greets of [false, true]) {
+      using store = new AcpSessionStore({ createTransport });
+      await store.connect();
+      expect(store.getSnapshot().status).toBe("ready");
+      if (greets) {
+        update(greeting);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(store.getSnapshot().status).toBe("streaming");
+        update(idle);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      await store.send("hi");
+      expect(store.getSnapshot()).toMatchObject({ status: "ready", error: null });
+      expect(store.getSnapshot().messages.map((m) => m.text)).toEqual(greets ? ["Welcome", "hi"] : ["hi"]);
+    }
   });
 });

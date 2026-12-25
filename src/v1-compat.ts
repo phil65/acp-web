@@ -1,4 +1,5 @@
 import type { AcpTransport, JsonRpcId, JsonRpcMessage } from "./protocol.js";
+import { startsToolCall } from "./v1-tool-calls.js";
 
 /**
  * Bidirectional ACP v1 <-> v2 JSON-RPC message adapter for `AcpTransport`.
@@ -845,11 +846,11 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
             method: "session/update",
             params: {
               ...msg.params,
-              update: {
+              update: (kind === "tool_call" ? startsToolCall : Object)({
                 ...update,
                 sessionUpdate: "tool_call_update",
                 ...(update.content !== undefined ? { content: normalizeToolCallContent(update.content) } : {}),
-              },
+              }),
             },
           });
           return;

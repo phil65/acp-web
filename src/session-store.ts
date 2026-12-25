@@ -27,6 +27,7 @@ import {
   type Usage,
   type UsageState,
 } from "./protocol.js";
+import { isToolCallStart } from "./v1-tool-calls.js";
 
 export type AcpSessionStatus = "idle" | "connecting" | "ready" | "streaming" | "error";
 
@@ -209,6 +210,17 @@ function echoedParts(blocks: readonly ContentBlock[]): ReturnType<typeof userPar
   return uris.length ? { ...parts, resources: [...(parts.resources ?? []), ...uris.map((uri) => ({ uri }))] } : parts;
 }
 
+/** Whether `content` is the user's message `sent` coming back: the same text, however it is split. */
+function isEcho(content: readonly ContentBlock[], sent: readonly ContentBlock[]): boolean {
+  const squash = (text: string) => text.replace(/\s+/g, "");
+  const texts = (blocks: readonly ContentBlock[]) =>
+    squash(blocks.map((block) => (block.type === "text" ? block.text : "")).join(""));
+  return (
+    content.length > 0 &&
+    (texts(content) === texts(sent) || squash(echoedParts(content).text) === squash(userParts(sent).text))
+  );
+}
+
 function collectToolImages(toolCalls: readonly CollectedToolCall[]): { data: string; mimeType: string }[] {
   const out: { data: string; mimeType: string }[] = [];
   for (const tc of toolCalls) {
@@ -247,10 +259,14 @@ export class AcpSessionStore {
   #stream: AssistantStream | null = null;
   /** The session's assistant messages by id: what came earlier can still change. */
   readonly #streams = new Map<string, AssistantStream>();
+  /** The content of the messages sent here, by the id the agent gave them. */
+  readonly #sent = new Map<string, ContentBlock[]>();
   /** The running turn's `token_usage` updates added up; `null` without any (and between turns). */
   #turnUsage: Usage | null = null;
   /** No turn runs (the last `state_update` was `idle`, or none came yet). */
   #agentIdle = true;
+  /** The agent said right behind `session/new` that it works, but has shown nothing yet. */
+  #earlyRun = false;
 
   #snapshot: AcpSessionSnapshot = {
     status: "idle",
@@ -580,6 +596,7 @@ export class AcpSessionStore {
     } else {
       this.#setState({ pending: this.#pendingView() });
     }
+    if (messageId) this.#sent.set(messageId, entry.blocks);
   }
 
   /**
@@ -622,7 +639,13 @@ export class AcpSessionStore {
     const known = msgs.find((m) => m.role === "user" && m.id === messageId);
     if (known) {
       if (content === undefined) return;
-      const { resources, ...parts } = echoedParts(content ?? []);
+      const sent = this.#sent.get(messageId);
+      const echoed = echoedParts(content ?? []);
+      // An echo may lack the images, and have the resources as text.
+      const own = sent && isEcho(content ?? [], sent) ? userParts(sent) : null;
+      const { resources, ...parts } = own
+        ? { ...own, images: echoed.images.length ? echoed.images : own.images }
+        : echoed;
       const { resources: before, ...rest } = known;
       // The agent may send a resource back without the name that only this page knew.
       const named = resources?.map((r) => (r.name ? r : { ...before?.find((b) => b.uri === r.uri), ...r }));
@@ -653,6 +676,7 @@ export class AcpSessionStore {
   }
 
   #startAssistantMessage(): AssistantStream {
+    if (this.#earlyRun) this.#onRunning();
     const id = `msg_${this.#msgSeq++}`;
     const stream = { assistantId: id, messages: new MessageParts(), thoughts: new MessageParts(), ended: false };
     this.#stream = stream;
@@ -687,16 +711,16 @@ export class AcpSessionStore {
   /** The assistant message a message or thought of the agent is in, if it came before. */
   #streamWith(kind: "messages" | "thoughts", messageId: string): AssistantStream | undefined {
     if (this.#stream?.[kind].has(messageId)) return this.#stream;
-    for (const stream of this.#streams.values()) if (stream[kind].has(messageId)) return stream;
-    return undefined;
+    return [...this.#streams.values()].reverse().find((stream) => stream[kind].has(messageId));
   }
 
   /**
    * The assistant message to put a tool call update in. Ids are unique in a session, so the call may
    * be in an earlier message: it goes on in the background after its turn, or a message was
-   * steered in while it ran.
+   * steered in while it ran. `starts`: the agent said that it is a new call, so an earlier message
+   * has another one that had the same id.
    */
-  #streamForTool(toolCallId: string, status?: string | null): AssistantStream {
+  #streamForTool(toolCallId: string, status?: string | null, starts = false): AssistantStream {
     const { messages } = this.#snapshot;
     for (let i = messages.length - 1; i >= 0; i--) {
       const call = messages[i]!.toolCalls.find((t) => t.toolCallId === toolCallId);
@@ -704,7 +728,7 @@ export class AcpSessionStore {
       if (!stream) continue;
       // An agent that does not keep to that and uses the id of a finished call again: a new call.
       const again = stream.ended && FINISHED.has(call.status) && (status === "pending" || status === "in_progress");
-      return again ? this.#currentStream() : stream;
+      return again || (starts && stream !== this.#stream) ? this.#currentStream() : stream;
     }
     return this.#currentStream();
   }
@@ -717,13 +741,28 @@ export class AcpSessionStore {
     this.#showParts(stream, content.type === "image");
   }
 
-  /** A full message replaces what came for its id, whenever that was. Without `content` it changes nothing. */
+  /**
+   * A full message replaces what came for its id, also after its turn. Without `content` it changes
+   * nothing. While a later turn runs it is a message of that one: agents may count their messages
+   * anew in each turn (or send no ids), and an answer must not replace an earlier one.
+   */
   #onAgentMessage(kind: "messages" | "thoughts", messageId: string, content?: ContentBlock[] | null): void {
-    const known = this.#streamWith(kind, messageId);
+    let known = this.#streamWith(kind, messageId);
+    if (known?.ended && (!messageId || !this.#agentIdle)) known = undefined;
     if (content === undefined || (!known && !content?.length)) return;
     const stream = known ?? this.#currentStream();
     stream[kind].replace(messageId, content);
     this.#showParts(stream, true);
+  }
+
+  /** The agent works on a turn. */
+  #onRunning(): void {
+    this.#earlyRun = false;
+    if (this.#agentIdle) {
+      this.#agentIdle = false;
+      this.#turnUsage = null;
+    }
+    if (this.#snapshot.status === "ready") this.#setState({ status: "streaming" });
   }
 
   #onSessionUpdate(u: SessionUpdate): void {
@@ -748,7 +787,7 @@ export class AcpSessionStore {
         this.#onAgentMessage("thoughts", u.messageId, u.content);
         break;
       case "tool_call_update": {
-        const stream = this.#streamForTool(u.toolCallId, u.status);
+        const stream = this.#streamForTool(u.toolCallId, u.status, isToolCallStart(u));
         this.#patchAssistant((m) => {
           const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
           const updatedTools = [...m.toolCalls];
@@ -889,14 +928,13 @@ export class AcpSessionStore {
           this.#stream = null;
           this.#turnUsage = null;
           this.#agentIdle = true;
+          this.#earlyRun = false;
         } else {
-          if (this.#agentIdle) {
-            this.#agentIdle = false;
-            this.#turnUsage = null;
-          }
-          if (this.#snapshot.status === "ready") {
-            this.#setState({ status: "streaming" });
-          }
+          // Nobody asked for a turn right behind `session/new`: it must not block `send()` before
+          // it shows something, its end may never come.
+          this.#earlyRun =
+            this.#connectPromise !== null && this.#snapshot.sessionId !== null && !this.#snapshot.messages.length;
+          if (!this.#earlyRun) this.#onRunning();
         }
         break;
     }
@@ -961,6 +999,8 @@ export class AcpSessionStore {
     this.#error = null;
     this.#stream = null;
     this.#streams.clear();
+    this.#sent.clear();
+    this.#earlyRun = false;
     this.#turnUsage = null;
     this.#agentIdle = true;
     if (this.#client) {
