@@ -675,6 +675,42 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("a tool card shows the images of the newest content", async () => {
+    const image = (name: string) => ({
+      type: "content",
+      content: { type: "image", mimeType: "image/png", data: btoa(name) },
+    });
+    let step!: (u: object) => void;
+    const agent = mockAgent({}, async (send) => {
+      step = (u) =>
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "s1", update: { toolCallId: "t1", title: "render", ...u } },
+        });
+      step({ sessionUpdate: "tool_call_update", status: "in_progress", content: ["kept", "draft"].map(image) });
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    const elements = () => Array.from(chat.shadowRoot.querySelectorAll<HTMLImageElement>(".tool .gallery img"));
+    const shown = () => elements().map((i) => atob(i.src.split(",")[1]!));
+    void chat.send("render it");
+    await until(() => shown().length === 2);
+    const [kept] = elements();
+    step({ sessionUpdate: "tool_call_update", content: ["kept", "final"].map(image) });
+    await until(() => shown().includes("final"));
+    expect(shown()).toEqual(["kept", "final"]);
+    step({ sessionUpdate: "tool_call_content_chunk", content: image("one more") });
+    await until(() => shown().length === 3);
+    expect(elements()[0]).toBe(kept!); // not loaded again
+    step({ sessionUpdate: "tool_call_update", content: [image("only")] });
+    await until(() => shown().length === 1);
+    expect(shown()).toEqual(["only"]);
+    chat.destroy();
+  });
+
   test("a replay is rendered once, however long it is", async () => {
     const reads = async (turns: number) => {
       const [client, agent] = createMemoryTransportPair();
