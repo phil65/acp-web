@@ -624,6 +624,28 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("an image opens from the keyboard too, in a dialog that can be closed", async () => {
+    const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+    const agent = mockAgent({}, async (send, id) => {
+      const update = { sessionUpdate: "agent_message", messageId: "a", content: [image] };
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update } } as never);
+      finish(send, id, "Here.");
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    await chat.send("draw");
+    await until(() => chat.shadowRoot.querySelector(".gallery img"));
+    chat.shadowRoot.querySelector<HTMLButtonElement>(".gallery button")!.click();
+    const dialog = chat.shadowRoot.querySelector("dialog")!;
+    expect(dialog.open).toBe(true);
+    expect(dialog.querySelector("img")!.getAttribute("src")).toBe("data:image/png;base64,AAAA");
+    dialog.querySelector("button")!.click();
+    expect(dialog.open).toBe(false);
+    chat.destroy();
+  });
+
   test("notices, waiting messages and the activity stay as they are while an answer streams in", async () => {
     let send!: (m: object) => void;
     const chat = mountAcpChat(host(), {
@@ -1618,7 +1640,7 @@ describe("prompts and resources", () => {
     const tags = Array.from(chat.shadowRoot.querySelectorAll(".menu-item .menu-tag")).map((t) => t.textContent);
     expect(tags).toEqual(["page", "page", "agent", "agent"]);
     expect(chat.shadowRoot.querySelector(".menu-item .menu-hint")?.textContent).toBe("<file> [focus]");
-    expect(composerInput(chat).getAttribute("aria-expanded")).toBe("true");
+    expect(composerInput(chat).getAttribute("aria-activedescendant")).toBe("acp-menu-0");
     type(chat, "/rev");
     expect(menuItems(chat)).toEqual(["/review", "/review-pr"]);
     type(chat, "/comp");

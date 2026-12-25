@@ -668,7 +668,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     "aria-label": "Message",
     "aria-autocomplete": "list",
     "aria-controls": "acp-menu",
-    "aria-expanded": "false",
   });
   const menuEl = h("div", {
     class: "menu",
@@ -721,8 +720,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     ),
   );
   const lightboxImg = h("img", { alt: "" });
-  const lightbox = h("div", { class: "lightbox", role: "dialog", "aria-label": "Image" }, lightboxImg);
-  lightbox.hidden = true;
+  const lightboxBtn = h("button", { type: "button", title: "Close", "aria-label": "Close", text: "✕" });
+  const lightbox = h("dialog", { class: "lightbox", "aria-label": "Image" }, lightboxImg, lightboxBtn);
 
   root.append(
     style,
@@ -741,17 +740,18 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     host.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
   };
 
-  const openLightbox = (src: string) => {
+  const openLightbox = (src: string, alt: string) => {
     lightboxImg.src = src;
-    lightbox.hidden = false;
-  };
-  const closeLightbox = () => {
-    lightbox.hidden = true;
-    lightboxImg.removeAttribute("src");
+    lightboxImg.alt = alt;
+    lightbox.showModal(); // takes the focus, closes with Esc and gives the focus back
   };
 
   const imageEl = (src: string, alt: string) =>
-    h("img", { src, alt, title: "Click to enlarge", onclick: () => openLightbox(src) });
+    h(
+      "button",
+      { type: "button", class: "image", title: "Enlarge", onclick: () => openLightbox(src, alt) },
+      h("img", { src, alt }),
+    );
 
   const toBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
   /**
@@ -1683,7 +1683,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     menu = null;
     menuEl.hidden = true;
     menuEl.replaceChildren();
-    input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
   }
 
@@ -1786,7 +1785,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }),
     );
     menuEl.hidden = false;
-    input.setAttribute("aria-expanded", "true");
     input.setAttribute("aria-activedescendant", `acp-menu-${m.active}`);
     const active = menuEl.children[m.active] as HTMLElement | undefined;
     active?.scrollIntoView?.({ block: "nearest" });
@@ -2080,12 +2078,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       input.focus();
     }
   });
-  lightbox.addEventListener("click", closeLightbox);
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && !lightbox.hidden) closeLightbox();
-  };
-  root.addEventListener("keydown", onKey as EventListener);
-  if (typeof document === "object") document.addEventListener("keydown", onKey);
+  lightbox.addEventListener("click", () => lightbox.close());
+  lightbox.addEventListener("close", () => lightboxImg.removeAttribute("src"));
 
   // ----- handle ----------------------------------------------------------------------------
   const chat: AcpChat = {
@@ -2222,7 +2216,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       resized?.disconnect();
       ghost?.dispose();
       ghost = null;
-      if (typeof document === "object") document.removeEventListener("keydown", onKey);
       root.replaceChildren();
     },
   };

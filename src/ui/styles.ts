@@ -179,8 +179,9 @@ button.link:hover { text-decoration: underline; }
   border: 1px solid var(--_border); background: var(--_bg);
 }
 .thumbs { display: flex; flex-wrap: wrap; gap: 6px; }
+button.image { display: block; max-width: 100%; padding: 0; border: none; background: none; cursor: zoom-in; }
 .thumbs img, .gallery img {
-  max-width: 100%; max-height: 180px; border-radius: 7px; cursor: zoom-in;
+  display: block; max-width: 100%; max-height: 180px; border-radius: 7px;
   border: 1px solid var(--_border); background: #fff;
 }
 .thumbs img { max-height: 90px; }
@@ -323,9 +324,12 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 .composer-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
 .lightbox {
-  position: fixed; inset: 0; z-index: 2147483000; display: flex; align-items: center; justify-content: center;
+  width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: none;
   background: rgb(0 0 0 / 72%); cursor: zoom-out; padding: 24px;
 }
+.lightbox[open] { display: flex; align-items: center; justify-content: center; }
+.lightbox::backdrop { background: none; }
+.lightbox button { position: absolute; top: 12px; right: 12px; background: var(--_field); color: var(--_text); }
 .lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; background: #fff; box-shadow: 0 10px 40px rgb(0 0 0 / 45%); }
 
 /* Diffs (tool call \`diff\` content). */
