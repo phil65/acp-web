@@ -853,14 +853,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   // ----- config options --------------------------------------------------------------------
   function renderOptions(force = false): void {
     const opts = snapshot?.configOptions ?? [];
-    if (!force && opts === renderedOptions) return;
+    // A pick on its way: what comes meanwhile would set the control back while the user goes on.
+    if (!force && (opts === renderedOptions || optionPending)) return;
     renderedOptions = opts;
+    const focused = (root.activeElement as HTMLElement | null)?.dataset.option;
     optionsBar.replaceChildren();
     for (const opt of opts) {
       const wrap = h("label", { class: "option", title: opt.description ?? undefined });
       const name = h("span", { text: opt.name || opt.configId });
       if (opt.type === "boolean") {
-        const box = h("input", { type: "checkbox", checked: Boolean(opt.currentValue), disabled: optionPending });
+        const box = h("input", { type: "checkbox", checked: Boolean(opt.currentValue) });
+        box.dataset.option = opt.configId;
         box.addEventListener("change", () => void changeOption(opt.configId, box.checked));
         wrap.append(box, name);
       } else if (opt.type === "select") {
@@ -870,7 +873,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           0,
         );
         if (count <= 1) continue; // nothing to pick
-        const sel = h("select", { disabled: optionPending });
+        const sel = h("select");
+        sel.dataset.option = opt.configId;
         const add = (parent: HTMLElement, c: { value: string; name?: string; description?: string | null }) =>
           parent.append(h("option", { value: c.value, text: c.name || c.value, title: c.description ?? undefined }));
         for (const entry of entries) {
@@ -889,6 +893,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     if (optionStatus) optionsBar.append(h("span", { class: "option-status", text: optionStatus }));
     optionsBar.hidden = !optionsBar.hasChildNodes();
+    if (focused !== undefined) {
+      const controls = Array.from(optionsBar.querySelectorAll<HTMLElement>("[data-option]"));
+      controls.find((el) => el.dataset.option === focused)?.focus();
+    }
     // BYOK: the picked model is also the one the next session starts with.
     const model = opts.find((o) => o.configId === "model" && o.type === "select");
     if (
@@ -909,7 +917,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const seq = ++optionSeq;
     optionPending = true;
     optionStatus = "";
-    for (const el of Array.from(optionsBar.querySelectorAll("select, input"))) (el as HTMLInputElement).disabled = true;
+    optionsBar.setAttribute("aria-busy", "true"); // not disabled: that would take the focus away
     try {
       await s.setConfigOption(configId, value);
     } catch (err) {
@@ -917,6 +925,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     if (s !== store || seq !== optionSeq) return;
     optionPending = false;
+    optionsBar.removeAttribute("aria-busy");
     renderOptions(true);
   }
 
@@ -1083,6 +1092,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     optionStatus = "";
     optionSeq += 1;
     optionPending = false;
+    optionsBar.removeAttribute("aria-busy");
     for (const p of pendingPermissions) p.resolve({ outcome: { outcome: "cancelled" } });
     pendingPermissions.clear();
     permissionsEl.replaceChildren();
@@ -1123,9 +1133,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
       const what = params.title || (subject?.type === "tool_call" ? subject.toolCall?.title : "") || "an action";
       const entry = { el: h("div"), resolve: (r: RequestPermissionResponse) => resolve(r) };
-      const finish = (r: RequestPermissionResponse) => {
+      const finish = (r: RequestPermissionResponse, click?: MouseEvent) => {
         if (!pendingPermissions.delete(entry)) return;
+        // Not after a click or tap (`detail`): focusing the input would open a phone's keyboard.
+        const focused = !click?.detail && entry.el.contains(root.activeElement);
         entry.el.remove();
+        // On the next card, not its first button: a key that is held down must not answer it too.
+        if (focused) ((permissionsEl.firstElementChild as HTMLElement | null) ?? input).focus();
         resolve(r);
         render();
       };
@@ -1134,7 +1148,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           type: "button",
           class: o.kind.startsWith("allow") ? "allow" : o.kind.startsWith("reject") ? "reject" : "",
           text: o.name,
-          onclick: () => finish({ outcome: { outcome: "selected", optionId: o.optionId } }),
+          onclick: (e: MouseEvent) => finish({ outcome: { outcome: "selected", optionId: o.optionId } }, e),
         }),
       );
       if (buttons.length === 0) {
@@ -1142,13 +1156,19 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           h("button", {
             type: "button",
             text: "Dismiss",
-            onclick: () => finish({ outcome: { outcome: "cancelled" } }),
+            onclick: (e: MouseEvent) => finish({ outcome: { outcome: "cancelled" } }, e),
           }),
         );
       }
       entry.el = h(
         "div",
-        { class: "permission", part: "permission", role: "alertdialog", "aria-label": "Permission request" },
+        {
+          class: "permission",
+          part: "permission",
+          role: "alertdialog",
+          "aria-label": "Permission request",
+          tabindex: "-1",
+        },
         h("div", { class: "permission-title", text: `The agent wants to: ${what}` }),
         params.description ? h("div", { class: "muted", text: params.description }) : null,
         detail ? h("pre", { text: detail }) : null,
@@ -2023,7 +2043,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (ghost?.handleKey(e)) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      composer.requestSubmit();
+      if (!e.repeat) composer.requestSubmit();
     }
   });
   argsRunBtn.addEventListener("click", submitArgs);

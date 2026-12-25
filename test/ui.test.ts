@@ -624,6 +624,66 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("the focus stays with the options when one changes, and goes on after a permission", async () => {
+    const [client, side] = createMemoryTransportPair();
+    const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+    const values = ["m1", "m2", "m3"].map((value) => ({ value, name: value }));
+    const configOptions = (currentValue: string) => [
+      { configId: "model", name: "Model", type: "select", currentValue, options: values },
+    ];
+    const changes: { id: number; value: string }[] = [];
+    side.onMessage((raw) => {
+      const { id, method, params } = raw as unknown as { id: number; method: string; params: { value: string } };
+      if (method === "initialize")
+        send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } } });
+      if (method === "session/new") send({ id, result: { sessionId: "s", configOptions: configOptions("m1") } });
+      if (method === "session/set_config_option") changes.push({ id, value: params.value });
+    });
+    const chat = mountAcpChat(host(), {
+      storage: null,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example" },
+      createTransport: () => client,
+    });
+    const { shadowRoot: root } = chat;
+    await chat.connect();
+    const select = () => root.querySelector<HTMLSelectElement>(".options select")!;
+    select().focus();
+    const pick = (value: string) => {
+      select().value = value;
+      select().dispatchEvent(new Event("change"));
+    };
+    pick("m2");
+    pick("m3");
+    await until(() => changes.length === 2);
+    expect([select().disabled, root.activeElement]).toEqual([false, select()]);
+    // The answer to the first pick must not set the control back.
+    for (const { id, value } of changes) {
+      send({ id, result: { configOptions: configOptions(value) } });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(select().value).toBe("m3");
+    }
+    await until(() => !root.querySelector("[aria-busy]"));
+    expect(root.activeElement).toBe(select());
+
+    for (const id of ["p1", "p2"]) {
+      const options = [{ optionId: "y", name: "Allow", kind: "allow_once" }];
+      send({ id, method: "session/request_permission", params: { sessionId: "s", title: id, options } });
+    }
+    const cards = () => Array.from(root.querySelectorAll<HTMLElement>(".permission"));
+    const answer = () => {
+      const button = cards()[0]!.querySelector("button")!;
+      button.focus();
+      button.click();
+    };
+    await until(() => cards().length === 2);
+    answer();
+    expect(root.activeElement).toBe(cards()[0]!);
+    answer();
+    expect(root.activeElement).toBe(root.querySelector("textarea"));
+    chat.destroy();
+  });
+
   test("a new session cancels an open permission request", async () => {
     let answer: JsonRpcMessage | null = null;
     const agent = mockAgent({}, async (_send, _id, ask) => {
