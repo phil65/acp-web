@@ -36,7 +36,7 @@ import {
   type SystemPrompt,
   type Usage,
 } from "./protocol.js";
-import { describeModel, fetchModelList, isChatModel, type ModelInfo, type ModelSource } from "./models.js";
+import { describeModel, fetchModelList, isChatModel, isOpenAiUrl, type ModelInfo, type ModelSource } from "./models.js";
 import { fetchOpenRouterQuota, isOpenRouterUrl, openRouterQuotaError, type QuotaSource } from "./quota.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
@@ -1459,6 +1459,9 @@ export class ByokAcpAgent {
       stream: true,
       stream_options: { include_usage: true },
       ...(openAiTools ? { tools: openAiTools } : {}),
+      ...(openAiTools && isOpenAiUrl(this.#baseUrl) && TOOLS_WITHOUT_REASONING.test(session.model)
+        ? { reasoning_effort: "none" }
+        : {}),
       ...(this.#temperature !== undefined ? { temperature: this.#temperature } : {}),
       ...(this.#maxTokens !== undefined ? { max_tokens: this.#maxTokens } : {}),
       // OpenRouter's unified reasoning setting (it maps the effort to each upstream provider).
@@ -2252,6 +2255,13 @@ function fallbackToolCallId(): string {
     ? `call_${globalThis.crypto.randomUUID().replaceAll("-", "")}`
     : `call_${Date.now()}_${toolCallCounter++}`;
 }
+
+/**
+ * OpenAI models that reason by default and can call tools over Chat Completions, but only with
+ * reasoning off. (Newer ones, such as GPT-6.2 Sol, do that over the Responses API only.)
+ * https://developers.openai.com/api/docs/guides/migrate-to-responses
+ */
+const TOOLS_WITHOUT_REASONING = /^gpt-(5\.5|5\.6-(luna|terra|sol)|6-(luna|sol))(-\d{4}-\d\d-\d\d)?$/;
 
 /**
  * Claude's automatic prompt caching: every step of a tool loop sends the instructions, tools and

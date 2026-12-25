@@ -209,6 +209,15 @@ export function isChatModel(model: ModelInfo): boolean {
   return !NON_CHAT_ID.test(model.id);
 }
 
+/** Whether `baseUrl` is OpenAI's own API, which is stricter than the compatible ones. */
+export function isOpenAiUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname === "api.openai.com";
+  } catch {
+    return false;
+  }
+}
+
 /** Fetches and parses `${baseUrl}/models` with the auth headers of the given wire protocol. */
 export async function fetchModelList(options: FetchModelListOptions): Promise<ModelInfo[]> {
   const protocol = options.protocol ?? "openai";

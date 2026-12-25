@@ -892,3 +892,33 @@ test("AcpSessionStore folds usage_update patches: a model without a known window
   await store.setModel("m");
   expect(store.getSnapshot().context?.size).toBe(8000);
 });
+
+test("OpenAI models that call tools only with reasoning off get it switched off, when there are tools", async () => {
+  const effort = async (model: string, baseUrl: string, tools = true) => {
+    let body: Record<string, unknown> = {};
+    using client = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        baseUrl,
+        model,
+        discoverModels: false,
+        tools: tools ? [{ name: "look", execute: async () => "seen" }] : [],
+        fetch: async (_url, init) => {
+          body = JSON.parse(String(init?.body));
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            headers: { "content-type": "application/json" },
+          });
+        },
+      }),
+    );
+    await client.initialize();
+    await client.prompt((await client.newSession()).sessionId, "hi");
+    return body.reasoning_effort;
+  };
+  const openAi = "https://api.openai.com/v1";
+  expect(await effort("gpt-6-luna", openAi)).toBe("none");
+  expect(await effort("gpt-6-luna", openAi, false)).toBeUndefined();
+  expect(await effort("gpt-6.2-sol", openAi)).toBeUndefined(); // refuses "none"
+  expect(await effort("gpt-4.1", openAi)).toBeUndefined(); // does not know the parameter
+  expect(await effort("gpt-6-luna", "https://gateway.example/v1")).toBeUndefined();
+});

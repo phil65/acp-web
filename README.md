@@ -591,7 +591,7 @@ mountAcpChat(el, {
   message; `max_tokens` 24, one line) to the user's BYOK provider, in BYOK mode only. It is a paid
   request like the messages, and the setting says so. The model is `ghost.model`, else the preset's
   `ghostModel`, else a small fast default per provider (`google/gemini-2.5-flash-lite` on
-  OpenRouter and Gemini, `gpt-4.1-nano` on OpenAI, `claude-haiku-5-5` on Anthropic), else the
+  OpenRouter, `gpt-6-luna` on OpenAI, `claude-haiku-5-5` on Anthropic, `gemini-3.5-flash-lite` on Gemini), else the
   chat's own model (Ollama, custom URLs). `"builtin"` uses the browser's built-in model (Chrome's
   [Prompt API](https://developer.chrome.com/docs/ai/prompt-api), Gemini Nano) on the device, only
   when it reports `available`: it never starts the model download itself, and other browsers get no
