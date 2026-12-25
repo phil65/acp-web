@@ -204,12 +204,13 @@ export interface AcpChatEventMap {
   /**
    * A resource (attached, or `getContext`'s) could not go to the agent as an embedded resource:
    * sent as text or an image instead, or `omitted` (bytes the agent can't take, a failed read).
+   * Also an image (source `attachment`, without a `uri`) that the agent can't take: `omitted`.
    * A notice in the chat says so too.
    */
   "acp-context-fallback": CustomEvent<{
     uri: string;
     name: string;
-    source: "resource" | "context";
+    source: "resource" | "context" | "attachment";
     sentAs: "text" | "image" | "omitted";
     reason: string;
   }>;
@@ -1450,7 +1451,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   /** Says (notice + event) that a resource did not go to the agent as an embedded resource. */
   function fallback(
-    r: { uri: string; name: string; source: "resource" | "context" },
+    r: { uri: string; name: string; source: "resource" | "context" | "attachment" },
     sentAs: "text" | "image" | "omitted",
     reason: string,
     notice: string,
@@ -1523,8 +1524,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (destroyed) return true;
     const picked = attached.splice(0);
     renderAttached();
-    if (content.length === 0 && picked.length === 0) return true;
     const boxes = attachBoxes.filter(({ box }) => box.checked);
+    if (content.length === 0 && picked.length === 0 && boxes.length === 0) return true;
     if (!(await undelivered(content, picked, boxes))) return true;
     for (const { box } of boxes) box.checked = true;
     for (const r of picked) if (!attached.some((a) => a.uri === r.uri)) attached.push(r);
@@ -1543,11 +1544,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       syncSettingsForm();
     }
     const images: string[] = [];
+    const imageNames: string[] = [];
     for (const { attachment, box } of boxes) {
       box.checked = false;
       try {
         const url = await attachment.capture();
-        if (url && dataUrlImage(url)) images.push(url);
+        if (!url || !dataUrlImage(url)) continue;
+        images.push(url);
+        imageNames.push(attachment.label);
       } catch {
         // a failed capture just isn't attached
       }
@@ -1630,8 +1634,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
       return false;
     }
-    if (outgoing.length > 0) {
-      // Whether resources go embedded depends on the agent's capabilities: connect first.
+    if (outgoing.length > 0 || shown.images.length > 0) {
+      // Whether the agent takes images and embedded resources is only known then: connect first.
       try {
         await s.connect();
       } catch {
@@ -1643,8 +1647,23 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       if (gen !== generation || s !== store) return false;
     }
     const caps = s.getSnapshot().agentCapabilities;
-    const blocks = [...head, ...outgoing.map((r) => resourceBlock(r, caps)), ...imageBlocks];
+    const takesImages = Boolean(caps?.session?.prompt?.image);
+    if (!takesImages) {
+      for (const name of [...head.filter((b) => b.type === "image").map(() => "Image"), ...imageNames]) {
+        const reason = `${agentName()} doesn't accept images`;
+        fallback({ uri: "", name, source: "attachment" }, "omitted", reason, `${reason}, so “${name}” was not sent.`);
+      }
+    }
+    const blocks = [
+      ...head.filter((b) => takesImages || b.type !== "image"),
+      ...outgoing.map((r) => resourceBlock(r, caps)),
+      ...(takesImages ? imageBlocks : []),
+    ];
     if (preparing === shown) preparing = null;
+    if (blocks.length === 0) {
+      render();
+      return false; // there is nothing in it that this agent takes
+    }
     const sending = s.send(blocks);
     render();
     scrollToEnd();

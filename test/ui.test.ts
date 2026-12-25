@@ -320,7 +320,7 @@ describe("settings storage", () => {
 describe("a message or connection that fails", () => {
   type Agent = { refuse: string | null; prompts: string[]; drop(): void; connect(): AcpTransport };
   /** An agent that takes a prompt, or answers it with the error `refuse`; `queue` leaves later ones waiting. */
-  function agentThat({ queue = false } = {}): Agent {
+  function agentThat({ queue = false, image = false } = {}): Agent {
     const agent: Agent = {
       refuse: null,
       prompts: [],
@@ -330,7 +330,11 @@ describe("a message or connection that fails", () => {
         const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
         side.onMessage((raw) => {
           const { id, method, params } = raw as unknown as { id: number; method: string; params: { prompt: object[] } };
-          const prompt = { embeddedContext: {}, ...(queue ? { delivery: { queue: {} } } : {}) };
+          const prompt = {
+            embeddedContext: {},
+            ...(image ? { image: {} } : {}),
+            ...(queue ? { delivery: { queue: {} } } : {}),
+          };
           if (method === "initialize")
             send({
               id,
@@ -466,6 +470,30 @@ describe("a message or connection that fails", () => {
     expect($(".dot").title).toStartWith("Connection lost");
     expect($(".note").textContent).toBe("Stopped by an error.");
     chat.destroy();
+  });
+
+  test("images go only to agents that take them, and need no text", async () => {
+    const attachments = [{ label: "View", capture: () => "data:image/png;base64,AAAA" }];
+    for (const image of [true, false]) {
+      const agent = agentThat({ image });
+      const chat = mount(agent.connect, { attachments });
+      const events: { name: string; source: string; sentAs: string }[] = [];
+      chat.element.addEventListener("acp-context-fallback", (e) => events.push((e as CustomEvent).detail));
+      const box = chat.shadowRoot.querySelector<HTMLInputElement>(".attach input")!;
+      box.checked = true;
+      write(chat, "look");
+      await until(() => agent.prompts.length && chat.store!.getSnapshot().status === "ready");
+      box.checked = true;
+      write(chat, "");
+      await until(() => (image ? agent.prompts.length : events.length) === 2);
+      expect(agent.prompts).toEqual(image ? ["look|+", "+"] : ["look"]);
+      const notices = Array.from(chat.shadowRoot.querySelectorAll(".notice"), (el) => el.textContent);
+      expect(notices).toEqual(image ? [] : ["a doesn't accept images, so “View” was not sent."]);
+      expect(events.map(({ name, source, sentAs }) => [name, source, sentAs])).toEqual(
+        image ? [] : Array(2).fill(["View", "attachment", "omitted"]),
+      );
+      chat.destroy();
+    }
   });
 
   test("a page prompt goes back as it was typed, or into its form", async () => {
