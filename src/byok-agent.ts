@@ -127,6 +127,8 @@ export interface OpenAiToolCall {
   id: string;
   type: "function";
   function: { name: string; arguments: string };
+  /** What Gemini sent with the call and wants back with it. */
+  gemini?: { id?: string; thoughtSignature?: string };
 }
 
 export interface OpenAiChatMessage {
@@ -1453,7 +1455,7 @@ export class ByokAcpAgent {
   }> {
     const body: Record<string, unknown> = {
       model: session.model,
-      messages: session.messages,
+      messages: withoutGeminiFields(session.messages),
       stream: true,
       stream_options: { include_usage: true },
       ...(openAiTools ? { tools: openAiTools } : {}),
@@ -1978,6 +1980,11 @@ export class ByokAcpAgent {
         } else if (part.functionCall && typeof part.functionCall === "object") {
           const fc = part.functionCall as { name?: string; args?: unknown; id?: string };
           if (fc.name) {
+            const { thoughtSignature } = part;
+            const gemini = {
+              ...(fc.id ? { id: fc.id } : {}),
+              ...(typeof thoughtSignature === "string" ? { thoughtSignature } : {}),
+            };
             toolCalls.push({
               id: fc.id || fallbackToolCallId(),
               type: "function",
@@ -1985,6 +1992,7 @@ export class ByokAcpAgent {
                 name: fc.name,
                 arguments: JSON.stringify(fc.args ?? {}),
               },
+              ...(Object.keys(gemini).length > 0 ? { gemini } : {}),
             });
           }
         }
@@ -2421,13 +2429,21 @@ function toAnthropicMessages(history: OpenAiChatMessage[]): {
   return { system: systemParts.join("\n\n"), messages };
 }
 
+/** The history of a session that ran on Gemini before, for an API that knows only its own fields. */
+function withoutGeminiFields(history: OpenAiChatMessage[]): OpenAiChatMessage[] {
+  if (!history.some((m) => m.tool_calls?.some((tc) => tc.gemini))) return history;
+  return history.map((m) =>
+    m.tool_calls ? { ...m, tool_calls: m.tool_calls.map(({ gemini: _, ...call }) => call) } : m,
+  );
+}
+
 function toGeminiContents(history: OpenAiChatMessage[]): {
   systemInstruction?: { parts: { text: string }[] };
   contents: { role: "user" | "model"; parts: unknown[] }[];
 } {
   const systemParts: string[] = [];
   const contents: { role: "user" | "model"; parts: unknown[] }[] = [];
-  const toolIdToName = new Map<string, string>();
+  const toolCallById = new Map<string, OpenAiToolCall>();
 
   const pushContent = (role: "user" | "model", parts: unknown[]) => {
     if (parts.length === 0) return;
@@ -2470,25 +2486,31 @@ function toGeminiContents(history: OpenAiChatMessage[]): {
       }
       if (Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
-          toolIdToName.set(tc.id, tc.function.name);
+          toolCallById.set(tc.id, tc);
           let args: Record<string, unknown>;
           try {
             args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
           } catch {
             args = {};
           }
-          parts.push({ functionCall: { name: tc.function.name, args } });
+          // Gemini 3 and later refuse a call that comes back without its thought signature.
+          const { id, thoughtSignature } = tc.gemini ?? {};
+          parts.push({
+            functionCall: { ...(id ? { id } : {}), name: tc.function.name, args },
+            ...(thoughtSignature ? { thoughtSignature } : {}),
+          });
         }
       }
       pushContent("model", parts);
       continue;
     }
     if (m.role === "tool") {
-      const fnName = (m.tool_call_id && toolIdToName.get(m.tool_call_id)) || "tool";
+      const call = m.tool_call_id ? toolCallById.get(m.tool_call_id) : undefined;
       pushContent("user", [
         {
           functionResponse: {
-            name: fnName,
+            ...(call?.gemini?.id ? { id: call.gemini.id } : {}),
+            name: call?.function.name ?? "tool",
             response: { result: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "") },
           },
         },

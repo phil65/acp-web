@@ -1287,6 +1287,44 @@ describe("Native Anthropic & Gemini CORS providers", () => {
     expect(lastUser.parts.some((p) => "functionResponse" in p)).toBe(true);
     expect(lastUser.parts.some((p) => "inlineData" in p)).toBe(true);
   });
+
+  test("provider: 'gemini' sends a function call back with its id and thought signature", async () => {
+    const bodies: { contents: { role: string; parts: Record<string, unknown>[] }[] }[] = [];
+    const parts = [
+      { functionCall: { id: "fc-1", name: "look", args: { at: 1 } }, thoughtSignature: "c2ln" },
+      { functionCall: { id: "fc-2", name: "look", args: { at: 2 } } }, // only the first of parallel calls has one
+    ];
+    const storage = new Map<string, string>();
+    const options = {
+      discoverModels: false,
+      apiKey: "k",
+      storage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
+      tools: [{ name: "look", execute: async () => "seen" }],
+      fetch: (async (_url, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        const answer = [{ text: "Done." }];
+        return makeSseResponse([{ candidates: [{ content: { parts: bodies.length === 1 ? parts : answer } }] }]);
+      }) satisfies FetchLike,
+    };
+    using client = new AcpClient(createByokTransport({ ...options, provider: "gemini", model: "gemini-flash-latest" }));
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    expect((await client.prompt(sessionId, "Look twice")).text).toBe("Done.");
+    const [, call, response] = bodies[1]!.contents;
+    expect(call).toEqual({ role: "model", parts });
+    expect(response!.parts.map((p) => (p.functionResponse as { id: string }).id)).toEqual(["fc-1", "fc-2"]);
+
+    // The same session on another provider: its API does not know these fields.
+    using other = new AcpClient(createByokTransport({ ...options, provider: "openai", model: "m" }));
+    await other.initialize();
+    await other.resumeSession({ sessionId });
+    await other.prompt(sessionId, "And now?");
+    const { messages } = bodies.at(-1) as unknown as { messages: { tool_calls?: object[] }[] };
+    expect(messages.find((m) => m.tool_calls)!.tool_calls!.map((tc) => Object.keys(tc))).toEqual([
+      ["id", "type", "function"],
+      ["id", "type", "function"],
+    ]);
+  });
 });
 
 describe("provider errors in a response with status 200", () => {
