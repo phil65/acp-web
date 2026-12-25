@@ -543,6 +543,8 @@ function capabilityMarkers(raw: unknown, keys: string[]): JsonRecord | undefined
  *   `AcpClient` answers neither: always `false`;
  * - `session.tokenUsage` is always advertised: v2 has no capability for `token_usage` updates
  *   (a v2 client handles or ignores them), and a v1 agent sends them only to a client that asks;
+ * - `session.configOptions.boolean` too: v2 has on/off options without a capability, and a v1 agent
+ *   offers them only to a client that names it;
  * - `session.commands` has no v1 counterpart and is left out; `_meta` passes through.
  */
 export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
@@ -559,15 +561,16 @@ export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
   }
   const elicitation = capabilityMarkers(caps.elicitation, ["form", "url"]);
   if (elicitation) out.elicitation = elicitation;
+  const session = { tokenUsage: {}, configOptions: { boolean: {} } };
   if (isRecord(caps.session)) {
     const promptSuggestions = capabilityMarkers(caps.session.promptSuggestions, ["image", "audio", "embeddedContext"]);
     out.session = {
-      tokenUsage: {},
+      ...session,
       ...(promptSuggestions ? { promptSuggestions } : {}),
       ...(isRecord(caps.session._meta) ? { _meta: caps.session._meta } : {}),
     };
   } else {
-    out.session = { tokenUsage: {} };
+    out.session = session;
   }
   if (isRecord(caps._meta)) out._meta = caps._meta;
   return out;
@@ -1148,9 +1151,9 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
             configId,
             value,
           });
-          // Strip v2's `type` discriminator ("id" / "boolean") for v1 servers
-          const { type: _v2Type, ...v1Params } = params;
-          await inner.send({ ...msg, params: v1Params } as unknown as JsonRpcMessage);
+          // A value ID has no `type` in v1; any other value (`"boolean"`) needs it there too.
+          const { type, ...untyped } = params;
+          await inner.send({ ...msg, params: type === "id" ? untyped : params } as unknown as JsonRpcMessage);
           return;
         }
 

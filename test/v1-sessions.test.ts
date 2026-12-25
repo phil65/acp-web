@@ -120,3 +120,21 @@ describe("going on with a session of a v1 agent", () => {
     await expect(client.resumeSession({ sessionId: "s", replayFrom: elsewhere })).rejects.toThrow(/from its start/);
   });
 });
+
+test("a v1 agent hears that on/off options are fine, and gets their value with its type", async () => {
+  const options = (currentValue: unknown) => ({
+    configOptions: [{ id: "fast", name: "Fast mode", type: "boolean", currentValue }],
+  });
+  const agent = v1Agent({}, ({ method, params }) => {
+    if (method === "session/new") return { sessionId: "s", ...options(false) };
+    // As the v1 schema has it: a boolean only with `type: "boolean"`.
+    return params?.type === "boolean" && typeof params.value === "boolean" ? options(params.value) : undefined;
+  });
+  using store = new AcpSessionStore({ createTransport: () => agent.transport });
+  await store.connect();
+  expect(agent.params("initialize")).toMatchObject({
+    clientCapabilities: { session: { configOptions: { boolean: {} } } },
+  });
+  await store.setConfigOption("fast", true);
+  expect(store.getSnapshot().configOptions[0]!.currentValue).toBe(true);
+});
