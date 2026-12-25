@@ -203,6 +203,11 @@ const { sessionId } = await client.newSession({
 const turn = await client.prompt(sessionId, "Make the plate 60 mm wide.");
 ```
 
+A permission request can end without an answer: the agent withdraws it (`$/cancel_request`), the user cancels
+the turn of a v1 agent, or the connection closes. The client answers `cancelled` then and aborts the
+`signal` in the second argument of `onPermissionRequest` and `onElicitationRequest`, so a dialog can
+close: `onPermissionRequest: (params, { signal }) => …`.
+
 ### 3. Connect to a Remote Streamable HTTP ACP Server
 
 ```ts

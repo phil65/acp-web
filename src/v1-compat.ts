@@ -592,6 +592,8 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
   const listeners = new Set<(message: JsonRpcMessage) => void>();
   const outQueue: JsonRpcMessage[] = [];
   let flushing = false;
+  /** The agent's permission requests the client has not answered, and their sessions. */
+  const openPermissions = new Map<RequestId, unknown>();
 
   const getSession = (sessionId: string): SessionState => {
     let state = sessions.get(sessionId);
@@ -942,6 +944,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
                 },
               }
             : undefined);
+        openPermissions.set(msg.id!, params.sessionId);
         enqueueToClient({
           jsonrpc: "2.0",
           id: msg.id,
@@ -996,6 +999,18 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       }
 
       // mode === "v1"
+      if (hasId && !method) openPermissions.delete(msg.id!);
+      if (method === "session/cancel" && !hasId) {
+        // A v2 agent withdraws what the cancelled work asked for. In v1 the client has to answer
+        // those requests with `cancelled` by itself, and the agent may wait for that.
+        const sessionId = isRecord(msg.params) ? msg.params.sessionId : undefined;
+        await inner.send(rawMessage);
+        for (const [requestId, session] of openPermissions) {
+          if (session !== sessionId) continue;
+          enqueueToClient({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
+        }
+        return;
+      }
       if (hasId && method) {
         const params = isRecord(msg.params) ? msg.params : {};
 
