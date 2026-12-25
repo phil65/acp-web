@@ -354,6 +354,8 @@ const STOP_NOTES: Record<string, string> = {
   refusal: "The model declined to answer.",
 };
 
+type ShownImage = AcpUiMessage["images"][number];
+
 interface ToolView {
   el: HTMLElement;
   diffs: HTMLElement;
@@ -364,7 +366,8 @@ interface ToolView {
   body: HTMLElement;
   custom: HTMLElement;
   gallery: HTMLElement;
-  imageCount: number;
+  /** The images in `gallery`. */
+  images: readonly ShownImage[];
   last: CollectedToolCall | null;
 }
 
@@ -394,7 +397,8 @@ interface MessageView {
   tools?: HTMLElement;
   toolViews?: Map<string, ToolView>;
   images?: HTMLElement;
-  imageCount?: number;
+  /** The images in `images`. */
+  shownImages?: readonly ShownImage[];
   note?: HTMLElement;
   meta?: HTMLElement;
 }
@@ -997,6 +1001,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         const before = snapshot;
         snapshot = next.getSnapshot();
         if (!before?.sessionId && snapshot.sessionId) onConnected(toolServers, Boolean(prompt), inProcess);
+        // The past shows at once when it is complete: `resume()` renders it.
+        if (replaying && snapshot.messages.length > 0 && !snapshot.error) return;
         render();
       });
       snapshot = next.getSnapshot();
@@ -1189,10 +1195,23 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       tools,
       toolViews: new Map(),
       images,
-      imageCount: 0,
+      shownImages: [],
       note,
       meta,
     };
+  }
+
+  /** Makes `el`, which shows the images `shown`, show `images`; the ones both start with stay. */
+  function showImages(el: HTMLElement, shown: readonly ShownImage[], images: readonly ShownImage[], alt: string): void {
+    let same = 0;
+    while (
+      same < images.length &&
+      shown[same]?.data === images[same]!.data &&
+      shown[same]?.mimeType === images[same]!.mimeType
+    )
+      same++;
+    while (el.children.length > same) el.lastElementChild!.remove();
+    for (const img of images.slice(same)) el.append(imageEl(`data:${img.mimeType};base64,${img.data}`, alt));
   }
 
   function renderDiffs(tv: ToolView, tc: CollectedToolCall): void {
@@ -1223,7 +1242,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       const diffs = h("div", { class: "tool-diffs" });
       const gallery = h("div", { class: "gallery" });
       const el = h("div", { class: "tool", part: "tool-call" }, details, diffs, custom, gallery);
-      tv = { el, diffs, diffSrc: undefined, status, name, body, custom, gallery, imageCount: 0, last: null };
+      tv = { el, diffs, diffSrc: undefined, status, name, body, custom, gallery, images: [], last: null };
       view.toolViews!.set(tc.toolCallId, tv);
       view.tools!.append(el);
     }
@@ -1249,10 +1268,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       parts.push(h("div", { class: "small muted", text: "Output" }), h("pre", { text: output.slice(0, 4000) }));
     tv.body.replaceChildren(...parts);
     const imgs = tc.content.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image");
-    for (const img of imgs.slice(tv.imageCount)) {
-      tv.gallery.append(imageEl(`data:${img.mimeType};base64,${img.data}`, `${tc.title || "Tool"} image`));
-    }
-    tv.imageCount = imgs.length;
+    showImages(tv.gallery, tv.images, imgs, `${tc.title || "Tool"} image`);
+    tv.images = imgs;
     renderDiffs(tv, tc);
     const renderer =
       options.toolRenderers?.[tc.name ?? ""] ?? options.toolRenderers?.[tc.title] ?? options.toolRenderers?.["*"];
@@ -1282,9 +1299,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     // Images in the message itself (tool images show in their tool call).
     const toolImages = m.toolCalls.reduce((n, tc) => n + tc.content.filter((b) => b.type === "image").length, 0);
     const own = m.images.slice(0, Math.max(0, m.images.length - toolImages));
-    for (const img of own.slice(view.imageCount))
-      view.images!.append(imageEl(`data:${img.mimeType};base64,${img.data}`, "Image"));
-    view.imageCount = Math.max(view.imageCount ?? 0, own.length);
+    showImages(view.images!, view.shownImages!, own, "Image");
+    view.shownImages = own;
     const ended = m.stopReason !== undefined && !streaming;
     view.note!.textContent = ended
       ? (STOP_NOTES[m.stopReason!] ?? (!m.text && m.toolCalls.length === 0 ? "Done." : ""))
@@ -2032,6 +2048,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         await s.resume(sessionId, { replayFrom: { type: "start" }, ...resumeOptions });
         if (gen !== generation) throw new ConnectionReset();
         render();
+        replaying = false; // in the same step: an update in between would not be drawn
       })().finally(() => {
         if (gen === generation) replaying = false;
       });

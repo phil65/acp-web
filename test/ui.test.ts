@@ -696,6 +696,112 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("a tool card shows the images of the newest content", async () => {
+    const image = (name: string) => ({
+      type: "content",
+      content: { type: "image", mimeType: "image/png", data: btoa(name) },
+    });
+    let step!: (u: object) => void;
+    const agent = mockAgent({}, async (send) => {
+      step = (u) =>
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "s1", update: { toolCallId: "t1", title: "render", ...u } },
+        });
+      step({ sessionUpdate: "tool_call_update", status: "in_progress", content: ["kept", "draft"].map(image) });
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    const elements = () => Array.from(chat.shadowRoot.querySelectorAll<HTMLImageElement>(".tool .gallery img"));
+    const shown = () => elements().map((i) => atob(i.src.split(",")[1]!));
+    void chat.send("render it");
+    await until(() => shown().length === 2);
+    const [kept] = elements();
+    step({ sessionUpdate: "tool_call_update", content: ["kept", "final"].map(image) });
+    await until(() => shown().includes("final"));
+    expect(shown()).toEqual(["kept", "final"]);
+    step({ sessionUpdate: "tool_call_content_chunk", content: image("one more") });
+    await until(() => shown().length === 3);
+    expect(elements()[0]).toBe(kept!); // not loaded again
+    step({ sessionUpdate: "tool_call_update", content: [image("only")] });
+    await until(() => shown().length === 1);
+    expect(shown()).toEqual(["only"]);
+    chat.destroy();
+  });
+
+  test("a replay is rendered once, however long it is", async () => {
+    const reads = async (turns: number) => {
+      const [client, agent] = createMemoryTransportPair();
+      const send = (m: object) => void agent.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+      const update = (u: object) => send({ method: "session/update", params: { sessionId: "s", update: u } });
+      agent.onMessage((msg) => {
+        const { id, method } = msg as { id?: number; method?: string };
+        if (method === "session/resume")
+          for (let n = 0; n < turns; n++) {
+            const content = (text: string) => ({ content: [{ type: "text", text }] });
+            update({ sessionUpdate: "user_message", messageId: `u${n}`, ...content(`question ${n}`) });
+            update({ sessionUpdate: "agent_message", messageId: `a${n}`, ...content(`answer ${n}`) });
+            update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+          }
+        const result = { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} };
+        if (id !== undefined) send({ id, result });
+      });
+      const chat = mountAcpChat(host(), {
+        storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://a.example" }) }),
+        createTransport: () => client,
+      });
+      // Each render reads the height of the whole conversation.
+      let count = 0;
+      const scroller = chat.shadowRoot.querySelector(".messages")!;
+      Object.defineProperty(scroller, "scrollHeight", { get: () => (count++, 0) });
+      await chat.resume("s");
+      expect(chat.shadowRoot.querySelectorAll(".msg-assistant")).toHaveLength(turns);
+      expect(chat.shadowRoot.querySelector(".msg-assistant:last-child")!.textContent).toContain(`answer ${turns - 1}`);
+      chat.destroy();
+      return count;
+    };
+    expect(await reads(20)).toBe(await reads(1));
+  });
+
+  test("what comes right behind the replay is drawn, however soon it comes", async () => {
+    // The answer to `session/resume` passes through several promises: hit each step in between.
+    for (let steps = 0; steps < 20; steps++) {
+      const [client, agent] = createMemoryTransportPair();
+      const send = (m: object) => void agent.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+      const update = (u: object) => send({ method: "session/update", params: { sessionId: "s", update: u } });
+      let sent = false;
+      agent.onMessage(async (msg) => {
+        const { id, method } = msg as { id?: number; method?: string };
+        const content = { type: "text", text: "live answer" };
+        if (method === "session/resume") {
+          update({ sessionUpdate: "user_message", messageId: "u", content: [{ type: "text", text: "question" }] });
+          update({ sessionUpdate: "state_update", state: "running" });
+        }
+        const result = { protocolVersion: 2, info: { name: "m", version: "1" }, capabilities: {} };
+        if (id !== undefined) send({ id, result });
+        if (method !== "session/resume") return;
+        for (let n = 0; n < steps; n++) await null;
+        update({ sessionUpdate: "agent_message_chunk", messageId: "a", content });
+        sent = true;
+      });
+      const chat = mountAcpChat(host(), {
+        storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://a.example" }) }),
+        createTransport: () => client,
+      });
+      await chat.resume("s");
+      await until(() => sent && chat.store!.getSnapshot().messages.length === 2);
+      await new Promise((r) => setTimeout(r, 0));
+      expect([steps, chat.shadowRoot.querySelector(".msg-assistant")?.textContent]).toEqual([
+        steps,
+        expect.stringContaining("live answer"),
+      ]);
+      chat.destroy();
+    }
+  });
+
   test("a replayed message keeps what the person wrote about its resources", async () => {
     const context = (uri: string) => `<context ref="${uri}">\nx\n</context>`;
     const replay = async (chunks: string[]) => {
