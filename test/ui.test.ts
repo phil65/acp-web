@@ -1,5 +1,5 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import type { AcpTransport, FetchLike, JsonRpcMessage } from "../src/index.js";
 import type { AcpChat } from "../src/ui/index.js";
@@ -25,6 +25,7 @@ mock.module(fileURLToPath(highlightsCoreUrl), () => {
 const { AcpSessionStore, createMemoryTransportPair } = await import("../src/index.js");
 const ui = await import("../src/ui/index.js");
 const md = await import("../src/ui/markdown.js");
+const { loadHighlights } = await import("../src/ui/highlight-modules.js");
 const fmt = await import("../src/ui/format.js");
 const {
   mountAcpChat,
@@ -1483,6 +1484,7 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
     expect(code(unknown)!.textContent).toBe("+++[>++<-]\n");
     unknown.destroy();
 
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     let loads = 0;
     const failing = mountAcpChat(host(), {
       storage: keyStorage(),
@@ -1501,6 +1503,19 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
     expect(loads).toBeGreaterThan(0);
     expect(code(failing)!.textContent).toBe("print('hi')\n");
     failing.destroy();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain("acp-web/ui/highlight");
+    warn.mockRestore();
+  });
+
+  test("the loader for bundled apps has the default themes and languages", async () => {
+    for (const lang of ui.DEFAULT_HIGHLIGHT_LANGS) {
+      const { default: language } = (await loadHighlights(`langs/${lang}`)) as { default: { name: string } };
+      expect(language.name).toBe(lang);
+    }
+    for (const theme of ["pierre-light", "pierre-dark"])
+      expect(await loadHighlights(`themes/${theme}`)).toMatchObject({ default: { id: theme } });
+    await expect(loadHighlights("langs/toml")).rejects.toThrow("import it yourself");
   });
 });
 

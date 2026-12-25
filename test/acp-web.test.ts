@@ -1057,6 +1057,38 @@ describe("agent process stdio", () => {
     }
   });
 
+  test("the bridge kills agents that do not end when they are asked to", async () => {
+    // Says its pid once it ignores SIGTERM.
+    const stubborn = `process.on("SIGTERM", () => {}); process.stdin.resume(); setInterval(() => {}, 1000);
+      console.log(JSON.stringify({ jsonrpc: "2.0", method: "pid", params: { pid: process.pid } }));`;
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: ["-e", stubborn],
+      port: 0,
+      killAfterMs: 50,
+    });
+    const connect = async () => {
+      const transport = createWebSocketTransport(bridge.url);
+      const message = new Promise<JsonRpcMessage>((r) => transport.onMessage(r));
+      await transport.ready;
+      const { params } = (await message) as unknown as { params: { pid: number } };
+      return { transport, pid: params.pid };
+    };
+    const runs = (pid: number) => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    const [left, stays] = [await connect(), await connect()];
+    left.transport.close();
+    while (runs(left.pid)) await new Promise((r) => setTimeout(r, 5));
+    expect(runs(stays.pid)).toBe(true);
+    await bridge.close();
+    expect(runs(stays.pid)).toBe(false);
+  });
+
   test("createStdioTransport keeps a character together that the agent wrote in two chunks", async () => {
     let stderr = "";
     const transport = createStdioTransport({

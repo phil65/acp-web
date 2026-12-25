@@ -350,6 +350,10 @@ export function ChatPanel({ apiKey }: { apiKey: string }) {
 }
 ```
 
+The hook always calls the callbacks of the last render (`onPermissionRequest`, `onUpdate`, …), so they may
+read state. What a session is made with (`createTransport`, `sessionParams`, `mcpServers`, …) counts from
+the next connect on: change `resetKey` to start a new session with it now.
+
 A tool call (`CollectedToolCall`, in `turn.toolCalls` and the store's messages) carries its
 content blocks as `content` and its ACP `diff` content (changed files and an optional patch) as
 `diffs`.
@@ -498,7 +502,7 @@ chat.open();
 | `getContext` | page context for each message: a string (added as text, shown in the message) or `{ uri, name?, mimeType?, text \| blob }` (sent as a resource) |
 | `attachments` | composer toggles that attach an image (a data URL) to the next message; left out, with a notice, for an agent that doesn't advertise images |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
-| `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }`; off by default |
+| `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }` (bundled apps need `load`); off by default |
 | `ghost` | ghost-text autocomplete in the composer: `{ source: "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
 | `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or your own code highlighting (returns escaped HTML) |
 | `renderDiff` | replace the view of a tool call's `diff` content |
@@ -635,8 +639,21 @@ language on its own. About 25 KB gzip for core and themes, 2-11 KB per language.
 css, yaml, diff); `highlight: { langs: ["typescript", "toml"] }` picks others. Unknown languages
 and failed loads stay plain. Without a bundler, map one more name:
 `"@pierre/highlights/core": "https://cdn.jsdelivr.net/npm/@pierre/highlights@0.7.0/dist/core.js"`
-(languages and themes load next to it). A bundler that can't follow that gets
-`highlight: { load: (path) => import(\`@pierre/highlights/${path}\`) }`.
+(languages and themes load next to it).
+
+A bundler can't follow imports whose names are made at run time. In a bundled app, pass the loader of
+`acp-web/ui/highlight`, which names the default themes and languages (they stay chunks of their own):
+
+```ts
+import { mountAcpChat } from "acp-web/ui";
+import { loadHighlights } from "acp-web/ui/highlight";
+
+mountAcpChat(el, { highlight: { load: loadHighlights } });
+// With another language:
+const load = (path: string) =>
+  path === "langs/toml" ? import("@pierre/highlights/langs/toml") : loadHighlights(path);
+mountAcpChat(el, { highlight: { langs: ["typescript", "toml"], load } });
+```
 
 **Diffs.** A tool call's ACP `diff` content shows as the list of changed files (operation, path,
 `old → new` for moves and copies) and, when the agent sends a `patch`, a unified view per file: hunks,
@@ -683,6 +700,7 @@ export function Chat() {
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
+| `acp-web/ui/highlight` | Browser | `loadHighlights`: loads `@pierre/highlights` in bundled apps, for `highlight: { load }` |
 | `acp-web/ui/ghost` | Browser | `createGhostText` (ghost text for any textarea), `byokGhostSource`, `builtinGhostSource`, `requestByokSuggestion`, `DEFAULT_GHOST_MODELS`; loaded by `acp-web/ui` only with its `ghost` option |
 | `acp-web/bridge` | Node.js 22+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 | `acp-web/stdio` | Node.js 22+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |
