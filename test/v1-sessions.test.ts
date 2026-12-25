@@ -138,3 +138,25 @@ test("a v1 agent hears that on/off options are fine, and gets their value with i
   await store.setConfigOption("fast", true);
   expect(store.getSnapshot().configOptions[0]!.currentValue).toBe(true);
 });
+
+test("closing a session of a v1 agent without session/close cancels its turn", async () => {
+  let cancel = () => {};
+  const agent = v1Agent({}, async ({ method }) => {
+    if (method === "session/new") return { sessionId: "s" };
+    if (method === "session/cancel") cancel();
+    if (method !== "session/prompt") return undefined;
+    await new Promise<void>((resolve) => (cancel = resolve));
+    return { stopReason: "cancelled" };
+  });
+  using client = new AcpClient(agent.transport);
+  await client.initialize();
+  await client.newSession();
+  const turn = client.prompt("s", "refactor everything");
+  await client.setConfigOption("s", "x", "y").catch(() => {}); // the prompt is at the agent now
+  await client.closeSession("s");
+  expect(agent.methods().at(-1)).toBe("session/cancel");
+  expect((await turn).stopReason).toBe("cancelled");
+  // Nothing to cancel without a turn.
+  await client.closeSession("s");
+  expect(agent.methods().filter((m) => m === "session/cancel")).toHaveLength(1);
+});

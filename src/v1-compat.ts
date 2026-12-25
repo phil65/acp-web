@@ -1018,7 +1018,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
   const unsubInnerMessage = inner.onMessage(handleIncoming);
 
-  return {
+  const wrapped: AcpTransport = {
     get ready() {
       return inner.ready;
     },
@@ -1231,6 +1231,11 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         }
 
         if (method === "session/close" && !supportsClose) {
+          // Closing ends the session's turn too, which this agent only knows as `session/cancel`.
+          const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+          if (sessions.get(sessionId)?.activePromptId != null) {
+            await wrapped.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          }
           enqueueToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
           return;
         }
@@ -1257,4 +1262,5 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       inner.close();
     },
   };
+  return wrapped;
 }
