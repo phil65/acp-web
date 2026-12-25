@@ -156,7 +156,7 @@ export type ByokProvider = "openai" | "anthropic" | "gemini";
 export interface ByokAcpAgentOptions {
   /** API key. Can also be updated via `setApiKey()`. */
   apiKey: string;
-  /** Default model ID (e.g. `"anthropic/claude-sonnet-4"`, `"claude-sonnet-4-20250514"`, `"gemini-2.5-pro"`, `"gpt-4.1"`). */
+  /** Default model ID (e.g. `"~anthropic/claude-sonnet-latest"`, `"claude-sonnet-5-6"`, `"gemini-flash-latest"`, `"gpt-6-luna"`). */
   model: string;
   /**
    * Wire protocol adapter (`"openai"` for OpenRouter/OpenAI/Groq/Ollama, `"anthropic"` for direct Anthropic CORS API,
@@ -192,6 +192,11 @@ export interface ByokAcpAgentOptions {
    * with them (a curated list stays curated; pass `true` to treat it as the fallback).
    */
   discoverModels?: boolean | ModelSource;
+  /**
+   * What takes the place of `model` when the provider's list arrives without it (a model that was
+   * retired): the first of these that the list has. Without them, or with none in the list, `model` stays.
+   */
+  fallbackModels?: string[];
   /** Which of the provider's models to offer. Default: `isChatModel` (models that output text). */
   modelFilter?: (model: ModelInfo) => boolean;
   /** How long a loaded model list is reused, in `storage` when given. Default 24 hours. */
@@ -200,7 +205,7 @@ export interface ByokAcpAgentOptions {
   maxSteps?: number;
   /** Optional sampling temperature. */
   temperature?: number;
-  /** Optional max output tokens per LLM call. */
+  /** Optional max output tokens per LLM call. Default: the API's, for Anthropic (which demands one) 16000. */
   maxTokens?: number;
   /** When `true` (default), tool-returned `image` blocks are forwarded to the model as vision `image_url` attachments. */
   sendImagesToModel?: boolean;
@@ -285,6 +290,7 @@ export class ByokAcpAgent {
   readonly #inlineTools: AcpToolDefinition[];
   readonly #mcpHandlers: McpHandlerLike[];
   readonly #availableModels: ByokModelOption[];
+  readonly #fallbackModels: readonly string[];
   readonly #modelSource: ModelSource | null;
   /** Only the built-in `/models` source is cached: a custom source decides for itself. */
   readonly #cacheModelList: boolean;
@@ -345,6 +351,7 @@ export class ByokAcpAgent {
     this.#inlineTools = [...(options.tools ?? [])];
     this.#mcpHandlers = [...(options.mcpHandlers ?? [])];
     this.#availableModels = options.availableModels ?? [];
+    this.#fallbackModels = options.fallbackModels ?? [];
     const discover = options.discoverModels ?? this.#availableModels.length === 0;
     this.#modelSource = typeof discover === "function" ? discover : discover ? (o) => fetchModelList(o) : null;
     this.#cacheModelList = discover === true;
@@ -534,6 +541,7 @@ export class ByokAcpAgent {
     const cached = this.#cacheModelList ? this.#readCachedModelList() : null;
     if (cached) {
       this.#discoveredModels = cached;
+      this.#replaceMissingDefault(cached);
       return;
     }
     const source = this.#modelSource;
@@ -552,6 +560,7 @@ export class ByokAcpAgent {
       .then((models) => {
         if (gen !== this.#discoveryGen || !Array.isArray(models) || models.length === 0) return;
         this.#discoveredModels = models;
+        this.#replaceMissingDefault(models);
         if (this.#cacheModelList) this.#writeCachedModelList(models);
         for (const sessionId of this.#openSessions) {
           const session = this.#sessions.get(sessionId);
@@ -567,6 +576,20 @@ export class ByokAcpAgent {
       })
       // No list (offline, no key, another shape) or a throwing `modelFilter`: `availableModels` stays.
       .catch(() => {});
+  }
+
+  /** The provider no longer has the default model: new and open sessions with it get a fallback. */
+  #replaceMissingDefault(models: ModelInfo[]): void {
+    const missing = this.#defaultModel;
+    const listed = (id: string) => models.some((m) => m.id === id);
+    if (listed(missing)) return;
+    const next = this.#fallbackModels.find(listed);
+    if (!next) return;
+    this.#defaultModel = next;
+    for (const sessionId of this.#openSessions) {
+      const session = this.#sessions.get(sessionId);
+      if (session?.model === missing) session.model = next;
+    }
   }
 
   #readCachedModelList(): ModelInfo[] | null {
@@ -1670,7 +1693,8 @@ export class ByokAcpAgent {
     const { system, messages } = toAnthropicMessages(session.messages);
     const body: Record<string, unknown> = {
       model: session.model,
-      max_tokens: this.#maxTokens ?? 4096,
+      // Current models always think, and that counts too. All of them can write far more.
+      max_tokens: this.#maxTokens ?? 16_000,
       messages,
       stream: true,
       ...CLAUDE_CACHE,
