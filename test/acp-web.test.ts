@@ -16,6 +16,7 @@ import {
   rejectAllPermissions,
   REQUEST_CANCELLED,
   toolsFromMcpHandler,
+  type ContentBlock,
   type AcpTransport,
   type FetchLike,
   type JsonRpcMessage,
@@ -3060,5 +3061,46 @@ describe("Session options (`session/options`, initial `configOptions`)", () => {
       client.request("session/resume", { sessionId: session.sessionId, cwd: "/", configOptions: [{}] }),
     ).rejects.toMatchObject({ code: -32602 });
     expect((await client.listSessions()).sessions).toHaveLength(1);
+  });
+});
+
+describe("BYOK: embedded PDFs", () => {
+  const pdf: ContentBlock = {
+    type: "resource",
+    resource: { uri: "attachment:///Plan%20EG.pdf", mimeType: "application/pdf", blob: "JVBERi0=" },
+  };
+  const ask: ContentBlock[] = [{ type: "text", text: "Read it" }, pdf];
+  const refused = () => new Response(JSON.stringify({ error: { message: "no files here" } }), { status: 400 });
+
+  /** The user messages of the first request, as each provider gets them. */
+  async function sent(provider: "openai" | "anthropic" | "gemini") {
+    const bodies: Record<string, unknown>[] = [];
+    const fetch: FetchLike = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return refused();
+    };
+    using client = new AcpClient(
+      createByokTransport({ discoverModels: false, provider, apiKey: "k", model: "m", fetch }),
+    );
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    await expect(client.prompt(sessionId, ask)).rejects.toThrow("no files here");
+    await expect(client.prompt(sessionId, "And now?")).rejects.toThrow("no files here");
+    return bodies.map((body) => JSON.stringify(body.messages ?? body.contents));
+  }
+
+  test("go to each provider as a file, and once refused stay out of later requests", async () => {
+    const expected = {
+      openai: '{"type":"file","file":{"filename":"Plan EG.pdf","file_data":"data:application/pdf;base64,JVBERi0="}}',
+      anthropic:
+        '{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="},"title":"Plan EG.pdf"}',
+      gemini: '{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0="}}',
+    };
+    for (const provider of ["openai", "anthropic", "gemini"] as const) {
+      const [first, second] = await sent(provider);
+      expect(first).toContain(expected[provider]);
+      expect(second).not.toContain("JVBERi0=");
+      expect(second).toContain("[File Plan EG.pdf: the model did not take it]");
+    }
   });
 });

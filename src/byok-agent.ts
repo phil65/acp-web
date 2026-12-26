@@ -121,7 +121,11 @@ export async function toolsFromMcpHandler(
 // OpenAI-compatible wire types (internal to the BYOK shim)
 // -----------------------------------------------------------------------------
 
-export type ChatMessageContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+export type ChatMessageContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } }
+  /** A PDF, as a data URL. */
+  | { type: "file"; file: { filename: string; file_data: string } };
 
 export interface OpenAiToolCall {
   id: string;
@@ -1432,6 +1436,7 @@ export class ByokAcpAgent {
         const code = typeof (err as { code?: unknown })?.code === "number" ? (err as { code: number }).code : -32603;
         const message = err instanceof Error ? err.message : String(err);
         let data = (err as { data?: unknown })?.data;
+        if (isRefusal(code)) session.messages = session.messages.map(withoutFiles);
         if (code === QUOTA_EXCEEDED) {
           // The RFD: the snapshot showing the spent limit goes out before the error.
           await this.#pushQuota();
@@ -2182,9 +2187,47 @@ function openAiContentToContentBlocks(content: string | ChatMessageContentPart[]
       if (parsed) {
         blocks.push({ type: "image", data: parsed.data, mimeType: parsed.mimeType });
       }
+    } else if (part.type === "file") {
+      const parsed = parseDataUrl(part.file.file_data);
+      if (parsed) {
+        const uri = `attachment:///${encodeURIComponent(part.file.filename)}`;
+        blocks.push({ type: "resource", resource: { uri, mimeType: parsed.mimeType, blob: parsed.data } });
+      }
     }
   }
   return blocks;
+}
+
+/** An embedded PDF: every provider takes those as a file. */
+function resourcePdf(b: ContentBlock): Extract<ChatMessageContentPart, { type: "file" }> | null {
+  if (b.type !== "resource" || !("blob" in b.resource)) return null;
+  const { uri, mimeType, blob } = b.resource;
+  if (mimeType?.split(";")[0]!.trim().toLowerCase() !== "application/pdf") return null;
+  const last = uri.split(/[?#]/)[0]!.split("/").pop()!;
+  let filename = last;
+  try {
+    filename = decodeURIComponent(last);
+  } catch {
+    // not encoded
+  }
+  return {
+    type: "file",
+    file: { filename: filename || "document.pdf", file_data: `data:application/pdf;base64,${blob}` },
+  };
+}
+
+/** A model that refuses a file would refuse every later message too: the history keeps only its name. */
+function withoutFiles(message: OpenAiChatMessage): OpenAiChatMessage {
+  if (!Array.isArray(message.content)) return message;
+  const content = message.content.map((part): ChatMessageContentPart =>
+    part.type === "file" ? { type: "text", text: `[File ${part.file.filename}: the model did not take it]` } : part,
+  );
+  return { ...message, content };
+}
+
+/** Whether an error means that the request itself was refused, not the key, the credit or the moment. */
+function isRefusal(code: number): boolean {
+  return [400, 404, 413, 415, 422].includes(-32000 - code);
 }
 
 /** An embedded image resource (`blob` with an `image/*` type): sent to the model as an image. */
@@ -2195,25 +2238,28 @@ function resourceImage(b: ContentBlock): { data: string; mimeType: string } | nu
 }
 
 function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMessageContentPart[] {
-  const hasImage = blocks.some((b) => b.type === "image" || resourceImage(b));
+  const hasMedia = blocks.some((b) => b.type === "image" || resourceImage(b) || resourcePdf(b));
   const blockToText = (b: ContentBlock): string => {
     if (b.type === "text") return b.text;
     if (b.type === "resource_link") return `[${b.name}](${b.uri})`;
     if (b.type === "resource") {
       const r = b.resource;
       const head = `[Resource ${r.uri}${r.mimeType ? ` (${r.mimeType})` : ""}]`;
-      // Bytes other than images can't go to a chat model: the model at least learns they exist.
+      // Bytes other than images and PDFs can't go to a chat model: the model at least learns they exist.
       return "text" in r ? `${head}\n${r.text}` : `${head}\n(binary content, not readable here)`;
     }
     return "";
   };
-  if (!hasImage) {
+  if (!hasMedia) {
     return blocks.map(blockToText).filter(Boolean).join("\n");
   }
   const parts: ChatMessageContentPart[] = [];
   for (const b of blocks) {
     const img = b.type === "image" ? b : resourceImage(b);
-    if (img) {
+    const pdf = resourcePdf(b);
+    if (pdf) {
+      parts.push(pdf);
+    } else if (img) {
       parts.push({
         type: "image_url",
         image_url: { url: `data:${img.mimeType};base64,${img.data}` },
@@ -2424,6 +2470,15 @@ function toAnthropicMessages(history: OpenAiChatMessage[]): {
                 source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
               });
             }
+          } else if (p.type === "file") {
+            const parsed = parseDataUrl(p.file.file_data);
+            if (parsed) {
+              blocks.push({
+                type: "document",
+                source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
+                title: p.file.filename,
+              });
+            }
           }
         }
       }
@@ -2507,6 +2562,9 @@ function toGeminiContents(history: OpenAiChatMessage[]): {
             if (parsed) {
               parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
             }
+          } else if (p.type === "file") {
+            const parsed = parseDataUrl(p.file.file_data);
+            if (parsed) parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.data } });
           }
         }
       }
