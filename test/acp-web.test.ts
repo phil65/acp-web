@@ -3103,4 +3103,22 @@ describe("BYOK: embedded PDFs", () => {
       expect(second).toContain("[File Plan EG.pdf: the model did not take it]");
     }
   });
+
+  test("that were answered stay when a later message fails", async () => {
+    const bodies: string[] = [];
+    const fetch: FetchLike = async (_url, init) => {
+      bodies.push(String(init?.body));
+      if (bodies.length === 2) return refused();
+      return makeSseResponse([{ choices: [{ delta: { content: "Read." }, finish_reason: "stop" }] }, "[DONE]"]);
+    };
+    using client = new AcpClient(createByokTransport({ discoverModels: false, apiKey: "k", model: "m", fetch }));
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    const nameless = { uri: "data:application/pdf;base64,JVBERi0=", mimeType: "application/pdf", blob: "JVBE\nRi0=" };
+    await client.prompt(sessionId, [{ type: "resource", resource: nameless }]);
+    await expect(client.prompt(sessionId, "Fails")).rejects.toThrow("no files here");
+    await client.prompt(sessionId, "Again");
+    const file = '{"filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0="}';
+    for (const body of bodies) expect(body).toContain(file);
+  });
 });

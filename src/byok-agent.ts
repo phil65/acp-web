@@ -1436,7 +1436,7 @@ export class ByokAcpAgent {
         const code = typeof (err as { code?: unknown })?.code === "number" ? (err as { code: number }).code : -32603;
         const message = err instanceof Error ? err.message : String(err);
         let data = (err as { data?: unknown })?.data;
-        if (isRefusal(code)) session.messages = session.messages.map(withoutFiles);
+        if (isRefusal(code)) session.messages = withoutNewFiles(session.messages);
         if (code === QUOTA_EXCEEDED) {
           // The RFD: the snapshot showing the spent limit goes out before the error.
           await this.#pushQuota();
@@ -2201,28 +2201,42 @@ function openAiContentToContentBlocks(content: string | ChatMessageContentPart[]
 /** An embedded PDF: every provider takes those as a file. */
 function resourcePdf(b: ContentBlock): Extract<ChatMessageContentPart, { type: "file" }> | null {
   if (b.type !== "resource" || !("blob" in b.resource)) return null;
-  const { uri, mimeType, blob } = b.resource;
+  const { uri, mimeType } = b.resource;
   if (mimeType?.split(";")[0]!.trim().toLowerCase() !== "application/pdf") return null;
-  const last = uri.split(/[?#]/)[0]!.split("/").pop()!;
-  let filename = last;
+  const data = b.resource.blob.replace(/\s+/g, "");
+  return data
+    ? { type: "file", file: { filename: pdfName(uri), file_data: `data:application/pdf;base64,${data}` } }
+    : null;
+}
+
+/** The file name in a URI; OpenAI wants one that ends in `.pdf`. */
+function pdfName(uri: string): string {
+  const last = /^data:/i.test(uri) ? "" : uri.split(/[?#]/)[0]!.split("/").pop()!;
+  let name = last;
   try {
-    filename = decodeURIComponent(last);
+    name = decodeURIComponent(last);
   } catch {
     // not encoded
   }
-  return {
-    type: "file",
-    file: { filename: filename || "document.pdf", file_data: `data:application/pdf;base64,${blob}` },
-  };
+  return /\.pdf$/i.test(name) ? name : `${name || "document"}.pdf`;
 }
 
-/** A model that refuses a file would refuse every later message too: the history keeps only its name. */
-function withoutFiles(message: OpenAiChatMessage): OpenAiChatMessage {
-  if (!Array.isArray(message.content)) return message;
-  const content = message.content.map((part): ChatMessageContentPart =>
-    part.type === "file" ? { type: "text", text: `[File ${part.file.filename}: the model did not take it]` } : part,
-  );
-  return { ...message, content };
+/**
+ * The history without the files the model has not answered to: when it refuses one, it would refuse every later
+ * message too. Only their names stay.
+ */
+function withoutNewFiles(messages: OpenAiChatMessage[]): OpenAiChatMessage[] {
+  const answered = messages.map((message) => message.role).lastIndexOf("assistant");
+  return messages.map((message, i) => {
+    const { content } = message;
+    if (i <= answered || !Array.isArray(content) || !content.some((part) => part.type === "file")) return message;
+    const parts = content.map((part): ChatMessageContentPart =>
+      part.type === "file" ? { type: "text", text: `[File ${part.file.filename}: the model did not take it]` } : part,
+    );
+    // Text alone goes as a string, as in `contentBlocksToOpenAiContent`.
+    const texts = parts.flatMap((part) => (part.type === "text" ? [part.text] : []));
+    return { ...message, content: texts.length === parts.length ? texts.join("\n") : parts };
+  });
 }
 
 /** Whether an error means that the request itself was refused, not the key, the credit or the moment. */
