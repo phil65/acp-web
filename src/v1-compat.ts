@@ -403,6 +403,7 @@ function normalizeToolCallContent(content: unknown): unknown {
   return content.map((item) => {
     if (!isRecord(item)) return item;
     // ACP v1 diff: { type: "diff", path, oldText?, newText } -> v2: { type: "diff", changes: [{ operation, path }] }
+    // The texts stay next to it: they are the only place where the change itself is.
     if (item.type === "diff" && !Array.isArray(item.changes) && typeof item.path === "string") {
       return {
         type: "diff",
@@ -412,6 +413,8 @@ function normalizeToolCallContent(content: unknown): unknown {
             path: item.path,
           },
         ],
+        ...(typeof item.newText === "string" ? { oldText: item.oldText ?? null, newText: item.newText } : {}),
+        ...(isRecord(item._meta) ? { _meta: item._meta } : {}),
       };
     }
     return item;

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createServer } from "node:http";
+import { createServer, get as httpGet } from "node:http";
 import { resolve } from "node:path";
 import {
   AcpClient,
@@ -1055,6 +1055,33 @@ describe("agent process stdio", () => {
       expect((await fetch(`http://${bridge.host}:${bridge.port}/health`)).status).toBe(200);
     } finally {
       await bridge.close();
+    }
+  });
+
+  test("the bridge answers only requests that name this machine", async () => {
+    const status = (bridge: { port: number }, hostHeader: string) =>
+      new Promise<number>((resolve, reject) => {
+        const headers = { host: hostHeader };
+        httpGet({ host: "127.0.0.1", port: bridge.port, path: "/health", headers }, (res) => {
+          res.resume();
+          resolve(res.statusCode!);
+        }).on("error", reject);
+      });
+    const bridge = await startAcpBridge({ agentCommand: "none", port: 0 });
+    try {
+      const { port } = bridge;
+      for (const name of [`127.0.0.1:${port}`, `localhost:${port}`, "LOCALHOST", `[::1]:${port}`, "192.168.1.5:80"])
+        expect([name, await status(bridge, name)]).toEqual([name, 200]);
+      for (const name of [`page.example:${port}`, "localhost.page.example", "127.0.0.1.page.example", "a b"])
+        expect([name, await status(bridge, name)]).toEqual([name, 403]);
+    } finally {
+      await bridge.close();
+    }
+    const open = await startAcpBridge({ agentCommand: "none", port: 0, allowOrigins: ["*"] });
+    try {
+      expect(await status(open, "page.example")).toBe(200);
+    } finally {
+      await open.close();
     }
   });
 

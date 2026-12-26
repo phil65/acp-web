@@ -13,6 +13,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionConfigOption,
+  ToolCallUpdate,
 } from "../protocol.js";
 import {
   AcpSessionStore,
@@ -57,6 +58,7 @@ import {
   type SettingsStorage,
 } from "./settings.js";
 import { CHAT_CSS } from "./styles.js";
+import { visibleText } from "./visible.js";
 
 /** Renders a tool call's own content (e.g. a preview) into `element`, again on every update. */
 export type ToolRenderer = (ctx: { toolCall: CollectedToolCall; element: HTMLElement; chat: AcpChat }) => void;
@@ -355,6 +357,9 @@ function matchScore(query: string, ...fields: (string | null | undefined)[]): nu
   if (fields[0]?.toLowerCase().startsWith(q)) return 0;
   return fields.some((f) => f?.toLowerCase().includes(q)) ? 1 : -1;
 }
+
+/** Longer input and output of a tool call shows shortened at first. */
+const TOOL_TEXT_CHARS = 4000;
 
 const STATUS_ICON: Record<string, string> = { completed: "✓", failed: "✕" };
 
@@ -1150,12 +1155,42 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   ): Promise<RequestPermissionResponse> {
     return new Promise((resolve) => {
       const subject = params.subject;
-      let detail = "";
-      if (subject?.type === "command") detail = `$ ${subject.command}\n(in ${subject.cwd})`;
-      else if (subject?.type === "tool_call" && subject.toolCall?.rawInput !== undefined) {
-        detail = JSON.stringify(subject.toolCall.rawInput, null, 2).slice(0, 2000);
-      }
       const what = params.title || (subject?.type === "tool_call" ? subject.toolCall?.title : "") || "an action";
+      const title = h("div", { class: "permission-title" }, "The agent wants to: ");
+      title.append(visibleText(what));
+      const body = h("div", { class: "permission-body", tabindex: "0" }, title);
+      if (params.description) {
+        const description = h("div", { class: "permission-text muted" });
+        description.append(visibleText(params.description));
+        body.append(description);
+      }
+      if (subject?.type === "tool_call") {
+        const details = subject.toolCall ? toolCallDetails(subject.toolCall, what) : [];
+        if (details.length === 0) details.push(h("div", { class: "muted", text: "The agent sent no details." }));
+        body.append(...details);
+      } else if (subject) {
+        // A kind of request this chat does not know shows as the agent sent it.
+        const pre = h("pre");
+        pre.append(
+          visibleText(
+            subject.type === "command"
+              ? `$ ${subject.command}\n(in ${subject.cwd})`
+              : JSON.stringify(subject as unknown, null, 2),
+          ),
+        );
+        body.append(pre);
+      }
+      const more = h("div", {
+        class: "small muted",
+        text: "There is more below: scroll to see all of it.",
+        hidden: true,
+      });
+      const updateMore = () => {
+        more.hidden = body.scrollHeight - body.clientHeight - body.scrollTop < 8;
+      };
+      body.addEventListener("scroll", updateMore);
+      body.addEventListener("toggle", updateMore, true); // a file of a diff was folded
+
       const entry = { el: h("div"), resolve: (r: RequestPermissionResponse) => resolve(r) };
       const finish = (r: RequestPermissionResponse, click?: MouseEvent) => {
         if (!pendingPermissions.delete(entry)) return;
@@ -1167,14 +1202,15 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         resolve(r);
         render();
       };
-      const buttons = params.options.map((o) =>
-        h("button", {
+      const buttons = params.options.map((o) => {
+        const button = h("button", {
           type: "button",
           class: o.kind.startsWith("allow") ? "allow" : o.kind.startsWith("reject") ? "reject" : "",
-          text: o.name,
           onclick: (e: MouseEvent) => finish({ outcome: { outcome: "selected", optionId: o.optionId } }, e),
-        }),
-      );
+        });
+        button.append(visibleText(o.name));
+        return button;
+      });
       if (buttons.length === 0) {
         buttons.push(
           h("button", {
@@ -1193,17 +1229,53 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           "aria-label": "Permission request",
           tabindex: "-1",
         },
-        h("div", { class: "permission-title", text: `The agent wants to: ${what}` }),
-        params.description ? h("div", { class: "muted", text: params.description }) : null,
-        detail ? h("pre", { text: detail }) : null,
+        body,
+        more,
         h("div", { class: "row" }, ...buttons),
       );
       pendingPermissions.add(entry);
       signal.addEventListener("abort", () => finish({ outcome: { outcome: "cancelled" } }));
       permissionsEl.append(entry.el);
+      // Also runs when the chat is opened or its width changes.
+      if (typeof ResizeObserver === "function") new ResizeObserver(updateMore).observe(body);
       render();
       scrollToEnd();
     });
+  }
+
+  /** What a tool call that needs permission does: everything the agent said about it. */
+  function toolCallDetails(call: ToolCallUpdate, shownTitle: string): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    const block = (label: string, text: string) => {
+      const pre = h("pre");
+      pre.append(visibleText(text));
+      out.push(h("div", { class: "small muted", text: label }), pre);
+    };
+    const name = call.title || call.name;
+    if (name && name !== shownTitle) {
+      const line = h("div", { class: "permission-text" });
+      line.append(visibleText(name));
+      out.push(line);
+    }
+    const listed = new Set<string>();
+    for (const item of call.content ?? []) {
+      if (item.type === "diff") {
+        for (const change of item.changes ?? []) if (change.path) listed.add(change.path);
+        const box = h("div", { part: "diff" });
+        renderDiffView(item, box, { complete: true });
+        out.push(box);
+      } else if (item.type === "content" && item.content?.type === "text") {
+        block("Details", item.content.text);
+      } else if (item.type === "content" && item.content?.type === "image") {
+        out.push(imageEl(`data:${item.content.mimeType};base64,${item.content.data}`, "Image"));
+      } else {
+        block("Details", JSON.stringify(item, null, 2));
+      }
+    }
+    const paths = (call.locations ?? []).map((l) => l.path).filter((path) => path && !listed.has(path));
+    if (paths.length > 0) block("Files", paths.join("\n"));
+    if (call.rawInput !== undefined && call.rawInput !== null) block("Input", JSON.stringify(call.rawInput, null, 2));
+    return out;
   }
 
   // ----- messages --------------------------------------------------------------------------
@@ -1305,6 +1377,25 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
   }
 
+  /** A tool's input or output; of a long one the start and the end until someone asks for all of it. */
+  function toolText(body: HTMLElement, text: string): HTMLElement[] {
+    if (text.length <= TOOL_TEXT_CHARS || body.classList.contains("all")) return [h("pre", { text })];
+    const half = TOOL_TEXT_CHARS / 2;
+    const middle = h("div", { class: "row small muted" });
+    const rest = h("pre", { text: text.slice(-half) });
+    const showAll = () => {
+      body.classList.add("all"); // stays when the tool call is updated
+      middle.previousElementSibling?.remove();
+      middle.remove();
+      rest.textContent = text;
+    };
+    middle.append(
+      `… ${(text.length - TOOL_TEXT_CHARS).toLocaleString("en")} characters not shown …`,
+      h("button", { type: "button", text: "Show all", onclick: showAll }),
+    );
+    return [h("pre", { text: text.slice(0, half) }), middle, rest];
+  }
+
   function updateTool(view: MessageView, tc: CollectedToolCall): void {
     let tv = view.toolViews!.get(tc.toolCallId);
     if (!tv) {
@@ -1331,15 +1422,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (tc.rawInput !== undefined && tc.rawInput !== null) {
       parts.push(
         h("div", { class: "small muted", text: "Input" }),
-        h("pre", { text: JSON.stringify(tc.rawInput, null, 2).slice(0, 4000) }),
+        ...toolText(tv.body, JSON.stringify(tc.rawInput, null, 2)),
       );
     }
-    const output = tc.content
+    let output = tc.content
       .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
       .map((b) => b.text)
       .join("\n");
-    if (output)
-      parts.push(h("div", { class: "small muted", text: "Output" }), h("pre", { text: output.slice(0, 4000) }));
+    // Some results come only as `rawOutput`, e.g. an MCP tool's structured content.
+    if (!output && !tc.diffs?.length && !tc.content.some((b) => b.type === "image") && tc.rawOutput != null)
+      output = typeof tc.rawOutput === "string" ? tc.rawOutput : JSON.stringify(tc.rawOutput, null, 2);
+    if (output) parts.push(h("div", { class: "small muted", text: "Output" }), ...toolText(tv.body, output));
     tv.body.replaceChildren(...parts);
     const imgs = tc.content.filter((b): b is Extract<ContentBlock, { type: "image" }> => b.type === "image");
     showImages(tv.gallery, tv.images, imgs, `${tc.title || "Tool"} image`);

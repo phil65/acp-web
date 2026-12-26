@@ -48,6 +48,7 @@ import {
   type SystemPrompt,
   type ToolCallContent,
   type ToolCallStatus,
+  type ToolCallUpdate,
   type ToolKind,
   type Usage,
 } from "./protocol.js";
@@ -73,6 +74,10 @@ export interface AcpClientOptions {
    * Answers the agent's `session/request_permission` requests (e.g. before it runs a shell command
    * or edits a file). Without a handler every request is **rejected**: pass a handler that asks the
    * user, or `approveAllPermissions` to auto-approve explicitly.
+   *
+   * An agent may only name the tool call (`subject.toolCall.toolCallId`): the handler gets it with
+   * everything the agent sent about it before (title, input, diffs), the request's fields applied
+   * last.
    */
   onPermissionRequest?: (
     params: RequestPermissionRequest,
@@ -269,6 +274,22 @@ export interface PromptTurnSummary {
   usage?: Usage;
 }
 
+/** `update` applied to what is known of the tool call: omitted fields stay, `null` clears. */
+function patchToolCall(known: ToolCallUpdate | undefined, update: ToolCallUpdate): ToolCallUpdate {
+  const out: Record<string, unknown> = { ...known };
+  for (const [key, value] of Object.entries(update)) {
+    if (value === undefined) continue;
+    if (value === null) delete out[key];
+    else out[key] = value;
+  }
+  if (known?._meta && update._meta) {
+    out._meta = Object.fromEntries(
+      Object.entries({ ...known._meta, ...update._meta }).filter(([, value]) => value !== null),
+    );
+  }
+  return out as unknown as ToolCallUpdate;
+}
+
 interface PendingRequest {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
@@ -347,6 +368,8 @@ export class AcpClient {
    */
   readonly #throwawaySessions = new Set<string>();
   readonly #pending = new Map<string | number, PendingRequest>();
+  /** Tool calls that have not finished, by session: a permission request may only name one. */
+  readonly #openToolCalls = new Map<string, Map<string, ToolCallUpdate>>();
   readonly #activeTurnRejecters = new Set<(err: Error) => void>();
   readonly #updateListeners = new Set<(notification: SessionUpdateNotification) => void>();
   readonly #notificationListeners = new Set<(method: string, params: unknown) => void>();
@@ -525,6 +548,11 @@ export class AcpClient {
   }
 
   async #handleIncoming(msg: JsonRpcMessage): Promise<void> {
+    if ("method" in msg && msg.method === "session/update" && !this.#isThrowaway(msg.params)) {
+      const { sessionId, update } = (msg.params ?? {}) as Partial<SessionUpdateNotification>;
+      if (sessionId) this.#trackToolCall(sessionId, update);
+    }
+
     // 1. Response to an outgoing client request
     if ("id" in msg && !("method" in msg)) {
       const resp = msg as JsonRpcResponse;
@@ -609,6 +637,40 @@ export class AcpClient {
     }
   }
 
+  /** Keeps what the agent said about a tool call until it finishes. */
+  #trackToolCall(sessionId: string, update: SessionUpdate | undefined): void {
+    if (update?.sessionUpdate !== "tool_call_update" && update?.sessionUpdate !== "tool_call_content_chunk") return;
+    const calls = this.#openToolCalls.get(sessionId) ?? new Map<string, ToolCallUpdate>();
+    const known = calls.get(update.toolCallId);
+    let call: ToolCallUpdate;
+    if (update.sessionUpdate === "tool_call_update") {
+      const { sessionUpdate: _, ...patch } = update;
+      call = patchToolCall(known, patch);
+    } else {
+      call = { toolCallId: update.toolCallId, ...known, content: [...(known?.content ?? []), update.content] };
+    }
+    if (call.status === "completed" || call.status === "failed" || call.status === "cancelled") {
+      calls.delete(update.toolCallId);
+    } else {
+      calls.set(update.toolCallId, call);
+    }
+    if (calls.size > 0) this.#openToolCalls.set(sessionId, calls);
+    else this.#openToolCalls.delete(sessionId);
+  }
+
+  /**
+   * A permission request with its tool call complete. ACP: the request's `toolCall` is applied to
+   * the stored one like a `tool_call_update` before a prompt is shown.
+   */
+  #withKnownToolCall(params: Record<string, unknown>): Record<string, unknown> {
+    const { sessionId, subject } = params as Partial<RequestPermissionRequest>;
+    if (!sessionId || subject?.type !== "tool_call" || !subject.toolCall?.toolCallId) return params;
+    const { toolCall } = subject;
+    const known = this.#openToolCalls.get(sessionId)?.get(toolCall.toolCallId);
+    this.#trackToolCall(sessionId, { ...toolCall, sessionUpdate: "tool_call_update" });
+    return { ...params, subject: { ...subject, toolCall: patchToolCall(known, toolCall) } };
+  }
+
   /** Whether a message's params are about a throwaway session. */
   #isThrowaway(params: unknown): boolean {
     const { sessionId } = (params ?? {}) as { sessionId?: unknown };
@@ -635,7 +697,9 @@ export class AcpClient {
   }
 
   async #handleServerRequest(req: JsonRpcRequest): Promise<unknown> {
-    const params = (req.params ?? {}) as Record<string, unknown>;
+    let params = (req.params ?? {}) as Record<string, unknown>;
+    if (req.method === "session/request_permission") params = this.#withKnownToolCall(params);
+
     if (req.method === "session/request_permission") {
       if (this.#isThrowaway(params)) return { outcome: { outcome: "cancelled" } };
       return await this.#ask<RequestPermissionResponse>(req.id, { outcome: { outcome: "cancelled" } }, (context) =>

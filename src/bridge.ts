@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { isIP } from "node:net";
 import { resolve as resolvePath } from "node:path";
 import type { Duplex } from "node:stream";
 import { isV1InitializeResult } from "./v1-compat.js";
@@ -197,7 +198,28 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
     return false;
   }
 
+  /**
+   * Whether a request names this machine: by an address, `localhost` or the configured host. A page can
+   * point its own name here (DNS rebinding), and a browser then sends no `Origin` with its requests.
+   */
+  function isHostAllowed(header: string | undefined): boolean {
+    if (header === undefined || allowOrigins.includes("*")) return true; // no browser, or open to every page
+    let name: string;
+    try {
+      name = new URL(`http://${header}`).hostname;
+    } catch {
+      return false;
+    }
+    const address = name.startsWith("[") && name.endsWith("]") ? name.slice(1, -1) : name;
+    return isIP(address) !== 0 || name === "localhost" || name.endsWith(".localhost") || name === host.toLowerCase();
+  }
+
   const server: Server = createServer((req, res) => {
+    if (!isHostAllowed(req.headers.host)) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Unknown host name: use localhost or the address" }));
+      return;
+    }
     const origin = req.headers.origin;
     if (origin && isOriginAllowed(origin)) {
       res.setHeader("access-control-allow-origin", origin);

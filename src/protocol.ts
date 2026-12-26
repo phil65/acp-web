@@ -816,7 +816,19 @@ export interface DiffPatch {
 
 export type ToolCallContent =
   | { type: "content"; content: ContentBlock; _meta?: Meta | null }
-  | { type: "diff"; changes: DiffChange[]; patch?: DiffPatch | null; _meta?: Meta | null }
+  | {
+      type: "diff";
+      changes: DiffChange[];
+      patch?: DiffPatch | null;
+      /**
+       * Not part of v2: what an ACP v1 agent sends instead of a patch, kept by the compat layer.
+       * The texts of the one file in `changes` (or of the part that changes); `oldText` is `null`
+       * for a new file.
+       */
+      oldText?: string | null;
+      newText?: string;
+      _meta?: Meta | null;
+    }
   | { type: "terminal"; terminalId: string; _meta?: Meta | null }
   | { type: "session"; sessionId: string; _meta?: Meta | null };
 

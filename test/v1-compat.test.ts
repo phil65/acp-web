@@ -697,7 +697,7 @@ describe("ACP v1 compatibility transport", () => {
     });
     const diffUpdate = updates.find((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed");
     expect(diffUpdate?.sessionUpdate === "tool_call_update" && diffUpdate.content).toEqual([
-      { type: "diff", changes: [{ operation: "modify", path: "/notes.md" }] },
+      { type: "diff", changes: [{ operation: "modify", path: "/notes.md" }], oldText: "a", newText: "b" },
     ]);
     const modeUpdate = updates.find((u) => u.sessionUpdate === "config_option_update");
     expect(
@@ -710,7 +710,13 @@ describe("ACP v1 compatibility transport", () => {
     expect(seenPermRequests[0]?.title).toBe("Edit notes");
     expect(seenPermRequests[0]?.subject).toEqual({
       type: "tool_call",
-      toolCall: { toolCallId: "tc-1", title: "Edit notes" },
+      toolCall: {
+        toolCallId: "tc-1",
+        name: "edit_file",
+        title: "Edit notes",
+        status: "in_progress",
+        rawInput: { path: "/notes.md" },
+      },
     });
     expect(mcpCalls).toHaveLength(1);
   });

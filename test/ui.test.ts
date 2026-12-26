@@ -1,7 +1,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import type { AcpTransport, FetchLike, JsonRpcMessage } from "../src/index.js";
+import type { AcpTransport, FetchLike, JsonRpcMessage, RequestPermissionRequest } from "../src/index.js";
 import type { AcpChat } from "../src/ui/index.js";
 
 // happy-dom replaces fetch, Response, WebSocket, …: keep Bun's for the mocked network.
@@ -790,7 +790,12 @@ describe("mountAcpChat", () => {
   /** A mock ACP v2 agent over a memory transport; `caps` are its session capabilities. */
   function mockAgent(
     caps: Record<string, unknown>,
-    onPrompt: (send: (m: JsonRpcMessage) => void, id: unknown, ask: () => Promise<JsonRpcMessage>) => Promise<void>,
+    onPrompt: (
+      send: (m: JsonRpcMessage) => void,
+      id: unknown,
+      ask: (request?: object) => Promise<JsonRpcMessage>,
+    ) => Promise<void>,
+    init?: object,
   ) {
     const [client, agent] = createMemoryTransportPair();
     const seenNew: Record<string, unknown>[] = [];
@@ -807,7 +812,7 @@ describe("mountAcpChat", () => {
         send({
           jsonrpc: "2.0",
           id: msg.id,
-          result: {
+          result: init ?? {
             protocolVersion: 2,
             info: { name: "mock", title: "Mock Agent", version: "1" },
             capabilities: { session: caps },
@@ -817,7 +822,7 @@ describe("mountAcpChat", () => {
         seenNew.push(msg.params as Record<string, unknown>);
         send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
       } else if (msg.method === "session/prompt") {
-        const ask = () =>
+        const ask = (request?: object) =>
           new Promise<JsonRpcMessage>((resolve) => {
             const id = nextId++;
             waiting.set(id, resolve);
@@ -833,6 +838,7 @@ describe("mountAcpChat", () => {
                   { optionId: "yes", name: "Allow once", kind: "allow_once" },
                   { optionId: "no", name: "Reject", kind: "reject_once" },
                 ],
+                ...request,
               },
             });
           });
@@ -1315,6 +1321,229 @@ describe("mountAcpChat", () => {
     expect(await replay([two])).toEqual([two, []]);
   });
 
+  describe("a permission request shows all of what it allows", () => {
+    const V1 = { protocolVersion: 1, agentInfo: { name: "old", version: "1" }, agentCapabilities: {} };
+
+    /** Sends `updates`, then the request, and gives the card (or, with a handler, what it got). */
+    async function requestWith(request: object, updates: object[] = [], init?: object) {
+      const agent = (): AcpTransport =>
+        mockAgent(
+          {},
+          async (send, id, ask) => {
+            for (const update of updates)
+              send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update } });
+            await ask(request);
+            finish(send, id, "ok");
+          },
+          init,
+        ).transport;
+      const storage = memoryStorage({
+        "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }),
+      });
+      const chat = mountAcpChat(host(), { storage, createTransport: agent });
+      void chat.send("go");
+      await until(() => chat.shadowRoot.querySelector(".permission"));
+      const card = chat.shadowRoot.querySelector<HTMLElement>(".permission")!;
+      assertInert(card);
+
+      let params!: RequestPermissionRequest;
+      const custom = mountAcpChat(host(), {
+        storage,
+        createTransport: agent,
+        onPermissionRequest: async (p) => {
+          params = p;
+          return { outcome: { outcome: "cancelled" } };
+        },
+      });
+      await custom.send("go");
+      const toolCall = params.subject?.type === "tool_call" ? params.subject.toolCall : undefined;
+      chat.destroy();
+      custom.destroy();
+      return { card, toolCall };
+    }
+    const lines = (card: HTMLElement) =>
+      Array.from(card.querySelectorAll(".diff-line")).map((l) => [l.className.split(" ")[1], l.textContent]);
+
+    test("a long input, up to its end", async () => {
+      const command = `npm test\n${"# install the dependencies, then run the tests\n".repeat(200)}echo the end`;
+      const { card } = await requestWith({
+        title: "Run command?",
+        subject: { type: "tool_call", toolCall: { toolCallId: "t1", title: "npm test", rawInput: { command } } },
+      });
+      const text = JSON.stringify({ command }, null, 2);
+      expect(text.length).toBeGreaterThan(8000);
+      expect(card.querySelector("pre")!.textContent).toBe(text);
+      expect(card.querySelector(".permission-text")!.textContent).toBe("npm test");
+    });
+
+    test("a tool call the request only names, with the patch sent before", async () => {
+      const text =
+        "diff --git /w/run.sh /w/run.sh\nold mode 100644\nnew mode 100755\n--- /w/run.sh\n+++ /w/run.sh\n@@ -1 +1,2 @@\n a\n+echo new\n";
+      const diff = {
+        type: "diff",
+        changes: [
+          { operation: "modify", path: "/w/run.sh" },
+          { operation: "delete", path: "/w/old.sh" },
+        ],
+        patch: { format: "git_patch", text },
+      };
+      const { card, toolCall } = await requestWith(
+        {
+          title: "Make edits?",
+          subject: { type: "tool_call", toolCall: { toolCallId: "t1", kind: "edit", status: "pending" } },
+        },
+        [
+          { sessionUpdate: "tool_call_update", toolCallId: "t1", title: "Edit files", kind: "edit", content: [diff] },
+          { sessionUpdate: "tool_call_update", toolCallId: "t1", rawInput: { reason: "tidy" } },
+          { sessionUpdate: "tool_call_update", toolCallId: "t2", title: "Another", status: "in_progress" },
+        ],
+      );
+      expect(lines(card)).toEqual([
+        ["note", "\\ old mode 100644"],
+        ["note", "\\ new mode 100755"],
+        ["hunk", "@@ -1 +1,2 @@"],
+        ["ctx", " a"],
+        ["add", "+echo new"],
+      ]);
+      expect(Array.from(card.querySelectorAll(".diff-files li")).map((li) => li.textContent)).toEqual([
+        "M/w/run.sh",
+        "D/w/old.sh(the agent sent no lines)",
+      ]);
+      expect(card.querySelector("pre")!.textContent).toContain('"reason": "tidy"');
+      expect(toolCall).toEqual({
+        toolCallId: "t1",
+        title: "Edit files",
+        kind: "edit",
+        status: "pending",
+        rawInput: { reason: "tidy" },
+        content: [diff],
+      } as never);
+    });
+
+    test("a long patch is neither folded nor shortened", async () => {
+      const added = Array.from({ length: 2000 }, (_, i) => `+line ${i}`);
+      const text = `diff --git /w/a /w/a\n--- /dev/null\n+++ /w/a\n@@ -0,0 +1,2000 @@\n${added.join("\n")}\n`;
+      const content = [
+        { type: "diff", changes: [{ operation: "add", path: "/w/a" }], patch: { format: "git_patch", text } },
+      ];
+      const { card } = await requestWith({ subject: { type: "tool_call", toolCall: { toolCallId: "t1", content } } });
+      expect(card.querySelector<HTMLDetailsElement>(".diff-file")!.open).toBe(true);
+      expect(lines(card).slice(1)).toEqual(added.map((l) => ["add", l]));
+    });
+
+    test("an ACP v1 edit: the lines that change", async () => {
+      const before = Array.from({ length: 30 }, (_, i) => `line ${i}`);
+      const oldText = before.join("\n");
+      const newText = before.map((l) => (l === "line 10" ? "changed\nand added" : l)).join("\n");
+      const { card, toolCall } = await requestWith(
+        { title: undefined, toolCall: { toolCallId: "t1", title: "Write a.txt", kind: "edit" }, subject: undefined },
+        [
+          {
+            sessionUpdate: "tool_call",
+            toolCallId: "t1",
+            title: "Write a.txt",
+            status: "pending",
+            content: [{ type: "diff", path: "/w/a.txt", oldText, newText }],
+          },
+        ],
+        V1,
+      );
+      expect(lines(card)).toEqual([
+        ["note", "\\ 7 unchanged lines"],
+        ["ctx", " line 7"],
+        ["ctx", " line 8"],
+        ["ctx", " line 9"],
+        ["del", "-line 10"],
+        ["add", "+changed"],
+        ["add", "+and added"],
+        ["ctx", " line 11"],
+        ["ctx", " line 12"],
+        ["ctx", " line 13"],
+        ["note", "\\ 16 unchanged lines"],
+      ]);
+      expect(toolCall?.content).toEqual([
+        { type: "diff", changes: [{ operation: "modify", path: "/w/a.txt" }], oldText, newText },
+      ]);
+    });
+
+    test("invisible and direction-changing characters", async () => {
+      const { card } = await requestWith({
+        title: "npm\u200b test \u202e",
+        subject: {
+          type: "command",
+          command: "a\u2066b\u2069\tc\rd \u00e9 \u{1f468}\u200d\u{1f469} \u26a0\ufe0f",
+          cwd: "/w",
+        },
+      });
+      expect(card.querySelector(".permission-title")!.textContent).toBe("The agent wants to: npmU+200B test U+202E");
+      expect(card.querySelector("pre")!.textContent).toBe(
+        "$ aU+2066bU+2069\tcU+000Dd \u00e9 \u{1f468}\u200d\u{1f469} \u26a0\ufe0f\n(in /w)",
+      );
+      expect(card.querySelectorAll("pre .hidden-char").length).toBe(3);
+    });
+
+    test("a request without details, and a kind this chat does not know", async () => {
+      const bare = await requestWith({ subject: { type: "tool_call", toolCall: { toolCallId: "t9" } } });
+      expect(bare.card.textContent).toContain("The agent sent no details.");
+      const other = await requestWith({ subject: { type: "_reboot", host: "nas" } });
+      expect(other.card.querySelector("pre")!.textContent).toContain('"host": "nas"');
+    });
+  });
+
+  test("tool cards say when they shorten a text and show all on request; rawOutput shows without content", async () => {
+    let more!: () => void;
+    const agent = mockAgent({}, async (send, id) => {
+      const update = (u: object) =>
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: u } });
+      const text = `${"ok\n".repeat(2000)}FAILED: one test`;
+      const content = [{ type: "content", content: { type: "text", text } }];
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "t1",
+        status: "in_progress",
+        rawInput: { a: 1 },
+        content,
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "t2",
+        status: "completed",
+        rawOutput: { structuredContent: { issues: ["ACP-1"] } },
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "t3",
+        status: "completed",
+        rawOutput: { text: "same" },
+        content: [{ type: "content", content: { type: "text", text: "same" } }],
+      });
+      more = () => {
+        update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "failed" });
+        finish(send, id, "done");
+      };
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    const sending = chat.send("test it");
+    const bodies = () => Array.from(chat.shadowRoot.querySelectorAll(".tool-body"));
+    await until(() => bodies().length === 3);
+    const texts = (i: number) => Array.from(bodies()[i]!.querySelectorAll("pre")).map((p) => p.textContent);
+    expect(texts(0).map((t) => t.length)).toEqual([JSON.stringify({ a: 1 }, null, 2).length, 2000, 2000]);
+    expect(texts(0)[2]).toEndWith("FAILED: one test");
+    expect(bodies()[0]!.textContent).toContain("2,016 characters not shown");
+    expect(texts(1)[0]).toContain('"ACP-1"');
+    expect(texts(2)).toEqual(["same"]);
+
+    bodies()[0]!.querySelector("button")!.click();
+    expect(texts(0)[1]).toBe(`${"ok\n".repeat(2000)}FAILED: one test`);
+    more();
+    await sending;
+    expect(texts(0).map((t) => t.length)).toEqual([JSON.stringify({ a: 1 }, null, 2).length, 6016]);
+    chat.destroy();
+  });
+
   test("an agent without MCP over ACP gets a visible notice, an event and toolsAvailable false", async () => {
     const agent = mockAgent({}, async (send, id) => finish(send, id, "hi"));
     const el = host();
@@ -1623,8 +1852,13 @@ describe("diff view", () => {
 
   test("ACP v1 old/new text, and long patches start folded", () => {
     const el = document.createElement("div");
-    renderDiffView({ type: "diff", path: "a.txt", oldText: "<b>old</b>", newText: "new" }, el);
-    expect(Array.from(el.querySelectorAll(".diff-text")).map((p) => p.textContent)).toEqual(["<b>old</b>", "new"]);
+    renderDiffView({ type: "diff", path: "a.txt", oldText: "same\n<b>old</b>", newText: "same\nnew" }, el);
+    expect(el.querySelector(".diff-path")!.textContent).toBe("a.txt");
+    expect(Array.from(el.querySelectorAll(".diff-line")).map((l) => l.textContent)).toEqual([
+      " same",
+      "-<b>old</b>",
+      "+new",
+    ]);
     expect(el.querySelector("b")).toBeNull();
     const long = document.createElement("div");
     const lines = Array.from({ length: 200 }, (_, i) => `+line ${i}`);
