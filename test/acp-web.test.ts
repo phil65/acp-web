@@ -1057,6 +1057,38 @@ describe("agent process stdio", () => {
     }
   });
 
+  test("the bridge kills agents that do not end when they are asked to", async () => {
+    // Says its pid once it ignores SIGTERM.
+    const stubborn = `process.on("SIGTERM", () => {}); process.stdin.resume(); setInterval(() => {}, 1000);
+      console.log(JSON.stringify({ jsonrpc: "2.0", method: "pid", params: { pid: process.pid } }));`;
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: ["-e", stubborn],
+      port: 0,
+      killAfterMs: 50,
+    });
+    const connect = async () => {
+      const transport = createWebSocketTransport(bridge.url);
+      const message = new Promise<JsonRpcMessage>((r) => transport.onMessage(r));
+      await transport.ready;
+      const { params } = (await message) as unknown as { params: { pid: number } };
+      return { transport, pid: params.pid };
+    };
+    const runs = (pid: number) => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    const [left, stays] = [await connect(), await connect()];
+    left.transport.close();
+    while (runs(left.pid)) await new Promise((r) => setTimeout(r, 5));
+    expect(runs(stays.pid)).toBe(true);
+    await bridge.close();
+    expect(runs(stays.pid)).toBe(false);
+  });
+
   test("createStdioTransport keeps a character together that the agent wrote in two chunks", async () => {
     let stderr = "";
     const transport = createStdioTransport({
@@ -1286,6 +1318,44 @@ describe("Native Anthropic & Gemini CORS providers", () => {
     const lastUser = contents[contents.length - 1]!;
     expect(lastUser.parts.some((p) => "functionResponse" in p)).toBe(true);
     expect(lastUser.parts.some((p) => "inlineData" in p)).toBe(true);
+  });
+
+  test("provider: 'gemini' sends a function call back with its id and thought signature", async () => {
+    const bodies: { contents: { role: string; parts: Record<string, unknown>[] }[] }[] = [];
+    const parts = [
+      { functionCall: { id: "fc-1", name: "look", args: { at: 1 } }, thoughtSignature: "c2ln" },
+      { functionCall: { id: "fc-2", name: "look", args: { at: 2 } } }, // only the first of parallel calls has one
+    ];
+    const storage = new Map<string, string>();
+    const options = {
+      discoverModels: false,
+      apiKey: "k",
+      storage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
+      tools: [{ name: "look", execute: async () => "seen" }],
+      fetch: (async (_url, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        const answer = [{ text: "Done." }];
+        return makeSseResponse([{ candidates: [{ content: { parts: bodies.length === 1 ? parts : answer } }] }]);
+      }) satisfies FetchLike,
+    };
+    using client = new AcpClient(createByokTransport({ ...options, provider: "gemini", model: "gemini-flash-latest" }));
+    await client.initialize();
+    const { sessionId } = await client.newSession();
+    expect((await client.prompt(sessionId, "Look twice")).text).toBe("Done.");
+    const [, call, response] = bodies[1]!.contents;
+    expect(call).toEqual({ role: "model", parts });
+    expect(response!.parts.map((p) => (p.functionResponse as { id: string }).id)).toEqual(["fc-1", "fc-2"]);
+
+    // The same session on another provider: its API does not know these fields.
+    using other = new AcpClient(createByokTransport({ ...options, provider: "openai", model: "m" }));
+    await other.initialize();
+    await other.resumeSession({ sessionId });
+    await other.prompt(sessionId, "And now?");
+    const { messages } = bodies.at(-1) as unknown as { messages: { tool_calls?: object[] }[] };
+    expect(messages.find((m) => m.tool_calls)!.tool_calls!.map((tc) => Object.keys(tc))).toEqual([
+      ["id", "type", "function"],
+      ["id", "type", "function"],
+    ]);
   });
 });
 
@@ -1580,10 +1650,10 @@ describe("AcpSessionStore (headless reactive UI controller)", () => {
                   content: [
                     {
                       type: "diff",
-                      changes: [{ fromPath: "src/a.ts", toPath: "src/a.ts", kind: "modify" }],
+                      changes: [{ operation: "modify", path: "/w/src/a.ts" }],
                       patch: {
-                        format: "unified",
-                        content: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+                        format: "git_patch",
+                        text: "diff --git /w/src/a.ts /w/src/a.ts\n--- /w/src/a.ts\n+++ /w/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
                       },
                     },
                   ],

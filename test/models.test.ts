@@ -276,6 +276,39 @@ describe("BYOK model discovery", () => {
     expect(modelOption(res.configOptions).currentValue).toBe("openai/model-1");
   });
 
+  test("fallbackModels: the first listed one replaces a model that the list lacks", async () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+    };
+    const run = async (options: object) => {
+      using client = new AcpClient(
+        createByokTransport({
+          apiKey: "k",
+          model: "retired",
+          fetch: async () => new Response(JSON.stringify({ data: [{ id: "a" }, { id: "b" }, { id: "c" }] })),
+          ...options,
+        }),
+      );
+      await client.initialize();
+      const updated = nextConfigUpdate(client);
+      const cached = store.size > 0;
+      const session = await client.newSession({});
+      if (cached) return modelOption(session.configOptions).currentValue;
+      const first = modelOption(await updated).currentValue;
+      const next = await client.newSession({});
+      expect(modelOption(next.configOptions).currentValue).toBe(first);
+      return first;
+    };
+    expect(await run({ fallbackModels: ["gone", "c", "b"] })).toBe("c");
+    expect(await run({ fallbackModels: ["gone"] })).toBe("retired");
+    expect(await run({})).toBe("retired");
+    expect(await run({ model: "a", fallbackModels: ["b"] })).toBe("a");
+    expect(await run({ fallbackModels: ["b"], storage })).toBe("b");
+    expect(await run({ fallbackModels: ["b"], storage })).toBe("b"); // from the cached list
+  });
+
   test("a list that fails to load leaves availableModels, without an update", async () => {
     let updates = 0;
     const fetch: FetchLike = async () => new Response("unauthorized", { status: 401 });
@@ -891,4 +924,34 @@ test("AcpSessionStore folds usage_update patches: a model without a known window
   expect(store.getSnapshot().context).toMatchObject({ ...state, size: null });
   await store.setModel("m");
   expect(store.getSnapshot().context?.size).toBe(8000);
+});
+
+test("OpenAI models that call tools only with reasoning off get it switched off, when there are tools", async () => {
+  const effort = async (model: string, baseUrl: string, tools = true) => {
+    let body: Record<string, unknown> = {};
+    using client = new AcpClient(
+      createByokTransport({
+        apiKey: "k",
+        baseUrl,
+        model,
+        discoverModels: false,
+        tools: tools ? [{ name: "look", execute: async () => "seen" }] : [],
+        fetch: async (_url, init) => {
+          body = JSON.parse(String(init?.body));
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            headers: { "content-type": "application/json" },
+          });
+        },
+      }),
+    );
+    await client.initialize();
+    await client.prompt((await client.newSession()).sessionId, "hi");
+    return body.reasoning_effort;
+  };
+  const openAi = "https://api.openai.com/v1";
+  expect(await effort("gpt-6-luna", openAi)).toBe("none");
+  expect(await effort("gpt-6-luna", openAi, false)).toBeUndefined();
+  expect(await effort("gpt-6.2-sol", openAi)).toBeUndefined(); // refuses "none"
+  expect(await effort("gpt-4.1", openAi)).toBeUndefined(); // does not know the parameter
+  expect(await effort("gpt-6-luna", "https://gateway.example/v1")).toBeUndefined();
 });

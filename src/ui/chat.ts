@@ -47,6 +47,8 @@ import {
   keyRequired,
   loadSettings,
   probeBridge,
+  replaceRetiredModel,
+  saveChangedSettings,
   saveSettings,
   settingsReady,
   type AcpChatMode,
@@ -203,12 +205,13 @@ export interface AcpChatEventMap {
   /**
    * A resource (attached, or `getContext`'s) could not go to the agent as an embedded resource:
    * sent as text or an image instead, or `omitted` (bytes the agent can't take, a failed read).
+   * Also an image (source `attachment`, without a `uri`) that the agent can't take: `omitted`.
    * A notice in the chat says so too.
    */
   "acp-context-fallback": CustomEvent<{
     uri: string;
     name: string;
-    source: "resource" | "context";
+    source: "resource" | "context" | "attachment";
     sentAs: "text" | "image" | "omitted";
     reason: string;
   }>;
@@ -234,7 +237,10 @@ export interface AcpChat {
    */
   readonly toolsAvailable: boolean | null;
   readonly isOpen: boolean;
-  /** Sends a message (connects first when needed). */
+  /**
+   * Sends a message (connects first when needed). One that could not be sent shows as the chat's error
+   * (`acp-error`); only what the user wrote goes back into the input.
+   */
   send(text: string): Promise<void>;
   /** Stops the running turn. */
   cancel(): Promise<void>;
@@ -296,6 +302,11 @@ function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** Changes the text only when it is another one: screen readers read a live region that changes. */
+function setText(el: HTMLElement, text: string): void {
+  if (el.textContent !== text) el.textContent = text;
+}
+
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -352,6 +363,7 @@ const STOP_NOTES: Record<string, string> = {
   max_tokens: "Stopped: the output limit was reached.",
   max_turn_requests: "Stopped: the step limit was reached.",
   refusal: "The model declined to answer.",
+  error: "Stopped by an error.",
 };
 
 type ShownImage = AcpUiMessage["images"][number];
@@ -432,6 +444,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       model: providers[0]!.defaultModel,
     });
   }
+  replaceRetiredModel(settings, providers);
   const renderMarkdown = options.renderMarkdown ?? createMarkdownView;
   const highlighter = options.highlight
     ? createLazyHighlighter(options.highlight === true ? {} : options.highlight)
@@ -462,6 +475,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let snapshot: AcpSessionSnapshot | null = null;
   /** A message waiting for `prepare` / the first connect, shown until the store takes it. */
   let preparing: { text: string; images: string[]; resources: AcpUiResource[] } | null = null;
+  /** What `pendingEl` shows. */
+  let shownPreparing: object | null = null;
+  let shownPending: AcpSessionSnapshot["pending"] | undefined;
   /** Whether the current store serves the page's MCP server. */
   let pageServed = false;
   /** Resources attached to the next message. */
@@ -619,7 +635,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         class: "chip",
         text: s.label,
         title: s.prompt,
-        onclick: () => void chat.send(s.prompt),
+        onclick: () => void submit(s.prompt),
       }),
     ),
   );
@@ -660,7 +676,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     "aria-label": "Message",
     "aria-autocomplete": "list",
     "aria-controls": "acp-menu",
-    "aria-expanded": "false",
   });
   const menuEl = h("div", {
     class: "menu",
@@ -713,8 +728,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     ),
   );
   const lightboxImg = h("img", { alt: "" });
-  const lightbox = h("div", { class: "lightbox", role: "dialog", "aria-label": "Image" }, lightboxImg);
-  lightbox.hidden = true;
+  const lightboxBtn = h("button", { type: "button", title: "Close", "aria-label": "Close", text: "✕" });
+  const lightbox = h("dialog", { class: "lightbox", "aria-label": "Image" }, lightboxImg, lightboxBtn);
 
   root.append(
     style,
@@ -733,22 +748,50 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     host.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
   };
 
-  const openLightbox = (src: string) => {
+  const openLightbox = (src: string, alt: string) => {
     lightboxImg.src = src;
-    lightbox.hidden = false;
-  };
-  const closeLightbox = () => {
-    lightbox.hidden = true;
-    lightboxImg.removeAttribute("src");
+    lightboxImg.alt = alt;
+    lightbox.showModal(); // takes the focus, closes with Esc and gives the focus back
   };
 
   const imageEl = (src: string, alt: string) =>
-    h("img", { src, alt, title: "Click to enlarge", onclick: () => openLightbox(src) });
+    h(
+      "button",
+      { type: "button", class: "image", title: "Enlarge", onclick: () => openLightbox(src, alt) },
+      h("img", { src, alt }),
+    );
 
-  const nearBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 48;
+  const toBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+  /**
+   * The list stays at its end until the user scrolls up, and again once they are back there. The
+   * distance alone can't tell: Markdown is drawn a frame after `render()`, and one frame may add a lot.
+   */
+  let following = true;
+  let lastTop = 0;
   const scrollToEnd = () => {
+    following = true;
     messagesEl.scrollTop = messagesEl.scrollHeight;
+    lastTop = messagesEl.scrollTop;
   };
+  const noticeScroll = () => {
+    const top = messagesEl.scrollTop;
+    if (top < lastTop) following = toBottom() < 2;
+    else if (top > lastTop && toBottom() < 48) following = true;
+    lastTop = top;
+  };
+  const follow = () => {
+    noticeScroll(); // the event comes a frame later, and this would undo the user's scrolling before
+    if (following) scrollToEnd();
+  };
+  messagesEl.addEventListener("scroll", noticeScroll);
+  // Opening a card at the end must not scroll its top away.
+  messagesEl.addEventListener("click", (e) => {
+    if ((e.target as Element).closest("summary")) following = false;
+  });
+  messagesEl.addEventListener("toggle", () => (following ||= toBottom() < 48), true);
+  // The messages (their text is drawn later, images load later) and the list itself.
+  const resized = typeof ResizeObserver === "function" ? new ResizeObserver(follow) : null;
+  resized?.observe(messagesEl);
 
   const preset = () => findPreset(providers, settings.provider);
   const ready = () => settingsReady(settings, providers);
@@ -795,7 +838,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   function renderConnection(): void {
-    const connected = Boolean(snapshot?.sessionId);
+    const connected = Boolean(store?.isConnected);
+    const lost = !connected && Boolean(snapshot?.sessionId);
     let label: string;
     let ok = ready();
     if (settings.mode === "byok") {
@@ -810,7 +854,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       label = ok ? `Remote · ${settings.httpUrl}` : "Remote · set the endpoint URL";
     }
     connDot.className = `dot ${connected ? "ok" : ok ? "" : "warn"}`;
-    connDot.title = connected ? "Connected" : ok ? "Not connected yet" : "Setup needed";
+    connDot.title = connected
+      ? "Connected"
+      : lost
+        ? "Connection lost: the next message connects again"
+        : ok
+          ? "Not connected yet"
+          : "Setup needed";
     connLabel.textContent = label;
   }
 
@@ -826,14 +876,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   // ----- config options --------------------------------------------------------------------
   function renderOptions(force = false): void {
     const opts = snapshot?.configOptions ?? [];
-    if (!force && opts === renderedOptions) return;
+    // A pick on its way: what comes meanwhile would set the control back while the user goes on.
+    if (!force && (opts === renderedOptions || optionPending)) return;
     renderedOptions = opts;
+    const focused = (root.activeElement as HTMLElement | null)?.dataset.option;
     optionsBar.replaceChildren();
     for (const opt of opts) {
       const wrap = h("label", { class: "option", title: opt.description ?? undefined });
       const name = h("span", { text: opt.name || opt.configId });
       if (opt.type === "boolean") {
-        const box = h("input", { type: "checkbox", checked: Boolean(opt.currentValue), disabled: optionPending });
+        const box = h("input", { type: "checkbox", checked: Boolean(opt.currentValue) });
+        box.dataset.option = opt.configId;
         box.addEventListener("change", () => void changeOption(opt.configId, box.checked));
         wrap.append(box, name);
       } else if (opt.type === "select") {
@@ -843,7 +896,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           0,
         );
         if (count <= 1) continue; // nothing to pick
-        const sel = h("select", { disabled: optionPending });
+        const sel = h("select");
+        sel.dataset.option = opt.configId;
         const add = (parent: HTMLElement, c: { value: string; name?: string; description?: string | null }) =>
           parent.append(h("option", { value: c.value, text: c.name || c.value, title: c.description ?? undefined }));
         for (const entry of entries) {
@@ -862,6 +916,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     if (optionStatus) optionsBar.append(h("span", { class: "option-status", text: optionStatus }));
     optionsBar.hidden = !optionsBar.hasChildNodes();
+    if (focused !== undefined) {
+      const controls = Array.from(optionsBar.querySelectorAll<HTMLElement>("[data-option]"));
+      controls.find((el) => el.dataset.option === focused)?.focus();
+    }
     // BYOK: the picked model is also the one the next session starts with.
     const model = opts.find((o) => o.configId === "model" && o.type === "select");
     if (
@@ -871,7 +929,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       model.currentValue !== settings.model
     ) {
       settings.model = model.currentValue;
-      saveSettings(storage, storageKey, settings);
+      saveChangedSettings(storage, storageKey, settings, ["model"]);
       renderConnection();
     }
   }
@@ -882,7 +940,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const seq = ++optionSeq;
     optionPending = true;
     optionStatus = "";
-    for (const el of Array.from(optionsBar.querySelectorAll("select, input"))) (el as HTMLInputElement).disabled = true;
+    optionsBar.setAttribute("aria-busy", "true"); // not disabled: that would take the focus away
     try {
       await s.setConfigOption(configId, value);
     } catch (err) {
@@ -890,6 +948,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     if (s !== store || seq !== optionSeq) return;
     optionPending = false;
+    optionsBar.removeAttribute("aria-busy");
     renderOptions(true);
   }
 
@@ -947,6 +1006,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         ...(conn.headers ? { headers: conn.headers } : {}),
         mcpHandlers: Object.values(servers),
         availableModels: p?.models ?? [],
+        ...(conn.model === p?.defaultModel ? { fallbackModels: p.models?.map((m) => m.id) } : {}),
         discoverModels: true,
         ...options.byokOptions,
         ...(fetchImpl ? { fetch: fetchImpl } : {}),
@@ -1000,6 +1060,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         if (store !== next) return;
         const before = snapshot;
         snapshot = next.getSnapshot();
+        if (before?.sessionId && snapshot.sessionId && before.sessionId !== snapshot.sessionId) {
+          onConnected(toolServers, Boolean(prompt), inProcess);
+          notices.unshift(`${agentName()} could not go on with the session: it doesn't know the messages before.`);
+        }
         if (!before?.sessionId && snapshot.sessionId) onConnected(toolServers, Boolean(prompt), inProcess);
         // The past shows at once when it is complete: `resume()` renders it.
         if (replaying && snapshot.messages.length > 0 && !snapshot.error) return;
@@ -1052,12 +1116,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     optionStatus = "";
     optionSeq += 1;
     optionPending = false;
+    optionsBar.removeAttribute("aria-busy");
     for (const p of pendingPermissions) p.resolve({ outcome: { outcome: "cancelled" } });
     pendingPermissions.clear();
     permissionsEl.replaceChildren();
-    for (const view of views.values()) view.md?.dispose();
+    for (const view of views.values()) dropView(view);
     views.clear();
-    listEl.replaceChildren();
     seenTools.clear();
     endedTurns.clear();
     announced.clear();
@@ -1093,9 +1157,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
       const what = params.title || (subject?.type === "tool_call" ? subject.toolCall?.title : "") || "an action";
       const entry = { el: h("div"), resolve: (r: RequestPermissionResponse) => resolve(r) };
-      const finish = (r: RequestPermissionResponse) => {
+      const finish = (r: RequestPermissionResponse, click?: MouseEvent) => {
         if (!pendingPermissions.delete(entry)) return;
+        // Not after a click or tap (`detail`): focusing the input would open a phone's keyboard.
+        const focused = !click?.detail && entry.el.contains(root.activeElement);
         entry.el.remove();
+        // On the next card, not its first button: a key that is held down must not answer it too.
+        if (focused) ((permissionsEl.firstElementChild as HTMLElement | null) ?? input).focus();
         resolve(r);
         render();
       };
@@ -1104,7 +1172,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           type: "button",
           class: o.kind.startsWith("allow") ? "allow" : o.kind.startsWith("reject") ? "reject" : "",
           text: o.name,
-          onclick: () => finish({ outcome: { outcome: "selected", optionId: o.optionId } }),
+          onclick: (e: MouseEvent) => finish({ outcome: { outcome: "selected", optionId: o.optionId } }, e),
         }),
       );
       if (buttons.length === 0) {
@@ -1112,13 +1180,19 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           h("button", {
             type: "button",
             text: "Dismiss",
-            onclick: () => finish({ outcome: { outcome: "cancelled" } }),
+            onclick: (e: MouseEvent) => finish({ outcome: { outcome: "cancelled" } }, e),
           }),
         );
       }
       entry.el = h(
         "div",
-        { class: "permission", part: "permission", role: "alertdialog", "aria-label": "Permission request" },
+        {
+          class: "permission",
+          part: "permission",
+          role: "alertdialog",
+          "aria-label": "Permission request",
+          tabindex: "-1",
+        },
         h("div", { class: "permission-title", text: `The agent wants to: ${what}` }),
         params.description ? h("div", { class: "muted", text: params.description }) : null,
         detail ? h("pre", { text: detail }) : null,
@@ -1316,9 +1390,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
   }
 
+  function dropView(view: MessageView): void {
+    view.md?.dispose();
+    resized?.unobserve(view.el);
+    view.el.remove();
+  }
+
   function render(): void {
     if (destroyed) return;
-    const stick = nearBottom();
     const snap = snapshot;
     const messages = snap?.messages ?? [];
     const working = Boolean(preparing) || snap?.status === "streaming" || snap?.status === "connecting";
@@ -1331,6 +1410,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       if (!view) {
         view = m.role === "user" ? { el: userView(m, null), message: m, streaming: false } : assistantView();
         views.set(m.id, view);
+        resized?.observe(view.el);
         if (m.role === "user" && !announced.has(m.id)) {
           announced.add(m.id);
           if (!replaying) emit("acp-message", { message: m });
@@ -1338,6 +1418,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       } else if (m.role === "user" && view.message !== m) {
         // A replayed message may come in pieces.
         const el = userView(m, null);
+        resized?.unobserve(view.el);
+        resized?.observe(el);
         view.el.replaceWith(el);
         view.el = el;
         view.message = m;
@@ -1350,30 +1432,33 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     });
     for (const [id, view] of views) {
       if (!live.has(id)) {
-        view.md?.dispose();
-        view.el.remove();
+        dropView(view);
         views.delete(id);
       }
     }
 
     // Messages the agent has not taken yet.
-    pendingEl.replaceChildren(
-      ...(preparing
-        ? [
-            userView(
-              {
-                text: preparing.text,
-                images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean),
-                resources: preparing.resources,
-              },
-              "",
-            ),
-          ]
-        : []),
-      ...(snap?.pending ?? []).map((p) =>
-        userView(p, p.delivery === "queue" ? "Queued" : p.delivery === "steer" ? "Steering in" : ""),
-      ),
-    );
+    if (preparing !== shownPreparing || snap?.pending !== shownPending) {
+      shownPreparing = preparing;
+      shownPending = snap?.pending;
+      pendingEl.replaceChildren(
+        ...(preparing
+          ? [
+              userView(
+                {
+                  text: preparing.text,
+                  images: preparing.images.map((u) => dataUrlImage(u)!).filter(Boolean),
+                  resources: preparing.resources,
+                },
+                "",
+              ),
+            ]
+          : []),
+        ...(snap?.pending ?? []).map((p) =>
+          userView(p, p.delivery === "queue" ? "Queued" : p.delivery === "steer" ? "Steering in" : ""),
+        ),
+      );
+    }
 
     emptyEl.hidden = messages.length > 0 || Boolean(preparing) || (snap?.pending.length ?? 0) > 0;
 
@@ -1385,17 +1470,21 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         : undefined;
     const writing = last?.role === "assistant" && last.stopReason === undefined && Boolean(last.text) && !running;
     activityEl.hidden = !working || writing || pendingPermissions.size > 0;
-    activityLabel.textContent =
-      preparing || snap?.status === "connecting" ? "Connecting…" : running ? `Running ${running.title}…` : "Thinking…";
-
-    noticesEl.replaceChildren(
-      ...[...notices, ...resourceNotices].map((n) =>
-        h("div", { class: "notice", part: "notice", role: "status", text: n }),
-      ),
+    setText(
+      activityLabel,
+      preparing || snap?.status === "connecting" ? "Connecting…" : running ? `Running ${running.title}…` : "Thinking…",
     );
 
+    const texts = [...notices, ...resourceNotices];
+    texts.forEach((text, i) => {
+      const el = noticesEl.children[i] as HTMLElement | undefined;
+      if (el) setText(el, text);
+      else noticesEl.append(h("div", { class: "notice", part: "notice", role: "status", text }));
+    });
+    while (noticesEl.children.length > texts.length) noticesEl.lastElementChild!.remove();
+
     const error = localError ?? snap?.error ?? null;
-    errorEl.textContent = error ? `Error: ${error}` : "";
+    setText(errorEl, error ? `Error: ${error}` : "");
     errorEl.hidden = !error;
     if (error && error !== lastError) emit("acp-error", { message: error });
     lastError = error;
@@ -1426,7 +1515,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
     renderOptions();
     renderConnection();
-    if (stick) scrollToEnd();
+    follow();
   }
 
   // ----- sending ---------------------------------------------------------------------------
@@ -1434,7 +1523,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   /** Says (notice + event) that a resource did not go to the agent as an embedded resource. */
   function fallback(
-    r: { uri: string; name: string; source: "resource" | "context" },
+    r: { uri: string; name: string; source: "resource" | "context" | "attachment" },
     sentAs: "text" | "image" | "omitted",
     reason: string,
     notice: string,
@@ -1477,28 +1566,64 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     };
   }
 
-  async function send(text: string): Promise<void> {
+  async function send(text: string): Promise<boolean> {
     const raw = text.trim();
-    await sendContent(raw ? [{ type: "text", text: raw }] : []);
+    return sendContent(raw ? [{ type: "text", text: raw }] : []);
   }
 
-  /** Sends a message: `content` plus the attachments, page context and attached resources. */
-  async function sendContent(content: ContentBlock[]): Promise<void> {
-    if (destroyed) return;
+  /** Sends what the user wrote; a message that could not be sent goes back into the composer. */
+  async function submit(text: string): Promise<void> {
+    if (!(await send(text))) putBack(text);
+  }
+
+  /** Behind what is in the input by now, so typing on is not disturbed. */
+  function putBack(text: string): void {
+    if (destroyed || !text.trim()) return;
+    const { value, selectionStart, selectionEnd } = input;
+    if (!value.trim()) input.value = text;
+    else {
+      input.value = `${value.trimEnd()}\n\n${text}`;
+      input.setSelectionRange(selectionStart, selectionEnd);
+    }
+    autosize();
+  }
+
+  /**
+   * Sends a message: `content` plus the attachments, page context and attached resources. `false`
+   * when the agent did not get it: attachments and resources are back in the composer then.
+   */
+  async function sendContent(content: ContentBlock[]): Promise<boolean> {
+    if (destroyed) return true;
     const picked = attached.splice(0);
     renderAttached();
-    if (content.length === 0 && picked.length === 0) return;
+    const boxes = attachBoxes.filter(({ box }) => box.checked);
+    if (content.length === 0 && picked.length === 0 && boxes.length === 0) return true;
+    if (!(await undelivered(content, picked, boxes))) return true;
+    for (const { box } of boxes) box.checked = true;
+    for (const r of picked) if (!attached.some((a) => a.uri === r.uri)) attached.push(r);
+    renderAttached();
+    return false;
+  }
+
+  /** Sends the message and says whether it failed; not when it was withdrawn or its conversation is gone. */
+  async function undelivered(
+    content: ContentBlock[],
+    picked: readonly PageResource[],
+    boxes: typeof attachBoxes,
+  ): Promise<boolean> {
     if (settingsOpen && ready()) {
       settingsOpen = false;
       syncSettingsForm();
     }
     const images: string[] = [];
-    for (const { attachment, box } of attachBoxes) {
-      if (!box.checked) continue;
+    const imageNames: string[] = [];
+    for (const { attachment, box } of boxes) {
       box.checked = false;
       try {
         const url = await attachment.capture();
-        if (url && dataUrlImage(url)) images.push(url);
+        if (!url || !dataUrlImage(url)) continue;
+        images.push(url);
+        imageNames.push(attachment.label);
       } catch {
         // a failed capture just isn't attached
       }
@@ -1538,7 +1663,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const imageBlocks: ContentBlock[] = images.map((url) => ({ type: "image", ...dataUrlImage(url)! }));
     if (head.length === 0 && outgoing.length === 0 && imageBlocks.length === 0) {
       render();
-      return;
+      return false;
     }
 
     localError = null;
@@ -1562,7 +1687,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (resuming) {
       if (!(await resuming)) {
         if (preparing === shown) preparing = null;
-        return;
+        return false;
       }
       // Failing has cleared the chat; the message is still to be sent.
       preparing = shown;
@@ -1577,28 +1702,44 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         preparing = null;
         localError = errorText(err);
         render();
+        return true;
       }
-      return;
+      return false;
     }
-    if (outgoing.length > 0) {
-      // Whether resources go embedded depends on the agent's capabilities: connect first.
+    if (outgoing.length > 0 || shown.images.length > 0) {
+      // Whether the agent takes images and embedded resources is only known then: connect first.
       try {
         await s.connect();
       } catch {
         // the store shows the error
         if (gen === generation && preparing === shown) preparing = null;
         render();
-        return;
+        return gen === generation;
       }
-      if (gen !== generation || s !== store) return;
+      if (gen !== generation || s !== store) return false;
     }
     const caps = s.getSnapshot().agentCapabilities;
-    const blocks = [...head, ...outgoing.map((r) => resourceBlock(r, caps)), ...imageBlocks];
+    const takesImages = Boolean(caps?.session?.prompt?.image);
+    if (!takesImages) {
+      for (const name of [...head.filter((b) => b.type === "image").map(() => "Image"), ...imageNames]) {
+        const reason = `${agentName()} doesn't accept images`;
+        fallback({ uri: "", name, source: "attachment" }, "omitted", reason, `${reason}, so “${name}” was not sent.`);
+      }
+    }
+    const blocks = [
+      ...head.filter((b) => takesImages || b.type !== "image"),
+      ...outgoing.map((r) => resourceBlock(r, caps)),
+      ...(takesImages ? imageBlocks : []),
+    ];
     if (preparing === shown) preparing = null;
+    if (blocks.length === 0) {
+      render();
+      return false; // there is nothing in it that this agent takes
+    }
     const sending = s.send(blocks);
     render();
     scrollToEnd();
-    await sending;
+    return !(await sending) && gen === generation && s.getSnapshot().error !== null;
   }
 
   // ----- prompts and resources -------------------------------------------------------------
@@ -1610,7 +1751,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     menu = null;
     menuEl.hidden = true;
     menuEl.replaceChildren();
-    input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
   }
 
@@ -1713,7 +1853,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }),
     );
     menuEl.hidden = false;
-    input.setAttribute("aria-expanded", "true");
     input.setAttribute("aria-activedescendant", `acp-menu-${m.active}`);
     const active = menuEl.children[m.active] as HTMLElement | undefined;
     active?.scrollIntoView?.({ block: "nearest" });
@@ -1838,26 +1977,28 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (argsRunBtn.disabled) return;
     closeArgs();
     input.focus();
-    void runPrompt(state.prompt, args, state.extra);
+    void runPrompt(state.prompt, args, state.extra).then((sent) => {
+      if (!sent && !destroyed && !argsState) openArgs(state.prompt, args, state.extra);
+    });
   }
 
   /** Fills in a page prompt and sends it (with `extra` text the user typed after it). */
-  async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<void> {
+  async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<boolean> {
     let content: ContentBlock[];
     try {
       content = await renderPagePrompt(prompt, args);
     } catch (err) {
       localError = `Prompt /${prompt.name} failed: ${errorText(err)}`;
       render();
-      return;
+      return false;
     }
     if (extra) content = [...content, { type: "text", text: extra }];
     emit("acp-prompt-run", { name: prompt.name, arguments: args, content });
-    await sendContent(content);
+    return sendContent(content);
   }
 
   /** Runs a typed page prompt, or asks for its arguments first; `false` when it must wait. */
-  function startPrompt(prompt: PagePrompt, rest: string): boolean {
+  function startPrompt(prompt: PagePrompt, rest: string, typed: string): boolean {
     const declared = prompt.arguments ?? [];
     const values: Record<string, string> = {};
     let extra = "";
@@ -1868,7 +2009,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       return true;
     }
     if (sendBtn.disabled) return false;
-    void runPrompt(prompt, values, extra);
+    void runPrompt(prompt, values, extra).then((sent) => sent || putBack(typed));
     return true;
   }
 
@@ -1938,7 +2079,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const text = input.value;
     const typed = typedPrompt(text);
     if (typed) {
-      if (startPrompt(typed.prompt, typed.rest)) {
+      if (startPrompt(typed.prompt, typed.rest, text)) {
         input.value = "";
         autosize();
       }
@@ -1947,7 +2088,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (sendBtn.disabled) return;
     input.value = "";
     autosize();
-    void send(text);
+    void submit(text);
   });
   const autosize = () => {
     input.style.height = "auto";
@@ -1986,7 +2127,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (ghost?.handleKey(e)) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      composer.requestSubmit();
+      if (!e.repeat) composer.requestSubmit();
     }
   });
   argsRunBtn.addEventListener("click", submitArgs);
@@ -2007,12 +2148,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       input.focus();
     }
   });
-  lightbox.addEventListener("click", closeLightbox);
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && !lightbox.hidden) closeLightbox();
-  };
-  root.addEventListener("keydown", onKey as EventListener);
-  if (typeof document === "object") document.addEventListener("keydown", onKey);
+  lightbox.addEventListener("click", () => lightbox.close());
+  lightbox.addEventListener("close", () => lightboxImg.removeAttribute("src"));
 
   // ----- handle ----------------------------------------------------------------------------
   const chat: AcpChat = {
@@ -2030,7 +2167,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     get isOpen() {
       return isOpen;
     },
-    send,
+    async send(text) {
+      await send(text);
+    },
     async cancel() {
       await store?.cancel();
     },
@@ -2126,7 +2265,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     },
     updateSettings(patch) {
       Object.assign(settings, patch);
-      saveSettings(storage, storageKey, settings);
+      saveChangedSettings(storage, storageKey, settings, Object.keys(patch) as (keyof AcpChatSettings)[]);
       disposeStore();
       syncSettingsForm();
     },
@@ -2146,9 +2285,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       disposeStore();
       destroyed = true;
       offHighlight?.();
+      resized?.disconnect();
       ghost?.dispose();
       ghost = null;
-      if (typeof document === "object") document.removeEventListener("keydown", onKey);
       root.replaceChildren();
     },
   };
@@ -2188,7 +2327,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
             get: () => settings.ghostText,
             set: (on) => {
               settings.ghostText = on;
-              saveSettings(storage, storageKey, settings);
+              saveChangedSettings(storage, storageKey, settings, ["ghostText"]);
             },
           },
         });

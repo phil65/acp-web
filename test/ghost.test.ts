@@ -501,6 +501,22 @@ describe("ghost text: sources", () => {
       temperature: 0.2,
       stopSequences: ["\n"],
     });
+    // OpenAI's own API: current models refuse `max_tokens` and `stop`, and must not think first.
+    for (const model of ["gpt-6-luna", "gpt-4.1-mini"]) {
+      const openAi = { api: "openai" as const, baseUrl: "https://api.openai.com/v1", apiKey: "k", model, fetch };
+      await requestByokSuggestion(openAi, ctx, 24);
+    }
+    const [luna, older] = seen.slice(2).map(({ init }) => {
+      const { messages: _, ...body } = JSON.parse(String(init.body));
+      return body;
+    });
+    expect(luna).toEqual({
+      model: "gpt-6-luna",
+      max_completion_tokens: 24,
+      reasoning_effort: "none",
+      stream: false,
+    });
+    expect(older).toEqual({ model: "gpt-4.1-mini", max_tokens: 24, temperature: 0.2, stop: ["\n"], stream: false });
     // A rate limit is an error (no suggestion), not a crash.
     const limited: FetchLike = async () => new NativeResponse("slow down", { status: 429 });
     await expect(

@@ -8,6 +8,7 @@
  * `console.debug`, never an error in the chat.
  */
 
+import { isOpenAiUrl } from "../models.js";
 import type { FetchLike } from "../protocol.js";
 
 /** A turn of the conversation, as context for a suggestion. */
@@ -59,9 +60,9 @@ export interface GhostOptions {
 /** Small fast models for `"byok"` suggestions, by provider preset id. */
 export const DEFAULT_GHOST_MODELS: Record<string, string> = {
   openrouter: "google/gemini-2.5-flash-lite",
-  openai: "gpt-4.1-nano",
+  openai: "gpt-6-luna",
   anthropic: "claude-haiku-5-5",
-  gemini: "gemini-2.5-flash-lite",
+  gemini: "gemini-3.5-flash-lite",
 };
 
 /** The BYOK connection of the chat's settings, for `"byok"` suggestions. */
@@ -185,6 +186,12 @@ export async function requestByokSuggestion(
       : [];
     return (candidates[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
   }
+  // OpenAI's current models think by default and refuse the older parameters. Only the first line
+  // of the answer is used, with or without `stop`.
+  const limits =
+    isOpenAiUrl(base) && !/^gpt-[34]/.test(conn.model)
+      ? { max_completion_tokens: maxTokens, reasoning_effort: "none" }
+      : { max_tokens: maxTokens, temperature: 0.2, stop: ["\n"] };
   const data = await readJson(
     await doFetch(`${base}/chat/completions`, {
       method: "POST",
@@ -195,9 +202,7 @@ export async function requestByokSuggestion(
           { role: "system", content: SYSTEM_PROMPT },
           { role: "user", content: user },
         ],
-        max_tokens: maxTokens,
-        temperature: 0.2,
-        stop: ["\n"],
+        ...limits,
         stream: false,
       }),
       signal: ctx.signal,

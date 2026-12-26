@@ -1,7 +1,8 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import type { FetchLike, JsonRpcMessage } from "../src/index.js";
+import type { AcpTransport, FetchLike, JsonRpcMessage } from "../src/index.js";
+import type { AcpChat } from "../src/ui/index.js";
 
 // happy-dom replaces fetch, Response, WebSocket, …: keep Bun's for the mocked network.
 const NativeResponse = Response;
@@ -24,6 +25,7 @@ mock.module(fileURLToPath(highlightsCoreUrl), () => {
 const { AcpSessionStore, createMemoryTransportPair } = await import("../src/index.js");
 const ui = await import("../src/ui/index.js");
 const md = await import("../src/ui/markdown.js");
+const { loadHighlights } = await import("../src/ui/highlight-modules.js");
 const fmt = await import("../src/ui/format.js");
 const {
   mountAcpChat,
@@ -74,6 +76,8 @@ function host(): HTMLElement {
   document.body.append(el);
   return el;
 }
+
+const composerInput = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector("textarea")!;
 
 /** Every element in a subtree, for safety checks. */
 function allElements(root: ParentNode): Element[] {
@@ -269,7 +273,7 @@ describe("settings storage", () => {
     const s = loadSettings(store, "k", defaultSettings());
     expect(s.apiKey).toBe("sk-1");
     expect(s.mode).toBe("bridge");
-    expect(s.model).toBe("anthropic/claude-sonnet-4");
+    expect(s.model).toBe(defaultSettings().model);
     expect("evil" in s).toBe(false);
     expect(loadSettings(memoryStorage({ k: "not json" }), "k", defaultSettings()).apiKey).toBe("");
   });
@@ -288,6 +292,350 @@ describe("settings storage", () => {
     expect(saved.apiKey).toBe("sk-or-test");
     expect(saved.provider).toBe("openrouter");
     expect(form.hidden).toBe(true);
+    chat.destroy();
+  });
+
+  test("the presets' default model is one of their models", () => {
+    for (const p of ui.DEFAULT_PROVIDERS) if (!p.custom) expect(p.models!.map((m) => m.id)).toContain(p.defaultModel);
+  });
+
+  test("a saved default that was retired is replaced, a picked model and an app's own preset are not", () => {
+    const model = (saved: object, options = {}) => {
+      const chat = mountAcpChat(host(), {
+        storage: memoryStorage({ k: JSON.stringify(saved) }),
+        storageKey: "k",
+        ...options,
+      });
+      const { settings } = chat;
+      chat.destroy();
+      return settings.model;
+    };
+    const old = { provider: "anthropic", model: "claude-sonnet-4-20250514" };
+    expect(model(old)).not.toBe(old.model);
+    expect(model(old)).toBe(ui.DEFAULT_PROVIDERS.find((p) => p.id === "anthropic")!.defaultModel);
+    expect(model({ ...old, model: "claude-opus-4-8" })).toBe("claude-opus-4-8");
+    const providers = [{ id: "anthropic", label: "Proxy", baseUrl: "https://proxy.example/v1", defaultModel: "x" }];
+    expect(model(old, { providers })).toBe(old.model);
+  });
+
+  test("a default the provider's list lacks gives way to a listed preset model, and that is saved", async () => {
+    const providers = [
+      {
+        id: "p",
+        label: "P",
+        baseUrl: "https://p.example/v1",
+        defaultModel: "retired",
+        models: [{ id: "retired" }, { id: "gone-too" }, { id: "current" }],
+      },
+    ];
+    const asked: unknown[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      if (String(url).endsWith("/models"))
+        return new NativeResponse(JSON.stringify({ data: [{ id: "a" }, { id: "current" }] }));
+      asked.push(JSON.parse(String(init?.body)).model);
+      return sse([{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }, "[DONE]"]);
+    };
+    const run = async (model?: string) => {
+      const storage = memoryStorage({ k: JSON.stringify({ apiKey: "key", ...(model ? { model } : {}) }) });
+      const chat = mountAcpChat(host(), { storage, storageKey: "k", providers, fetch });
+      await chat.connect();
+      await until(() => JSON.stringify(chat.store!.getSnapshot().configOptions).includes('"a"'));
+      await chat.send("hi");
+      const { settings } = chat;
+      chat.destroy();
+      return [asked.pop(), settings.model, JSON.parse(storage.data.get("k")!).model];
+    };
+    expect(await run()).toEqual(["current", "current", "current"]);
+    expect(await run("my-own")).toEqual(["my-own", "my-own", "my-own"]); // picked by the user: stays
+  });
+
+  test("a second tab saves only what is changed in it", async () => {
+    const storage = memoryStorage({ k: JSON.stringify({ apiKey: "old", model: "m1" }) });
+    const saved = () => JSON.parse(storage.data.get("k")!);
+    const list = { data: ["m1", "m2", "m3"].map((id) => ({ id })) };
+    const fetch: FetchLike = async () => new NativeResponse(JSON.stringify(list), { status: 200 });
+    const open = () => mountAcpChat(host(), { storage, storageKey: "k", fetch });
+    const [first, second] = [open(), open()];
+    const pick = async (chat: AcpChat, model: string) => {
+      await chat.connect();
+      await chat.store!.setModel(model);
+    };
+    first.updateSettings({ apiKey: "new" });
+    await pick(second, "m2");
+    expect(saved()).toMatchObject({ apiKey: "new", model: "m2" });
+    // The first tab changes the provider: a model of the old one means nothing there.
+    first.updateSettings({ provider: "ollama", baseUrl: "http://localhost:11434/v1", model: "llama3.3" });
+    await pick(second, "m3");
+    expect(saved()).toMatchObject({ apiKey: "new", provider: "ollama", model: "llama3.3" });
+    first.destroy();
+    second.destroy();
+  });
+});
+
+describe("a message or connection that fails", () => {
+  type Agent = { refuse: string | null; prompts: string[]; drop(): void; connect(): AcpTransport };
+  /** An agent that takes a prompt, or answers it with the error `refuse`; `queue` leaves later ones waiting. */
+  function agentThat({ queue = false, image = false } = {}): Agent {
+    const agent: Agent = {
+      refuse: null,
+      prompts: [],
+      drop: () => {},
+      connect() {
+        const [client, side] = createMemoryTransportPair();
+        const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        side.onMessage((raw) => {
+          const { id, method, params } = raw as unknown as { id: number; method: string; params: { prompt: object[] } };
+          const prompt = {
+            embeddedContext: {},
+            ...(image ? { image: {} } : {}),
+            ...(queue ? { delivery: { queue: {} } } : {}),
+          };
+          if (method === "initialize")
+            send({
+              id,
+              result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: { prompt } } },
+            });
+          if (method === "session/new") send({ id, result: { sessionId: "s" } });
+          if (method !== "session/prompt") return;
+          if (agent.refuse) return send({ id, error: { code: -32000, message: agent.refuse } });
+          agent.prompts.push(params.prompt.map((b) => (b as { text?: string; type: string }).text ?? "+").join("|"));
+          if (queue && agent.prompts.length > 1) return;
+          send({ id, result: { messageId: `u${id}` } });
+          const update = { sessionUpdate: "state_update", state: queue ? "running" : "idle", stopReason: "end_turn" };
+          send({ method: "session/update", params: { sessionId: "s", update } });
+        });
+        agent.drop = () => side.close();
+        return client;
+      },
+    };
+    return agent;
+  }
+  const mount = (createTransport: () => AcpTransport, options: object = {}) =>
+    mountAcpChat(host(), {
+      createTransport,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+      ...options,
+    });
+  const write = (chat: AcpChat, text: string) => {
+    const input = composerInput(chat);
+    input.value = text;
+    chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+    return input;
+  };
+  const errorOf = (chat: AcpChat) => chat.shadowRoot.querySelector(".error")!.textContent;
+
+  test("without an API key a message goes back into the input, with its screenshot", async () => {
+    const attachments = [{ label: "View", capture: () => "data:image/png;base64,AAAA" }];
+    const chat = mountAcpChat(host(), { storage: null, attachments });
+    const box = chat.shadowRoot.querySelector<HTMLInputElement>(".attach input")!;
+    box.checked = true;
+    const input = write(chat, "a long message");
+    expect(input.value).toBe("");
+    await until(() => input.value);
+    expect([input.value, box.checked]).toEqual(["a long message", true]);
+    expect(errorOf(chat)).toContain("API key");
+    chat.destroy();
+  });
+
+  test("a message the agent refuses: text and resources go back, and can be sent again", async () => {
+    const agent = agentThat();
+    agent.refuse = "Rate limit";
+    const chat = mount(agent.connect, { resources: [{ uri: "p://r", name: "R", read: () => "r" }] });
+    const input = composerInput(chat);
+    input.value = "@R";
+    input.setSelectionRange(2, 2);
+    input.dispatchEvent(new Event("input"));
+    chat.shadowRoot.querySelector<HTMLElement>(".menu-item")!.click();
+    write(chat, "first");
+    // What the user types on with meanwhile stays where it is.
+    input.value = "typing on";
+    input.setSelectionRange(3, 3);
+    await until(() => input.value !== "typing on");
+    expect([input.value, input.selectionStart]).toEqual(["typing on\n\nfirst", 3]);
+    expect(chat.shadowRoot.querySelectorAll(".res-chips .res-chip")).toHaveLength(1);
+    agent.refuse = null;
+    write(chat, "first");
+    await until(() => agent.prompts.length);
+    expect(agent.prompts).toEqual(["first|+"]);
+    expect([input.value, errorOf(chat)]).toEqual(["", ""]);
+    chat.destroy();
+  });
+
+  test("the connection fails: the message is not shown as waiting any more", async () => {
+    const chat = mount(() => {
+      throw new Error("bridge down");
+    });
+    const input = write(chat, "first");
+    await until(() => input.value);
+    expect(input.value).toBe("first");
+    expect(chat.store!.getSnapshot().pending).toEqual([]);
+    expect(chat.shadowRoot.querySelector(".msg-user")).toBeNull();
+    // Text an app sends is not the user's: it stays out of the input.
+    input.value = "";
+    await chat.send("from the page");
+    expect(input.value).toBe("");
+    chat.destroy();
+  });
+
+  test("a queued message goes back when the connection is lost, but not with a new conversation", async () => {
+    for (const lose of [true, false]) {
+      const agent = agentThat({ queue: true });
+      const chat = mount(agent.connect);
+      const input = write(chat, "one");
+      await until(() => chat.store?.getSnapshot().messages.length);
+      write(chat, "two");
+      await until(() => agent.prompts.length === 2);
+      if (lose) agent.drop();
+      else chat.newSession();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(input.value).toBe(lose ? "two" : "");
+      chat.destroy();
+    }
+  });
+
+  test("a lost connection ends the running turn and its tool calls, and the dot is not green any more", async () => {
+    const agent = agentThat({ queue: true });
+    let update!: (u: object) => void;
+    const chat = mount(() => {
+      const transport = agent.connect();
+      const onMessage: AcpTransport["onMessage"] = (listener) => {
+        update = (u) => listener({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: u } });
+        return transport.onMessage(listener);
+      };
+      return { ...transport, onMessage };
+    });
+    const events: string[] = [];
+    chat.element.addEventListener("acp-tool-result", (e) => {
+      events.push((e as CustomEvent<{ toolCall: { status: string } }>).detail.toolCall.status);
+    });
+    chat.element.addEventListener("acp-turn-end", (e) => {
+      events.push((e as CustomEvent<{ stopReason: string }>).detail.stopReason);
+    });
+    const $ = (selector: string) => chat.shadowRoot.querySelector<HTMLElement>(selector)!;
+    write(chat, "build");
+    await until(() => chat.store?.getSnapshot().messages.length);
+    update({ sessionUpdate: "tool_call_update", toolCallId: "t", title: "build", status: "in_progress" });
+    expect([$(".dot").className, $(".tool .status").className]).toEqual(["dot ok", "status in_progress"]);
+    agent.drop();
+    await until(() => events.length);
+    expect(events).toEqual(["failed", "error"]);
+    expect([$(".dot").className, $(".tool .status").className]).toEqual(["dot ", "status failed"]);
+    expect($(".dot").title).toStartWith("Connection lost");
+    expect($(".note").textContent).toBe("Stopped by an error.");
+    chat.destroy();
+  });
+
+  test("images go only to agents that take them, and need no text", async () => {
+    const attachments = [{ label: "View", capture: () => "data:image/png;base64,AAAA" }];
+    for (const image of [true, false]) {
+      const agent = agentThat({ image });
+      const chat = mount(agent.connect, { attachments });
+      const events: { name: string; source: string; sentAs: string }[] = [];
+      chat.element.addEventListener("acp-context-fallback", (e) => events.push((e as CustomEvent).detail));
+      const box = chat.shadowRoot.querySelector<HTMLInputElement>(".attach input")!;
+      box.checked = true;
+      write(chat, "look");
+      await until(() => agent.prompts.length && chat.store!.getSnapshot().status === "ready");
+      box.checked = true;
+      write(chat, "");
+      await until(() => (image ? agent.prompts.length : events.length) === 2);
+      expect(agent.prompts).toEqual(image ? ["look|+", "+"] : ["look"]);
+      const notices = Array.from(chat.shadowRoot.querySelectorAll(".notice"), (el) => el.textContent);
+      expect(notices).toEqual(image ? [] : ["a doesn't accept images, so “View” was not sent."]);
+      expect(events.map(({ name, source, sentAs }) => [name, source, sentAs])).toEqual(
+        image ? [] : Array(2).fill(["View", "attachment", "omitted"]),
+      );
+      chat.destroy();
+    }
+  });
+
+  test("a page prompt goes back as it was typed, or into its form", async () => {
+    const agent = agentThat();
+    agent.refuse = "no";
+    const args = ["a", "b"].map((name) => ({ name, required: true }));
+    const prompts = [
+      { name: "hello", template: "Hello!" },
+      { name: "form", arguments: args, template: "{a} {b}" },
+    ];
+    const chat = mount(agent.connect, { prompts });
+    const input = write(chat, "/hello and more");
+    expect(input.value).toBe("");
+    await until(() => input.value);
+    expect(input.value).toBe("/hello and more");
+    write(chat, "/form");
+    const fields = () => Array.from(chat.shadowRoot.querySelectorAll<HTMLInputElement>(".prompt-args input"));
+    fields().forEach((el, i) => (el.value = `v${i}`));
+    chat.shadowRoot.querySelector<HTMLElement>(".prompt-args button.primary")!.click();
+    expect(fields()).toEqual([]);
+    await until(() => fields().length);
+    expect(fields().map((el) => el.value)).toEqual(["v0", "v1"]);
+    chat.destroy();
+  });
+});
+
+describe("reading along", () => {
+  /** A chat whose list has sizes (happy-dom has no layout); `grow` is what the browser does after drawing. */
+  function tallChat() {
+    let resized = () => {};
+    const Native = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(callback: () => void) {
+        resized = callback;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    const chat = mountAcpChat(host(), { storage: null });
+    globalThis.ResizeObserver = Native;
+    const list = chat.shadowRoot.querySelector<HTMLElement>(".messages")!;
+    const size = { height: 500, top: 0 };
+    Object.defineProperties(list, {
+      clientHeight: { value: 500 },
+      scrollHeight: { get: () => size.height },
+      scrollTop: { get: () => size.top, set: (v: number) => (size.top = Math.min(v, size.height - 500)) },
+    });
+    return {
+      chat,
+      grow(by: number) {
+        size.height += by;
+        resized();
+      },
+      scroll(to: number) {
+        list.scrollTop = to;
+        list.dispatchEvent(new Event("scroll"));
+      },
+      left: () => size.height - 500 - size.top,
+      list,
+    };
+  }
+
+  test("the list follows what is drawn later, however much, until the user scrolls up", () => {
+    const { chat, grow, scroll, left, list } = tallChat();
+    grow(300);
+    grow(2000);
+    expect(left()).toBe(0);
+    scroll(2290); // a little is enough
+    grow(100);
+    expect(left()).toBe(110);
+    scroll(2360); // back near the end
+    grow(700);
+    expect(left()).toBe(0);
+    list.scrollTop = 1000; // the scroll event has not come yet
+    grow(100);
+    expect(list.scrollTop).toBe(1000);
+    chat.destroy();
+  });
+
+  test("a card opened at the end keeps its place", () => {
+    const { chat, grow, left, list } = tallChat();
+    grow(1000);
+    const summary = list.appendChild(document.createElement("details")).appendChild(document.createElement("summary"));
+    summary.click();
+    grow(400);
+    expect(left()).toBe(400);
     chat.destroy();
   });
 });
@@ -556,6 +904,134 @@ describe("mountAcpChat", () => {
     await sending;
     expect(chat.shadowRoot.querySelector(".permission")).toBeNull();
     expect((answer as unknown as { result: unknown }).result).toEqual({ outcome: { outcome: "cancelled" } });
+    chat.destroy();
+  });
+
+  test("an image opens from the keyboard too, in a dialog that can be closed", async () => {
+    const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+    const agent = mockAgent({}, async (send, id) => {
+      const update = { sessionUpdate: "agent_message", messageId: "a", content: [image] };
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update } } as never);
+      finish(send, id, "Here.");
+    });
+    const chat = mountAcpChat(host(), {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => agent.transport,
+    });
+    await chat.send("draw");
+    await until(() => chat.shadowRoot.querySelector(".gallery img"));
+    chat.shadowRoot.querySelector<HTMLButtonElement>(".gallery button")!.click();
+    const dialog = chat.shadowRoot.querySelector("dialog")!;
+    expect(dialog.open).toBe(true);
+    expect(dialog.querySelector("img")!.getAttribute("src")).toBe("data:image/png;base64,AAAA");
+    dialog.querySelector("button")!.click();
+    expect(dialog.open).toBe(false);
+    chat.destroy();
+  });
+
+  test("notices, waiting messages and the activity stay as they are while an answer streams in", async () => {
+    let send!: (m: object) => void;
+    const chat = mountAcpChat(host(), {
+      storage: null,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example" },
+      tools: [{ name: "t", handler: () => "" }],
+      systemPrompt: "Be brief.",
+      createTransport: () => {
+        const [client, side] = createMemoryTransportPair();
+        send = (m) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        let prompts = 0;
+        side.onMessage((raw) => {
+          const { id, method } = raw as unknown as { id: number; method: string };
+          const capabilities = { session: { prompt: { delivery: { queue: {} } } } };
+          if (method === "initialize")
+            send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities } });
+          if (method === "session/new") send({ id, result: { sessionId: "s" } });
+          if (method === "session/prompt" && prompts++ === 0) send({ id, result: { messageId: "u1" } });
+        });
+        return client;
+      },
+    });
+    const { shadowRoot: root } = chat;
+    void chat.send("one");
+    await until(() => chat.store?.getSnapshot().messages.length);
+    void chat.send("two");
+    const update = (text: string) => {
+      const content = { type: "text", text };
+      const chunk = { sessionUpdate: "agent_thought_chunk", messageId: "a", content };
+      send({ method: "session/update", params: { sessionId: "s", update: chunk } });
+    };
+    update("Hm");
+    await until(() => root.querySelector(".msg-assistant"));
+    const nodes = () => [
+      ...Array.from(root.querySelectorAll(".notice, .msg-pending, .activity > span:last-child"), (el) => el.firstChild),
+      ...Array.from(root.querySelectorAll(".notice, .msg-pending")),
+    ];
+    const before = nodes();
+    expect(before).toHaveLength(7);
+    update("m, I see");
+    await until(() => chat.store!.getSnapshot().messages.at(-1)!.thoughts === "Hmm, I see");
+    nodes().forEach((node, i) => expect(node === before[i]).toBe(true));
+    chat.destroy();
+  });
+
+  test("the focus stays with the options when one changes, and goes on after a permission", async () => {
+    const [client, side] = createMemoryTransportPair();
+    const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+    const values = ["m1", "m2", "m3"].map((value) => ({ value, name: value }));
+    const configOptions = (currentValue: string) => [
+      { configId: "model", name: "Model", type: "select", currentValue, options: values },
+    ];
+    const changes: { id: number; value: string }[] = [];
+    side.onMessage((raw) => {
+      const { id, method, params } = raw as unknown as { id: number; method: string; params: { value: string } };
+      if (method === "initialize")
+        send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } } });
+      if (method === "session/new") send({ id, result: { sessionId: "s", configOptions: configOptions("m1") } });
+      if (method === "session/set_config_option") changes.push({ id, value: params.value });
+    });
+    const chat = mountAcpChat(host(), {
+      storage: null,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example" },
+      createTransport: () => client,
+    });
+    const { shadowRoot: root } = chat;
+    await chat.connect();
+    const select = () => root.querySelector<HTMLSelectElement>(".options select")!;
+    select().focus();
+    const pick = (value: string) => {
+      select().value = value;
+      select().dispatchEvent(new Event("change"));
+    };
+    pick("m2");
+    pick("m3");
+    await until(() => changes.length === 2);
+    expect([select().disabled, root.activeElement]).toEqual([false, select()]);
+    // The answer to the first pick must not set the control back.
+    for (const { id, value } of changes) {
+      send({ id, result: { configOptions: configOptions(value) } });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(select().value).toBe("m3");
+    }
+    await until(() => !root.querySelector("[aria-busy]"));
+    expect(root.activeElement).toBe(select());
+
+    for (const id of ["p1", "p2"]) {
+      const options = [{ optionId: "y", name: "Allow", kind: "allow_once" }];
+      send({ id, method: "session/request_permission", params: { sessionId: "s", title: id, options } });
+    }
+    const cards = () => Array.from(root.querySelectorAll<HTMLElement>(".permission"));
+    const answer = () => {
+      const button = cards()[0]!.querySelector("button")!;
+      button.focus();
+      button.click();
+    };
+    await until(() => cards().length === 2);
+    answer();
+    expect(root.activeElement).toBe(cards()[0]!);
+    answer();
+    expect(root.activeElement).toBe(root.querySelector("textarea"));
     chat.destroy();
   });
 
@@ -878,6 +1354,46 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("after a lost connection the chat goes on, and says when the agent starts over", async () => {
+    let drop!: () => void;
+    let sessions = 0;
+    const connected: (string | null)[] = [];
+    const el = host();
+    el.addEventListener("acp-connect", (e) => connected.push((e as CustomEvent).detail.snapshot.sessionId));
+    const chat = mountAcpChat(el, {
+      storage: memoryStorage({ "acp-web:chat:v1": JSON.stringify({ mode: "http", httpUrl: "https://agent.example" }) }),
+      createTransport: () => {
+        const [client, agent] = createMemoryTransportPair();
+        const send = (m: object) => void agent.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        agent.onMessage((msg) => {
+          const { id, method, params } = msg as { id?: number; method?: string; params?: { sessionId?: string } };
+          const { sessionId } = params ?? {};
+          if (method === "initialize")
+            send({ id, result: { protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities: {} } });
+          if (method === "session/new") send({ id, result: { sessionId: `s${++sessions}` } });
+          if (method === "session/resume") send({ id, error: { code: -32002, message: "No such session" } });
+          if (method !== "session/prompt") return;
+          send({ id, result: { messageId: `${sessionId}-${id}` } });
+          const update = { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" };
+          send({ method: "session/update", params: { sessionId, update } });
+        });
+        drop = () => agent.close();
+        return client;
+      },
+    });
+    const root = chat.shadowRoot;
+    await chat.send("one");
+    drop();
+    expect(root.querySelector('[role="alert"]')!.textContent).toContain("closed");
+    expect(root.querySelector(".notice")).toBeNull();
+    await chat.send("two");
+    expect(root.querySelector('[role="alert"]')!.textContent).toBe("");
+    expect(root.querySelector(".notice")!.textContent).toContain("doesn't know the messages before");
+    expect(connected).toEqual(["s1", "s2"]);
+    expect(Array.from(root.querySelectorAll(".msg-user")).map((m) => m.textContent)).toEqual(["one", "two"]);
+    chat.destroy();
+  });
+
   test("<acp-chat> in the page keeps options set before defineAcpChatElement()", () => {
     const el = document.createElement("div");
     el.innerHTML = '<acp-chat-early title="Early"></acp-chat-early>';
@@ -968,6 +1484,7 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
     expect(code(unknown)!.textContent).toBe("+++[>++<-]\n");
     unknown.destroy();
 
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     let loads = 0;
     const failing = mountAcpChat(host(), {
       storage: keyStorage(),
@@ -986,6 +1503,19 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
     expect(loads).toBeGreaterThan(0);
     expect(code(failing)!.textContent).toBe("print('hi')\n");
     failing.destroy();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain("acp-web/ui/highlight");
+    warn.mockRestore();
+  });
+
+  test("the loader for bundled apps has the default themes and languages", async () => {
+    for (const lang of ui.DEFAULT_HIGHLIGHT_LANGS) {
+      const { default: language } = (await loadHighlights(`langs/${lang}`)) as { default: { name: string } };
+      expect(language.name).toBe(lang);
+    }
+    for (const theme of ["pierre-light", "pierre-dark"])
+      expect(await loadHighlights(`themes/${theme}`)).toMatchObject({ default: { id: theme } });
+    await expect(loadHighlights("langs/toml")).rejects.toThrow("import it yourself");
   });
 });
 
@@ -1015,10 +1545,10 @@ describe("diff view", () => {
         type: "diff",
         changes: [
           { operation: "modify", path: "src/app.ts" },
-          { operation: "rename", fromPath: "old.md", toPath: "README.md" },
+          { operation: "move", oldPath: "old.md", path: "README.md" },
           { operation: "add", path: "logo.png", fileType: "binary" },
         ],
-        patch: { format: "git_patch", content: patch },
+        patch: { format: "git_patch", text: patch },
       },
       el,
     );
@@ -1040,6 +1570,57 @@ describe("diff view", () => {
     expect((first as HTMLDetailsElement).open).toBe(true);
   });
 
+  test("ACP v2 patches: absolute paths without a/ and b/, moves, copies, quoted paths", () => {
+    const view = (changes: object[], text?: string) => {
+      const el = document.createElement("div");
+      renderDiffView({ type: "diff", changes, ...(text ? { patch: { format: "git_patch", text } } : {}) } as never, el);
+      return {
+        files: Array.from(el.querySelectorAll(".diff-files li")).map((li) => li.textContent),
+        patch: Array.from(el.querySelectorAll(".diff-file")).map((d) => [
+          d.querySelector(".diff-path")!.textContent,
+          ...Array.from(d.querySelectorAll(".diff-line")).map((l) => l.textContent),
+        ]),
+      };
+    };
+    // What codex-acp sends for an edit (from its snapshot tests), here for two files.
+    const edit = (path: string) =>
+      `diff --git ${path} ${path}\n--- ${path}\n+++ ${path}\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n`;
+    const lines = ["@@ -1,3 +1,3 @@", " one", "-two", "+TWO", " three"];
+    expect(
+      view(
+        [
+          { operation: "modify", path: "/workspace/edit.ts" },
+          { operation: "modify", path: "/workspace/my file.ts" },
+        ],
+        edit("/workspace/edit.ts") + edit("/workspace/my file.ts"),
+      ),
+    ).toEqual({
+      files: ["M/workspace/edit.ts", "M/workspace/my file.ts"],
+      patch: [
+        ["/workspace/edit.ts", ...lines],
+        ["/workspace/my file.ts", ...lines],
+      ],
+    });
+    expect(
+      view(
+        [
+          { operation: "move", oldPath: "/w/old name.ts", path: "/w/new name.ts" },
+          { operation: "copy", oldPath: "/w/a.ts", path: "/w/b.ts" },
+        ],
+        "diff --git /w/old name.ts /w/new name.ts\nsimilarity index 80%\nrename from /w/old name.ts\nrename to /w/new name.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      ),
+    ).toEqual({
+      files: ["R/w/old name.ts → /w/new name.ts", "C/w/a.ts → /w/b.ts"],
+      patch: [["/w/new name.ts", "@@ -1 +1 @@", "-a", "+b"]],
+    });
+    expect(
+      view(
+        [{ operation: "add", path: '/w/"ü".txt' }],
+        'diff --git "/w/\\"\\303\\274\\".txt" "/w/\\"\\303\\274\\".txt"\nnew file mode 100644\n--- /dev/null\n+++ "/w/\\"\\303\\274\\".txt"\n@@ -0,0 +1 @@\n+x\n',
+      ).patch,
+    ).toEqual([['/w/"ü".txt', "@@ -0,0 +1 @@", "+x"]]);
+  });
+
   test("ACP v1 old/new text, and long patches start folded", () => {
     const el = document.createElement("div");
     renderDiffView({ type: "diff", path: "a.txt", oldText: "<b>old</b>", newText: "new" }, el);
@@ -1051,7 +1632,7 @@ describe("diff view", () => {
       {
         type: "diff",
         changes: [],
-        patch: { format: "git_patch", content: `--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,200 @@\n${lines.join("\n")}` },
+        patch: { format: "git_patch", text: `--- /dev/null\n+++ b/x.txt\n@@ -0,0 +1,200 @@\n${lines.join("\n")}` },
       },
       long,
     );
@@ -1064,7 +1645,7 @@ describe("diff view", () => {
         changes: [],
         patch: {
           format: "git_patch",
-          content: "diff --git a/a b/a\n@@ -1,9 +1,9 @@\n-a\n+b\ndiff --git a/c b/c\n@@ -1 +1 @@\n-c\n+d",
+          text: "diff --git a/a b/a\n@@ -1,9 +1,9 @@\n-a\n+b\ndiff --git a/c b/c\n@@ -1 +1 @@\n-c\n+d",
         },
       },
       wrong,
@@ -1077,7 +1658,7 @@ describe("diff view", () => {
     const diff = {
       type: "diff",
       changes: [{ operation: "modify", path: "a.ts" }],
-      patch: { format: "git_patch", content: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" },
+      patch: { format: "git_patch", text: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b" },
     };
     const [client, agent] = createMemoryTransportPair();
     agent.onMessage((msg) => {
@@ -1209,7 +1790,6 @@ describe("prompts and resources", () => {
     return { transport: client, prompts };
   }
 
-  const composerInput = (chat: { shadowRoot: ShadowRoot }) => chat.shadowRoot.querySelector("textarea")!;
   const menuItems = (chat: { shadowRoot: ShadowRoot }) =>
     Array.from(chat.shadowRoot.querySelectorAll(".menu:not([hidden]) .menu-item")).map(
       (el) => el.querySelector(".menu-name")!.textContent,
@@ -1356,7 +1936,7 @@ describe("prompts and resources", () => {
     const tags = Array.from(chat.shadowRoot.querySelectorAll(".menu-item .menu-tag")).map((t) => t.textContent);
     expect(tags).toEqual(["page", "page", "agent", "agent"]);
     expect(chat.shadowRoot.querySelector(".menu-item .menu-hint")?.textContent).toBe("<file> [focus]");
-    expect(composerInput(chat).getAttribute("aria-expanded")).toBe("true");
+    expect(composerInput(chat).getAttribute("aria-activedescendant")).toBe("acp-menu-0");
     type(chat, "/rev");
     expect(menuItems(chat)).toEqual(["/review", "/review-pr"]);
     type(chat, "/comp");

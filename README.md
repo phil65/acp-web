@@ -72,7 +72,7 @@ const transport = createByokTransport({
   apiKey: userApiKey,
   // provider: "openai" (default: OpenRouter/OpenAI/Ollama) | "anthropic" | "gemini"
   provider: "openai",
-  model: "anthropic/claude-sonnet-4",
+  model: "~anthropic/claude-sonnet-latest",
   baseUrl: "https://openrouter.ai/api/v1",
   systemPrompt: "You are a helpful coding & CAD assistant.",
   storage: window.localStorage, // optional: persist sessions across page reloads
@@ -89,8 +89,8 @@ const transport = createByokTransport({
 });
 
 // Direct Anthropic or Gemini browser CORS calls:
-// createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" })
-// createByokTransport({ provider: "gemini",    apiKey, model: "gemini-2.5-pro" })
+// createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-5-6" })
+// createByokTransport({ provider: "gemini",    apiKey, model: "gemini-flash-latest" })
 
 const client = new AcpClient(transport);
 await client.initialize();
@@ -116,11 +116,16 @@ Every BYOK session has a `model` config option (`configOptions`, change it with 
 
 The list is read without code per provider: OpenAI's shape (`{ data: [{ id }] }`) with OpenRouter's fields (`name`, `description`, `context_length`, `pricing`, `architecture.output_modalities`) and the other spellings of the same facts (Vercel AI Gateway's `context_window` / `modalities` / `type`, Anthropic's `display_name`, Gemini's `models/…` names). What a list doesn't have is left out: plain OpenAI gives ids, OpenRouter context size and prices (shown in the option's description). Models that don't output text are filtered out, and lists above 20 models are grouped by vendor prefix (`anthropic/…`). With `storage`, a loaded list is reused for 24 hours.
 
+Providers retire models: prefer an alias that goes on with the newest one, such as OpenRouter's
+`~anthropic/claude-sonnet-latest` or Gemini's `gemini-flash-latest`. OpenAI's larger current models (GPT-6 Astra, GPT-6.1
+Sol and later) call tools over its Responses API only, which this agent does not speak, so with tools they work through OpenRouter.
+
 ```ts
 createByokTransport({
   apiKey,
-  model: "anthropic/claude-sonnet-4",
-  availableModels: [{ id: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" }], // until the list is there
+  model: "~anthropic/claude-sonnet-latest",
+  availableModels: [{ id: "~anthropic/claude-sonnet-latest", name: "Claude Sonnet" }], // until the list is there
+  fallbackModels: ["anthropic/claude-sonnet-5.6"], // when the provider no longer lists `model`
   // true: provider list, availableModels as fallback | false: availableModels only | your own source:
   // discoverModels: async ({ baseUrl, apiKey, fetch }) => [{ id: "my-model", name: "My model" }],
   discoverModels: true,
@@ -157,7 +162,7 @@ import { AcpClient, createByokTransport } from "acp-web";
 
 const transport = createByokTransport({
   apiKey: userOpenRouterKey,
-  model: "anthropic/claude-sonnet-4",
+  model: "~anthropic/claude-sonnet-latest",
   mcpHandlers: [createMcpHandler()],
 });
 
@@ -339,11 +344,15 @@ export function ChatPanel({ apiKey }: { apiKey: string }) {
   const { messages, pending, status, send, withdraw, cancel, setModel } = useAcpSession({
     resetKey: apiKey,
     createTransport: () =>
-      createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-4-20250514" }),
+      createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-5-6" }),
   });
   // Render messages (text, thoughts, toolCalls, images) and call send("...")!
 }
 ```
+
+The hook always calls the callbacks of the last render (`onPermissionRequest`, `onUpdate`, …), so they may
+read state. What a session is made with (`createTransport`, `sessionParams`, `mcpServers`, …) counts from
+the next connect on: change `resetKey` to start a new session with it now.
 
 A tool call (`CollectedToolCall`, in `turn.toolCalls` and the store's messages) carries its
 content blocks as `content` and its ACP `diff` content (changed files and an optional patch) as
@@ -354,6 +363,13 @@ the `quota` capability; fetched after `initialize`, replaced by each `quota/stat
 `refreshQuota()` asks again, e.g. when a quota panel opens), and the agent's slash commands as
 `availableCommands` (from `session/new` and `available_commands_update`). A user message lists
 the resources it carries (`resource` and `resource_link` blocks) as `resources`.
+
+When the connection is lost, `status` is `"error"` with the reason in `error`, and the messages stay.
+The next `send()` (or `connect()`) calls `createTransport` again and goes on with the session
+(`session/resume`). An agent that no longer has it gets a new one: `sessionId` changes, and the agent
+does not know the earlier messages. `AcpClient` reports the loss with `onClose(listener)` and `closed`.
+`send()` resolves with `false` when the agent did not take the message. It is then neither in
+`messages` nor in `pending`, so put its text back into your input.
 
 ### 6. Steer and Queue: Messages Sent While the Agent Works
 
@@ -484,9 +500,9 @@ chat.open();
 | `prompts`, `chat.addPrompt(prompt)` | prompt templates (MCP prompts) in the `/` menu: `{ name, title?, description?, arguments?, template }` |
 | `resources`, `chat.addResource(resource)` | resources (MCP resources) for the `@` picker: `{ uri, name, title?, description?, mimeType?, read() }` |
 | `getContext` | page context for each message: a string (added as text, shown in the message) or `{ uri, name?, mimeType?, text \| blob }` (sent as a resource) |
-| `attachments` | composer toggles that attach an image (a data URL) to the next message |
+| `attachments` | composer toggles that attach an image (a data URL) to the next message; left out, with a notice, for an agent that doesn't advertise images |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
-| `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }`; off by default |
+| `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }` (bundled apps need `load`); off by default |
 | `ghost` | ghost-text autocomplete in the composer: `{ source: "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
 | `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or your own code highlighting (returns escaped HTML) |
 | `renderDiff` | replace the view of a tool call's `diff` content |
@@ -503,6 +519,7 @@ Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp
 `acp-turn-end`, `acp-error`, `acp-connect`, `acp-tools-unavailable`, `acp-prompt-run`,
 `acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`, and with `ghost`
 `acp-ghost-suggestion` (`{ text, source }`) and `acp-ghost-accepted` (`{ text, source, partial }`).
+`acp-connect` comes with each session that starts, also with one that replaces a lost one.
 
 **Going on with a conversation.** Keep the session's id when the chat connects, and resume it later,
 e.g. after a reload. The agent has to support `session/resume`, or `session/load` if it speaks ACP v1 (with
@@ -531,7 +548,8 @@ in-browser MCP server as the page tools, and the composer offers them:
   the resource as a text block (`[Resource: name <uri>]` and the text; an image as an image
   block), and the chat shows a notice and dispatches `acp-context-fallback` (`{ uri, name, source,
   sentAs, reason }`); bytes it can't take and resources that fail to read are named in the message
-  instead, with the same notice and event. Nothing is left out without a word.
+  instead, with the same notice and event (images have no `uri` and the source `attachment`).
+  Nothing is left out without a word.
 - `getContext` returning `{ uri, text }` (or `blob`) sends the page context as a resource each
   turn, by the same rules; a string is added as text as before.
 - Agents that read MCP prompts and resources get them over MCP too (`prompts/list`, `prompts/get`,
@@ -585,7 +603,7 @@ mountAcpChat(el, {
   message; `max_tokens` 24, one line) to the user's BYOK provider, in BYOK mode only. It is a paid
   request like the messages, and the setting says so. The model is `ghost.model`, else the preset's
   `ghostModel`, else a small fast default per provider (`google/gemini-2.5-flash-lite` on
-  OpenRouter and Gemini, `gpt-4.1-nano` on OpenAI, `claude-haiku-5-5` on Anthropic), else the
+  OpenRouter, `gpt-6-luna` on OpenAI, `claude-haiku-5-5` on Anthropic, `gemini-3.5-flash-lite` on Gemini), else the
   chat's own model (Ollama, custom URLs). `"builtin"` uses the browser's built-in model (Chrome's
   [Prompt API](https://developer.chrome.com/docs/ai/prompt-api), Gemini Nano) on the device, only
   when it reports `available`: it never starts the model download itself, and other browsers get no
@@ -621,11 +639,24 @@ language on its own. About 25 KB gzip for core and themes, 2-11 KB per language.
 css, yaml, diff); `highlight: { langs: ["typescript", "toml"] }` picks others. Unknown languages
 and failed loads stay plain. Without a bundler, map one more name:
 `"@pierre/highlights/core": "https://cdn.jsdelivr.net/npm/@pierre/highlights@0.7.0/dist/core.js"`
-(languages and themes load next to it). A bundler that can't follow that gets
-`highlight: { load: (path) => import(\`@pierre/highlights/${path}\`) }`.
+(languages and themes load next to it).
+
+A bundler can't follow imports whose names are made at run time. In a bundled app, pass the loader of
+`acp-web/ui/highlight`, which names the default themes and languages (they stay chunks of their own):
+
+```ts
+import { mountAcpChat } from "acp-web/ui";
+import { loadHighlights } from "acp-web/ui/highlight";
+
+mountAcpChat(el, { highlight: { load: loadHighlights } });
+// With another language:
+const load = (path: string) =>
+  path === "langs/toml" ? import("@pierre/highlights/langs/toml") : loadHighlights(path);
+mountAcpChat(el, { highlight: { langs: ["typescript", "toml"], load } });
+```
 
 **Diffs.** A tool call's ACP `diff` content shows as the list of changed files (operation, path,
-`from → to` for renames) and, when the agent sends a `patch`, a unified view per file: hunks,
+`old → new` for moves and copies) and, when the agent sends a `patch`, a unified view per file: hunks,
 added and removed lines, files folded when the patch is long, highlighted when `highlight` is on.
 The chat computes no diffs itself; patch text is only ever set as text. For a richer view, pass
 `renderDiff(diff, element)`, for example with [`@pierre/diffs`](https://diffs.com) (heavier: it
@@ -669,6 +700,7 @@ export function Chat() {
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
+| `acp-web/ui/highlight` | Browser | `loadHighlights`: loads `@pierre/highlights` in bundled apps, for `highlight: { load }` |
 | `acp-web/ui/ghost` | Browser | `createGhostText` (ghost text for any textarea), `byokGhostSource`, `builtinGhostSource`, `requestByokSuggestion`, `DEFAULT_GHOST_MODELS`; loaded by `acp-web/ui` only with its `ghost` option |
 | `acp-web/bridge` | Node.js 22+ / Bun | `startAcpBridge`, `parseMcpCliSpec`, `buildAgentEnv`, `claudeApiKeyWarning` (zero-dep RFC 6455 WebSocket ↔ stdio ACP bridge) |
 | `acp-web/stdio` | Node.js 22+ / Bun | `createStdioTransport` (spawns a local ACP agent and speaks ACP with it over stdio) |

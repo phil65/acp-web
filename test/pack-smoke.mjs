@@ -3,10 +3,12 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
+
+const { devDependencies } = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8"));
 
 const workDir = mkdtempSync(join(tmpdir(), "acp-web-pack-smoke-"));
 let tarballPath = "";
@@ -33,6 +35,7 @@ try {
         type: "module",
         dependencies: {
           "acp-web": `file:${tarballPath}`,
+          "@pierre/highlights": devDependencies["@pierre/highlights"],
         },
       },
       null,
@@ -156,6 +159,23 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
   );
   assert.ok(ghostChunk && ghostChunk !== "ui-entry.js", "acp-web/ui/ghost should be its own chunk");
   console.log(`PASS: ghost text is a lazy chunk (${ghostChunk})`);
+
+  // 4c. Code highlighting in a bundled app: what the loader names is in the bundle, in lazy chunks
+  writeFileSync(join(consumerDir, "highlight-entry.js"), `export { loadHighlights } from "acp-web/ui/highlight";\n`);
+  const bundled = join(workDir, "bundled"); // without a node_modules folder that could help out
+  execFileSync("bun", ["build", "highlight-entry.js", "--target=browser", "--splitting", `--outdir=${bundled}`], {
+    cwd: consumerDir,
+    stdio: "pipe",
+  });
+  assert.ok(readdirSync(bundled).length > 10, "each language should be a chunk of its own");
+  const { loadHighlights } = await import(pathToFileURL(join(bundled, "highlight-entry.js")).href);
+  const { createHighlighter } = await loadHighlights("core");
+  const { default: theme } = await loadHighlights("themes/pierre-dark");
+  const { default: language } = await loadHighlights("langs/typescript");
+  const highlighter = await createHighlighter({ langs: [language], themes: [theme] });
+  const { tokens } = highlighter.codeToTokens("const x = 1;", { lang: "ts", theme: theme.name });
+  assert.ok(tokens[0].length > 1, "code should be highlighted");
+  console.log("PASS: acp-web/ui/highlight works in a bundle");
 
   // 5. Runtime ESM check in Node
   writeFileSync(
