@@ -482,6 +482,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let unsubscribe: (() => void) | null = null;
   let opening: Promise<AcpSessionStore> | null = null;
   let generation = 0;
+  /** Counts the conversations ended on purpose; other resets (a new tool, settings) keep a message on its way. */
+  let conversation = 0;
   let snapshot: AcpSessionSnapshot | null = null;
   /** A message waiting for `prepare` / the first connect, shown until the store takes it. */
   let preparing: { text: string; images: string[]; resources: AcpUiResource[] } | null = null;
@@ -1111,6 +1113,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     emit("acp-connect", { snapshot });
   }
 
+  /** The user or the page ends the conversation: a message on its way is withdrawn. */
+  function endConversation(): void {
+    conversation += 1;
+    disposeStore();
+  }
+
   function disposeStore(): void {
     generation += 1;
     opening = null;
@@ -1711,7 +1719,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     picked: readonly PageResource[],
     boxes: typeof attachBoxes,
   ): Promise<boolean> {
-    let gen = generation;
+    const current = conversation;
     if (settingsOpen && ready()) {
       settingsOpen = false;
       syncSettingsForm();
@@ -1722,12 +1730,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       box.checked = false;
       try {
         const url = await attachment.capture();
-        if (destroyed || gen !== generation) return false;
+        if (current !== conversation) return false;
         if (!url || !dataUrlImage(url)) continue;
         images.push(url);
         imageNames.push(attachment.label);
       } catch {
-        if (destroyed || gen !== generation) return false;
+        if (current !== conversation) return false;
         // a failed capture just isn't attached
       }
     }
@@ -1737,7 +1745,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     } catch {
       context = null;
     }
-    if (destroyed || gen !== generation) return false;
+    if (current !== conversation) return false;
     const outgoing: OutgoingResource[] = [];
     let contextText: string | null = null;
     if (typeof context === "string") contextText = context || null;
@@ -1752,10 +1760,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     for (const r of picked) {
       try {
         const contents = await readPageResource(r);
-        if (destroyed || gen !== generation) return false;
+        if (current !== conversation) return false;
         outgoing.push({ uri: r.uri, name: r.name, source: "resource", contents });
       } catch (err) {
-        if (destroyed || gen !== generation) return false;
+        if (current !== conversation) return false;
         const reason = errorText(err);
         fallback(
           { ...r, source: "resource" },
@@ -1791,6 +1799,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (!store || resuming) preparing = shown;
     render();
     scrollToEnd();
+    let gen = generation;
     const pendingResume = resuming;
     if (pendingResume) {
       const resumedGen = await pendingResume;
@@ -2094,17 +2103,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   /** Fills in a page prompt and sends it (with `extra` text the user typed after it). */
   async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<boolean> {
-    const gen = generation;
+    const current = conversation;
     let content: ContentBlock[];
     try {
       content = await renderPagePrompt(prompt, args);
     } catch (err) {
-      if (destroyed || gen !== generation) return true;
+      if (current !== conversation) return true;
       localError = `Prompt /${prompt.name} failed: ${errorText(err)}`;
       render();
       return false;
     }
-    if (destroyed || gen !== generation) return true;
+    if (current !== conversation) return true;
     if (extra) content = [...content, { type: "text", text: extra }];
     emit("acp-prompt-run", { name: prompt.name, arguments: args, content });
     return sendContent(content);
@@ -2137,7 +2146,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   });
   newBtn.addEventListener("click", () => {
     const had = Boolean(store);
-    disposeStore();
+    endConversation();
     if (had || ready()) warmUp();
     input.focus();
   });
@@ -2287,11 +2296,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       await store?.cancel();
     },
     newSession() {
-      disposeStore();
+      endConversation();
     },
     async resume(sessionId, resumeOptions) {
       if (destroyed) return;
-      disposeStore();
+      endConversation();
       const gen = generation;
       const attempt = (async () => {
         const s = await ensureStore();
@@ -2405,7 +2414,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     },
     destroy() {
       if (destroyed) return;
-      disposeStore();
+      endConversation();
       destroyed = true;
       offHighlight?.();
       resized?.disconnect();

@@ -770,9 +770,7 @@ export class AcpClient {
     if (this.#disposed) {
       throw new AcpError(-32000, "AcpClient has been disposed");
     }
-    if (this.#closed) {
-      throw new AcpError(-32000, "ACP transport closed");
-    }
+    // Before `#closed`: a connection that failed to open says why.
     if (this.#transport.ready) {
       await this.#transport.ready;
     }

@@ -2181,6 +2181,8 @@ describe("prompts and resources", () => {
         send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
         if (commands)
           setTimeout(() => update({ sessionUpdate: "available_commands_update", availableCommands: commands }), 0);
+      } else if (msg.method === "session/resume") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "unknown session" } });
       } else if (msg.method === "session/prompt") {
         const prompt = (msg.params as { prompt: Record<string, unknown>[] }).prompt;
         prompts.push(prompt);
@@ -2211,6 +2213,105 @@ describe("prompts and resources", () => {
   };
   const key = (chat: { shadowRoot: ShadowRoot }, k: string, target: Element = composerInput(chat)) =>
     target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+
+  describe("a message on its way", () => {
+    const tool = { name: "t", description: "d", inputSchema: { type: "object" }, handler: () => "x" };
+    /** A chat whose `getContext` and whose /slow prompt wait for `release()`. */
+    function slowChat() {
+      let release!: () => void;
+      const released = new Promise<void>((r) => {
+        release = r;
+      });
+      const sent: string[] = [];
+      const chat = mountAcpChat(host(), {
+        storage: httpStorage(),
+        prompts: [{ name: "slow", template: () => released.then(() => "filled in") }],
+        getContext: () => released.then(() => "ctx"),
+        createTransport: () => {
+          const agent = promptAgent({});
+          const push = agent.prompts.push.bind(agent.prompts);
+          agent.prompts.push = (...p) => {
+            sent.push(...p.map((blocks) => blocks.map((b) => b.text).join("|")));
+            return push(...p);
+          };
+          return agent.transport;
+        },
+      });
+      return { chat, sent, release };
+    }
+
+    test("goes to the new store when a tool, a setting or fetch changes meanwhile", async () => {
+      const resets: ((chat: AcpChat) => void)[] = [
+        (chat) => void chat.addTool(tool),
+        (chat) => chat.updateSettings({ httpUrl: "https://other.example" }),
+        (chat) => chat.setFetch(undefined),
+      ];
+      for (const reset of resets) {
+        const { chat, sent, release } = slowChat();
+        await chat.connect();
+        const before = chat.store;
+        const sending = chat.send("hello");
+        reset(chat);
+        expect(chat.store).not.toBe(before);
+        release();
+        await sending;
+        expect(sent).toEqual(["hello|ctx"]);
+        chat.destroy();
+      }
+    });
+
+    test("typed or from a page prompt survives a new tool, and is not put back", async () => {
+      for (const [typed, expected] of [
+        ["hello", "hello|ctx"],
+        ["/slow", "filled in|ctx"],
+      ] as const) {
+        const { chat, sent, release } = slowChat();
+        await chat.connect();
+        type(chat, typed);
+        chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+        chat.addTool(tool);
+        release();
+        await until(() => sent.length > 0);
+        expect(sent).toEqual([expected]);
+        expect(composerInput(chat).value).toBe("");
+        chat.destroy();
+      }
+    });
+
+    test("goes to a new session when the resume() it waits for fails first", async () => {
+      const { chat, sent, release } = slowChat();
+      const resumed = chat.resume("stale");
+      const sending = chat.send("hello");
+      await expect(resumed).rejects.toThrow("unknown session");
+      release();
+      await sending;
+      expect(sent).toEqual(["hello|ctx"]);
+      chat.destroy();
+    });
+
+    test("is withdrawn when the conversation is ended", async () => {
+      const ends: ((chat: AcpChat) => unknown)[] = [
+        (chat) => chat.newSession(),
+        (chat) => chat.shadowRoot.querySelector<HTMLButtonElement>('[title="Start a new conversation"]')!.click(),
+        (chat) => chat.resume("stale").catch(() => {}),
+        (chat) => chat.destroy(),
+      ];
+      for (const end of ends) {
+        for (const text of ["hello", "/slow"]) {
+          const { chat, sent, release } = slowChat();
+          await chat.connect();
+          type(chat, text);
+          chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+          const ended = end(chat);
+          release();
+          await ended;
+          await new Promise((r) => setTimeout(r, 20));
+          expect(sent).toEqual([]);
+          chat.destroy();
+        }
+      }
+    });
+  });
 
   const review = {
     name: "review",

@@ -1188,6 +1188,13 @@ describe("agent process stdio", () => {
     expect(sent).toEqual([]);
   });
 
+  test("a request after the connection failed says why", async () => {
+    const client = new AcpClient(createStdioTransport({ command: "/no/such-agent" }));
+    await new Promise<void>((resolve) => client.onClose(() => resolve()));
+    await expect(client.initialize()).rejects.toThrow("ENOENT");
+    client.dispose();
+  });
+
   test("createWebSocketTransport does not cause an unhandled rejection when closed or failing before open", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
