@@ -127,8 +127,13 @@ export interface AcpChatOptions {
   storage?: SettingsStorage | null;
   /** Storage key of the settings. Default `"acp-web:chat:v1"`. */
   storageKey?: string;
-  /** App name sent to OpenRouter (`X-Title`). Default: the title. */
+  /** App name sent to OpenRouter (`X-OpenRouter-Title`). Default: the title. */
   appName?: string;
+  /**
+   * App URL sent to OpenRouter (`HTTP-Referer`), which tells apps apart by it. Default: the page's
+   * address without its query and hash (none for a page that isn't on `http(s)`).
+   */
+  appUrl?: string;
   /** `clientInfo` of the ACP connection. */
   clientInfo?: Implementation;
   /** More `createByokTransport` options (e.g. `maxSteps`, `temperature`). */
@@ -975,7 +980,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       apiKey: s.apiKey.trim() || "no-key",
       model: s.model.trim() || p?.defaultModel || "",
       baseUrl: p?.custom ? s.baseUrl.trim() : p?.baseUrl || s.baseUrl.trim(),
-      ...(p?.headers ? { headers: p.headers({ appName: options.appName ?? title }) } : {}),
+      ...(p?.headers ? { headers: p.headers({ appName: options.appName ?? title, appUrl: options.appUrl }) } : {}),
     };
   }
 

@@ -174,7 +174,7 @@ export interface ByokAcpAgentOptions {
    * - `"gemini"`: `"https://generativelanguage.googleapis.com/v1beta"`
    */
   baseUrl?: string;
-  /** Optional extra HTTP headers (e.g. OpenRouter `HTTP-Referer`, `X-Title`). */
+  /** Optional extra HTTP headers (e.g. OpenRouter `HTTP-Referer`, `X-OpenRouter-Title`). */
   headers?: Record<string, string>;
   /** Default system prompt applied to new sessions unless overridden in `session/new`. */
   systemPrompt?: string;

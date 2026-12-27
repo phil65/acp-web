@@ -50,7 +50,13 @@ export interface ProviderPreset {
   /** The user enters the base URL and model id. */
   custom?: boolean;
   /** Extra request headers (OpenRouter's app attribution). */
-  headers?: (ctx: { appName: string }) => Record<string, string>;
+  headers?: (ctx: { appName: string; appUrl?: string }) => Record<string, string>;
+}
+
+/** The page's address without its query and hash: they change, and can be private. */
+function pageUrl(): string | undefined {
+  if (typeof location !== "object" || !/^https?:$/.test(location.protocol)) return undefined;
+  return location.origin + location.pathname;
 }
 
 export const DEFAULT_PROVIDERS: ProviderPreset[] = [
@@ -67,9 +73,10 @@ export const DEFAULT_PROVIDERS: ProviderPreset[] = [
       { id: "~deepseek/deepseek-pro-latest", name: "DeepSeek Pro (latest)" },
     ],
     keyPlaceholder: "sk-or-v1-…",
-    headers: ({ appName }) => ({
-      ...(typeof location === "object" ? { "HTTP-Referer": location.href } : {}),
-      "X-Title": appName,
+    // https://openrouter.ai/docs/app-attribution: the URL is the app's identity there
+    headers: ({ appName, appUrl = pageUrl() }) => ({
+      ...(appUrl ? { "HTTP-Referer": appUrl } : {}),
+      "X-OpenRouter-Title": appName,
     }),
   },
   {

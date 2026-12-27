@@ -516,6 +516,7 @@ chat.open();
 | `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or your own code highlighting (returns escaped HTML) |
 | `renderDiff` | replace the view of a tool call's `diff` content |
 | `modes`, `providers`, `defaultSettings`, `storage`, `storageKey` | which connections and BYOK providers are offered, and where settings are kept |
+| `appName`, `appUrl` | what OpenRouter's activity page calls the app (default: the title and the page's address) |
 | `byokOptions`, `sessionMeta`, `clientInfo`, `prepare`, `createTransport`, `fetch` | connection details (e.g. `maxSteps`, Claude Code `_meta`, an async setup step) |
 | `onPermissionRequest` | answer permission requests yourself (default: a prompt in the chat) |
 | `emptyState`, `starterPrompts`, `placeholder`, `title`, `badge` | text |

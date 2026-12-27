@@ -299,6 +299,20 @@ describe("settings storage", () => {
     for (const p of ui.DEFAULT_PROVIDERS) if (!p.custom) expect(p.models!.map((m) => m.id)).toContain(p.defaultModel);
   });
 
+  test("OpenRouter gets the app's name and the page's address without its query and hash", () => {
+    const headers = ui.DEFAULT_PROVIDERS.find((p) => p.id === "openrouter")!.headers!;
+    history.replaceState(null, "", "/demo/?token=secret#part");
+    try {
+      expect(headers({ appName: "Demo" })).toEqual({
+        "HTTP-Referer": "https://demo.example/demo/",
+        "X-OpenRouter-Title": "Demo",
+      });
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+    expect(headers({ appName: "Demo", appUrl: "https://app.test" })["HTTP-Referer"]).toBe("https://app.test");
+  });
+
   test("a saved default that was retired is replaced, a picked model and an app's own preset are not", () => {
     const model = (saved: object, options = {}) => {
       const chat = mountAcpChat(host(), {
