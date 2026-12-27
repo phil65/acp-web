@@ -2,7 +2,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import type { AcpTransport, FetchLike, JsonRpcMessage, RequestPermissionRequest } from "../src/index.js";
-import type { AcpChat } from "../src/ui/index.js";
+import type { AcpChat, AcpChatOptions } from "../src/ui/index.js";
 
 // happy-dom replaces fetch, Response, WebSocket, …: keep Bun's for the mocked network.
 const NativeResponse = Response;
@@ -2181,7 +2181,7 @@ describe("prompts and resources", () => {
         send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
         if (commands)
           setTimeout(() => update({ sessionUpdate: "available_commands_update", availableCommands: commands }), 0);
-      } else if (msg.method === "session/resume") {
+      } else if (msg.method === "session/resume" && (msg.params as { sessionId: string }).sessionId !== "hanging") {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "unknown session" } });
       } else if (msg.method === "session/prompt") {
         const prompt = (msg.params as { prompt: Record<string, unknown>[] }).prompt;
@@ -2286,6 +2286,168 @@ describe("prompts and resources", () => {
       release();
       await sending;
       expect(sent).toEqual(["hello|ctx"]);
+      chat.destroy();
+    });
+
+    /** A chat whose first `prepare()` and first connection wait for `release()`, as asked for. */
+    function gatedChat(wait: "prepare" | "connect" | "nothing", options: AcpChatOptions = {}) {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const agents: ReturnType<typeof promptAgent>[] = [];
+      let prepares = 0;
+      const chat = mountAcpChat(host(), {
+        storage: httpStorage(),
+        prepare: () => (wait === "prepare" && prepares++ === 0 ? gate : undefined),
+        createTransport: () => {
+          const agent = promptAgent({ prompt: { embeddedContext: {} } });
+          agents.push(agent);
+          return wait === "connect" && agents.length === 1 ? { ...agent.transport, ready: gate } : agent.transport;
+        },
+        ...options,
+      });
+      const sent = () => agents.flatMap((a) => a.prompts.map((blocks) => blocks[0]!.text));
+      const submit = (text: string) => {
+        type(chat, text);
+        chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+      };
+      /** Nothing is left over in the UI of a message that is through. */
+      const expectIdle = () => {
+        expect(chat.shadowRoot.querySelector<HTMLElement>(".activity")!.hidden).toBe(true);
+        type(chat, "next");
+        expect(chat.shadowRoot.querySelector<HTMLButtonElement>("form.composer button[type=submit]")!.disabled).toBe(
+          false,
+        );
+      };
+      return { chat, agents, sent, submit, release, expectIdle };
+    }
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const resets: ((chat: AcpChat) => void)[] = [
+      (chat) => void chat.addTool(tool),
+      (chat) => chat.updateSettings({ httpUrl: "https://other.example" }),
+      (chat) => chat.setFetch(undefined),
+    ];
+
+    test("survives a reset during a running resume()", async () => {
+      for (const reset of resets) {
+        for (const first of ["send", "reset"]) {
+          const { chat, sent, expectIdle } = gatedChat("nothing");
+          const resumed = chat.resume("hanging").catch(() => "rejected");
+          await until(() => chat.store);
+          if (first === "send") {
+            void chat.send("hello");
+            await settle();
+            reset(chat);
+          } else {
+            reset(chat);
+            void chat.send("hello");
+          }
+          // A tool doesn't reset the store under a message that is shown already.
+          if (first === "send" && reset === resets[0]) chat.setFetch(undefined);
+          expect(await resumed).toBe("rejected");
+          await until(() => sent().length > 0);
+          await settle();
+          expect(sent()).toEqual(["hello"]);
+          expect(composerInput(chat).value).toBe("");
+          expectIdle();
+          chat.destroy();
+        }
+      }
+    });
+
+    test("does not wait for a resume() whose conversation is ended", async () => {
+      const { chat, sent, expectIdle } = gatedChat("nothing");
+      const resumed = chat.resume("hanging").catch(() => "rejected");
+      await until(() => chat.store);
+      chat.newSession();
+      await chat.send("hello");
+      expect(await resumed).toBe("rejected");
+      expect(sent()).toEqual(["hello"]);
+      expectIdle();
+      chat.destroy();
+    });
+
+    test("survives a reset during prepare() or while the store connects, and is sent once", async () => {
+      for (const wait of ["prepare", "connect"] as const) {
+        for (const reset of resets) {
+          for (const attach of [false, true]) {
+            for (const warm of [false, true]) {
+              const { chat, sent, release, expectIdle } = gatedChat(wait, {
+                resources: [{ uri: "page://notes", name: "notes", read: () => "text" }],
+              });
+              if (warm) void chat.connect().catch(() => {}); // the reset ends this one
+              if (attach) {
+                type(chat, "@notes");
+                key(chat, "Enter");
+              }
+              void chat.send("hello");
+              await settle();
+              expect(sent()).toEqual([]);
+              reset(chat);
+              release();
+              await until(() => sent().length > 0);
+              await settle();
+              expect(sent()).toEqual(["hello"]);
+              expect(composerInput(chat).value).toBe("");
+              expectIdle();
+              chat.destroy();
+            }
+          }
+        }
+      }
+    });
+
+    test("is withdrawn when the conversation is ended during prepare(), the connect or a resume()", async () => {
+      for (const wait of ["prepare", "connect", "nothing"] as const) {
+        const { chat, sent, release, expectIdle } = gatedChat(wait);
+        if (wait === "nothing") void chat.resume("hanging").catch(() => {});
+        void chat.send("hello");
+        await settle();
+        chat.newSession();
+        release();
+        await settle();
+        expect(sent()).toEqual([]);
+        expect(composerInput(chat).value).toBe("");
+        expectIdle();
+        chat.destroy();
+      }
+    });
+
+    test("that the agent has not answered yet keeps its session when a tool is added", async () => {
+      const [client, agent] = createMemoryTransportPair();
+      let prompted = false;
+      agent.onMessage((msg) => {
+        if (!("method" in msg) || !("id" in msg)) return;
+        if (msg.method === "session/prompt") prompted = true;
+        else {
+          const result =
+            msg.method === "initialize"
+              ? { protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities: { session: {} } }
+              : { sessionId: "s1" };
+          void agent.send({ jsonrpc: "2.0", id: msg.id, result });
+        }
+      });
+      const { chat } = gatedChat("nothing", { createTransport: () => client });
+      void chat.send("hello");
+      await until(() => prompted);
+      const before = chat.store;
+      chat.addTool(tool);
+      expect(chat.store).toBe(before);
+      chat.destroy();
+    });
+
+    test("goes back to the composer when the page resets every new connection", async () => {
+      const { chat, agents, sent, submit } = gatedChat("nothing");
+      chat.element.addEventListener("acp-connect", () => chat.setFetch(undefined));
+      submit("hello");
+      await until(() => composerInput(chat).value !== "");
+      const connections = agents.length;
+      await settle();
+      expect(agents.length).toBe(connections);
+      expect(sent()).toEqual([]);
+      expect(composerInput(chat).value).toBe("hello");
+      expect(chat.shadowRoot.querySelector(".error")!.textContent).toContain("reset");
       chat.destroy();
     });
 
