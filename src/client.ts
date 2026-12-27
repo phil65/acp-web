@@ -770,8 +770,17 @@ export class AcpClient {
     if (this.#disposed) {
       throw new AcpError(-32000, "AcpClient has been disposed");
     }
+    if (this.#closed) {
+      throw new AcpError(-32000, "ACP transport closed");
+    }
     if (this.#transport.ready) {
       await this.#transport.ready;
+    }
+    if (this.#disposed) {
+      throw new AcpError(-32000, "AcpClient has been disposed");
+    }
+    if (this.#closed) {
+      throw new AcpError(-32000, "ACP transport closed");
     }
     // Aborted while the transport was getting ready: never send it.
     if (signal?.aborted) {
@@ -798,10 +807,11 @@ export class AcpClient {
   }
 
   async notify(method: string, params?: unknown): Promise<void> {
-    if (this.#disposed) return;
+    if (this.#disposed || this.#closed) return;
     if (this.#transport.ready) {
       await this.#transport.ready;
     }
+    if (this.#disposed || this.#closed) return;
     await this.#transport.send({
       jsonrpc: "2.0",
       method,

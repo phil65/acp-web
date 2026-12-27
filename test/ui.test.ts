@@ -24,6 +24,7 @@ mock.module(fileURLToPath(highlightsCoreUrl), () => {
 
 const { AcpSessionStore, createMemoryTransportPair } = await import("../src/index.js");
 const ui = await import("../src/ui/index.js");
+const { createLazyHighlighter } = await import("../src/ui/highlight.js");
 const md = await import("../src/ui/markdown.js");
 const { loadHighlights } = await import("../src/ui/highlight-modules.js");
 const fmt = await import("../src/ui/format.js");
@@ -1679,6 +1680,120 @@ describe("mountAcpChat", () => {
     expect(custom.shadowRoot?.querySelector(".title-text")?.textContent).toBe("Demo");
     custom.remove();
   });
+
+  test("destroy() or newSession() during async send() or connect() does not leak a live store or send stale prompts", async () => {
+    const makeAgent = (onPrompt: (text: string) => void) => {
+      const [client, agent] = createMemoryTransportPair();
+      agent.onMessage((m) => {
+        if (!("id" in m) || !("method" in m)) return;
+        if (m.method === "initialize") {
+          void agent.send({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } },
+          });
+        } else if (m.method === "session/new") {
+          void agent.send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s1" } });
+        } else if (m.method === "session/prompt") {
+          const blocks = (m.params as { prompt?: { type: string; text?: string }[] })?.prompt ?? [];
+          onPrompt(blocks.map((b) => b.text ?? "").join("\n"));
+          void agent.send({ jsonrpc: "2.0", id: m.id, result: { messageId: "m1" } });
+          void agent.send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "s1",
+              update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+            },
+          });
+        }
+      });
+      return client;
+    };
+
+    // 1. destroy() while getContext() is pending must not create a transport/store or send the prompt.
+    let transportsCreated = 0;
+    const promptsSent: string[] = [];
+    let resolveCtx!: (v: string) => void;
+    const chat1 = mountAcpChat(host(), {
+      defaultSettings: { mode: "bridge" },
+      storage: null,
+      getContext: () =>
+        new Promise<string>((r) => {
+          resolveCtx = r;
+        }),
+      createTransport: () => {
+        transportsCreated++;
+        return makeAgent((t) => promptsSent.push(t));
+      },
+    });
+    const sendP1 = chat1.send("hello");
+    chat1.destroy();
+    resolveCtx("some context");
+    await sendP1;
+    expect(transportsCreated).toBe(0);
+    expect(promptsSent).toEqual([]);
+    expect(chat1.store).toBeNull();
+
+    // 2. connect() after destroy() must not create a store.
+    await chat1.connect();
+    expect(transportsCreated).toBe(0);
+    expect(chat1.store).toBeNull();
+
+    // 3. destroy() while connect() awaits resuming or prepare() must not leak a store.
+    let prepareEntered!: () => void;
+    const prepared = new Promise<void>((r) => {
+      prepareEntered = r;
+    });
+    let resolvePrepare!: () => void;
+    const chat2 = mountAcpChat(host(), {
+      defaultSettings: { mode: "bridge" },
+      storage: null,
+      prepare: () => {
+        prepareEntered();
+        return new Promise<void>((r) => {
+          resolvePrepare = r;
+        });
+      },
+      createTransport: () => {
+        transportsCreated++;
+        return makeAgent((t) => promptsSent.push(t));
+      },
+    });
+    const connectP = chat2.connect();
+    await prepared;
+    chat2.destroy();
+    resolvePrepare();
+    await connectP;
+    expect(transportsCreated).toBe(0);
+    expect(chat2.store).toBeNull();
+
+    // 4. newSession() while getContext() is pending must not send the old message into the new session.
+    let resolveCtx3!: (v: string) => void;
+    let firstCtx = true;
+    const chat3 = mountAcpChat(host(), {
+      defaultSettings: { mode: "bridge" },
+      storage: null,
+      getContext: () => {
+        if (firstCtx) {
+          firstCtx = false;
+          return new Promise<string>((r) => {
+            resolveCtx3 = r;
+          });
+        }
+        return "fresh";
+      },
+      createTransport: () => makeAgent((t) => promptsSent.push(t)),
+    });
+    const staleSend = chat3.send("from old session");
+    chat3.newSession();
+    resolveCtx3("stale context");
+    await staleSend;
+    expect(promptsSent).toEqual([]);
+    await chat3.send("from new session");
+    expect(promptsSent).toEqual(["from new session\nfresh"]);
+    chat3.destroy();
+  });
 });
 
 describe("code highlighting (@pierre/highlights, optional)", () => {
@@ -1749,6 +1864,50 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]![0])).toContain("acp-web/ui/highlight");
     warn.mockRestore();
+  });
+
+  test("concurrent loadLanguage() calls serialize rebuilds and a failing build does not poison later loads", async () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const hl = createLazyHighlighter({
+      langs: ["typescript", "json", "python"],
+      load: async (path) => {
+        if (path === "core") {
+          return {
+            async createHighlighter({ langs }: { langs: { name: string }[] }) {
+              const names = new Set(langs.map((l) => l.name));
+              if (names.has("python")) throw new Error("bad grammar");
+              // First build ([typescript]) finishes slower than a second ([typescript, json])
+              await sleep(names.size === 1 ? 40 : 5);
+              return {
+                codeToHtml(code: string, opts: { lang: string }) {
+                  if (!names.has(opts.lang)) throw new Error(`Unknown lang ${opts.lang}`);
+                  return new TextEncoder().encode(`<pre><code><span>${opts.lang}:${code}</span></code></pre>`);
+                },
+                codeToTokens() {
+                  return { tokens: [] };
+                },
+              };
+            },
+          };
+        }
+        if (path.startsWith("themes/")) return { default: { name: path } };
+        if (path === "langs/typescript") return { default: { name: "typescript" } };
+        if (path === "langs/json") {
+          await sleep(10);
+          return { default: { name: "json" } };
+        }
+        if (path === "langs/python") return { default: { name: "python" } };
+        throw new Error(`missing ${path}`);
+      },
+    });
+
+    hl.want("typescript");
+    hl.want("python"); // fails inside createHighlighter(); must not break json
+    hl.want("json");
+    await until(() => hl.want("typescript") && hl.want("json"));
+    expect(hl.html("const x = 1", "typescript")).toBe("<span>typescript:const x = 1</span>");
+    expect(hl.html("{}", "json")).toBe("<span>json:{}</span>");
+    expect(hl.want("python")).toBe(false);
   });
 
   test("the loader for bundled apps has the default themes and languages", async () => {

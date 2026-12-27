@@ -1521,9 +1521,6 @@ export class ByokAcpAgent {
       return this.#handleJsonCompletion(session.sessionId, data, messageId, thoughtId);
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
     let text = "";
     let finishReason: string | undefined;
     let usage: StepUsage | undefined;
@@ -1597,26 +1594,7 @@ export class ByokAcpAgent {
       }
     };
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nlIdx: number;
-        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nlIdx).trim();
-          buffer = buffer.slice(nlIdx + 1);
-          if (line.startsWith("data:")) {
-            processChunk(line.slice(5).trim());
-          }
-        }
-      }
-      if (buffer.trim().startsWith("data:")) {
-        processChunk(buffer.trim().slice(5).trim());
-      }
-    } finally {
-      reader.releaseLock();
-    }
+    await readSseData(response.body, processChunk);
 
     const toolCalls: OpenAiToolCall[] = Array.from(toolAcc.entries())
       .sort(([a], [b]) => a - b)
@@ -1737,9 +1715,6 @@ export class ByokAcpAgent {
       return this.#handleAnthropicJson(session.sessionId, data, messageId, thoughtId);
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
     let text = "";
     let finishReason: string | undefined;
     let input: ReturnType<typeof anthropicInput> = { inputTokens: 0 };
@@ -1813,26 +1788,7 @@ export class ByokAcpAgent {
       }
     };
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nlIdx: number;
-        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nlIdx).trim();
-          buffer = buffer.slice(nlIdx + 1);
-          if (line.startsWith("data:")) {
-            processEvent(line.slice(5).trim());
-          }
-        }
-      }
-      if (buffer.trim().startsWith("data:")) {
-        processEvent(buffer.trim().slice(5).trim());
-      }
-    } finally {
-      reader.releaseLock();
-    }
+    await readSseData(response.body, processEvent);
 
     const toolCalls: OpenAiToolCall[] = Array.from(toolAcc.entries())
       .sort(([a], [b]) => a - b)
@@ -2049,29 +2005,7 @@ export class ByokAcpAgent {
       consumeGeminiChunk(parsed);
     };
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nlIdx: number;
-        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nlIdx).trim();
-          buffer = buffer.slice(nlIdx + 1);
-          if (line.startsWith("data:")) {
-            processPayload(line.slice(5).trim());
-          }
-        }
-      }
-      if (buffer.trim().startsWith("data:")) {
-        processPayload(buffer.trim().slice(5).trim());
-      }
-    } finally {
-      reader.releaseLock();
-    }
+    await readSseData(response.body, processPayload);
 
     return { text, toolCalls, finishReason, usage };
   }
@@ -2306,6 +2240,37 @@ async function apiError(label: string, response: Response): Promise<Error> {
 function statusError(message: string, status: number, body: unknown): Error {
   const data = status === 402 || status === 403 ? openRouterQuotaError(body) : undefined;
   return Object.assign(new Error(message), data ? { code: QUOTA_EXCEEDED, data } : { code: -32000 - status });
+}
+
+/** Reads `data:` lines from an SSE response stream, cancelling the stream on early exit. */
+async function readSseData(body: ReadableStream<Uint8Array>, onData: (payload: string) => void): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finished = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nlIdx: number;
+      while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nlIdx).trim();
+        buffer = buffer.slice(nlIdx + 1);
+        if (line.startsWith("data:")) {
+          onData(line.slice(5).trim());
+        }
+      }
+    }
+    finished = true;
+    buffer += decoder.decode();
+    if (buffer.trim().startsWith("data:")) {
+      onData(buffer.trim().slice(5).trim());
+    }
+  } finally {
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 /**

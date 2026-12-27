@@ -1132,6 +1132,108 @@ describe("agent process stdio", () => {
     expect(stderr).toBe("ä");
   });
 
+  test("createStdioTransport: send() throws immediately after close()", async () => {
+    const transport = createStdioTransport({
+      command: process.execPath,
+      args: ["-e", "setTimeout(() => {}, 5000)"],
+    });
+    await transport.ready;
+    transport.close();
+    expect(() => transport.send({ jsonrpc: "2.0", id: 1, method: "initialize" })).toThrow(
+      "The agent process has closed",
+    );
+    await transport.exited;
+  });
+
+  test("AcpClient rejects requests and drops notifications when disposed or closed while awaiting transport.ready", async () => {
+    // 1. Disposed immediately after starting a request on an already-ready transport (microtask yield).
+    const stdio = createStdioTransport({
+      command: process.execPath,
+      args: ["-e", "setTimeout(() => {}, 5000)"],
+    });
+    await stdio.ready;
+    const client = new AcpClient(stdio);
+    const req = client.initialize();
+    client.dispose();
+    await expect(req).rejects.toThrow("AcpClient has been disposed");
+    await stdio.exited;
+
+    // 2. Transport closes while ready is pending: request rejects and notify never sends.
+    let resolveReady!: () => void;
+    let onCloseHandler: ((reason?: unknown) => void) | undefined;
+    const sent: JsonRpcMessage[] = [];
+    const transport: AcpTransport = {
+      ready: new Promise<void>((r) => {
+        resolveReady = r;
+      }),
+      send(msg) {
+        sent.push(msg);
+      },
+      onMessage() {
+        return () => {};
+      },
+      onClose(handler) {
+        onCloseHandler = handler;
+        return () => {};
+      },
+      close() {},
+    };
+    const c2 = new AcpClient(transport);
+    const p2 = c2.request("ping");
+    const n2 = c2.notify("note");
+    onCloseHandler?.("gone");
+    resolveReady();
+    await expect(p2).rejects.toThrow("ACP transport closed");
+    await n2;
+    expect(sent).toEqual([]);
+  });
+
+  test("createWebSocketTransport does not cause an unhandled rejection when closed or failing before open", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      class ClosingSocket {
+        readyState = 0;
+        #listeners = new Map<string, Set<(ev: { code?: number }) => void>>();
+        addEventListener(type: string, cb: (ev: { code?: number }) => void): void {
+          let set = this.#listeners.get(type);
+          if (!set) {
+            set = new Set();
+            this.#listeners.set(type, set);
+          }
+          set.add(cb);
+        }
+        send(): void {}
+        close(): void {
+          this.readyState = 3;
+          queueMicrotask(() => {
+            for (const cb of this.#listeners.get("close") ?? []) cb({ code: 0 });
+          });
+        }
+      }
+
+      // Disposing without awaiting ready must not trigger unhandledRejection.
+      const unawaited = new AcpClient(
+        createWebSocketTransport("ws://127.0.0.1:1", {
+          WebSocket: ClosingSocket as unknown as typeof WebSocket,
+        }),
+      );
+      unawaited.dispose();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+
+      // Callers that do await ready still observe the rejection.
+      const awaited = createWebSocketTransport("ws://127.0.0.1:1", {
+        WebSocket: ClosingSocket as unknown as typeof WebSocket,
+      });
+      awaited.close();
+      await expect(awaited.ready).rejects.toThrow("ACP WebSocket closed before open");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   test("the bridge keeps a character together that the agent wrote in two chunks", async () => {
     let stderr = "";
     let logged!: () => void;
@@ -3147,5 +3249,51 @@ describe("BYOK: embedded PDFs", () => {
     await client.prompt(sessionId, "Again");
     const file = '{"filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0="}';
     for (const body of bodies) expect(body).toContain(file);
+  });
+
+  test("ByokAcpAgent cancels the SSE response stream on early inline provider errors for all providers", async () => {
+    const cases: { provider: "openai" | "anthropic" | "gemini"; model: string; payload: string }[] = [
+      { provider: "openai", model: "gpt-4.1", payload: JSON.stringify({ error: { code: 500, message: "boom" } }) },
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        payload: JSON.stringify({ type: "error", error: { type: "api_error", message: "boom" } }),
+      },
+      {
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        payload: JSON.stringify({ error: { code: 500, message: "boom" } }),
+      },
+    ];
+
+    for (const { provider, model, payload } of cases) {
+      let streamCancelled = false;
+      const transport = createByokTransport({
+        provider,
+        apiKey: "test",
+        model,
+        discoverModels: false,
+        fetch: async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(`data: ${payload}\n\n`));
+            },
+            cancel() {
+              streamCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        },
+      });
+
+      using client = new AcpClient(transport);
+      await client.initialize();
+      const { sessionId } = await client.newSession();
+      await expect(client.prompt(sessionId, "hi")).rejects.toThrow("boom");
+      expect(streamCancelled).toBe(true);
+    }
   });
 });
