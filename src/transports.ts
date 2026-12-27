@@ -146,6 +146,8 @@ export function createWebSocketTransport(url: string, options: WebSocketTranspor
       }
     });
   });
+  // An unawaited `ready` must not crash the process if the socket closes or fails before opening.
+  ready.catch(() => {});
 
   function dispatchText(raw: string): void {
     const trimmed = raw.trim();

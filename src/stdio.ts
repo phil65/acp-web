@@ -65,6 +65,7 @@ export function createStdioTransport(options: StdioTransportOptions): StdioTrans
   const messageHandlers = new Set<(message: JsonRpcMessage) => void>();
   const closeHandlers = new Set<(reason?: unknown) => void>();
   let closed = false;
+  let closing = false;
   let closeReason: unknown;
   let buffer = "";
 
@@ -134,7 +135,7 @@ export function createStdioTransport(options: StdioTransportOptions): StdioTrans
     exited,
     ready,
     send(message: JsonRpcMessage) {
-      if (closed || !child.stdin || child.stdin.destroyed) {
+      if (closed || closing || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
         throw new Error("The agent process has closed");
       }
       child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -152,6 +153,7 @@ export function createStdioTransport(options: StdioTransportOptions): StdioTrans
       return () => closeHandlers.delete(handler);
     },
     close() {
+      closing = true;
       if (child.exitCode === null && !child.killed) {
         child.stdin?.end();
         child.kill("SIGTERM");

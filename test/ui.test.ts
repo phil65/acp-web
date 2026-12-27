@@ -2,7 +2,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import type { AcpTransport, FetchLike, JsonRpcMessage, RequestPermissionRequest } from "../src/index.js";
-import type { AcpChat } from "../src/ui/index.js";
+import type { AcpChat, AcpChatOptions } from "../src/ui/index.js";
 
 // happy-dom replaces fetch, Response, WebSocket, …: keep Bun's for the mocked network.
 const NativeResponse = Response;
@@ -24,6 +24,7 @@ mock.module(fileURLToPath(highlightsCoreUrl), () => {
 
 const { AcpSessionStore, createMemoryTransportPair } = await import("../src/index.js");
 const ui = await import("../src/ui/index.js");
+const { createLazyHighlighter } = await import("../src/ui/highlight.js");
 const md = await import("../src/ui/markdown.js");
 const { loadHighlights } = await import("../src/ui/highlight-modules.js");
 const fmt = await import("../src/ui/format.js");
@@ -1679,6 +1680,120 @@ describe("mountAcpChat", () => {
     expect(custom.shadowRoot?.querySelector(".title-text")?.textContent).toBe("Demo");
     custom.remove();
   });
+
+  test("destroy() or newSession() during async send() or connect() does not leak a live store or send stale prompts", async () => {
+    const makeAgent = (onPrompt: (text: string) => void) => {
+      const [client, agent] = createMemoryTransportPair();
+      agent.onMessage((m) => {
+        if (!("id" in m) || !("method" in m)) return;
+        if (m.method === "initialize") {
+          void agent.send({
+            jsonrpc: "2.0",
+            id: m.id,
+            result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } },
+          });
+        } else if (m.method === "session/new") {
+          void agent.send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s1" } });
+        } else if (m.method === "session/prompt") {
+          const blocks = (m.params as { prompt?: { type: string; text?: string }[] })?.prompt ?? [];
+          onPrompt(blocks.map((b) => b.text ?? "").join("\n"));
+          void agent.send({ jsonrpc: "2.0", id: m.id, result: { messageId: "m1" } });
+          void agent.send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "s1",
+              update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+            },
+          });
+        }
+      });
+      return client;
+    };
+
+    // 1. destroy() while getContext() is pending must not create a transport/store or send the prompt.
+    let transportsCreated = 0;
+    const promptsSent: string[] = [];
+    let resolveCtx!: (v: string) => void;
+    const chat1 = mountAcpChat(host(), {
+      defaultSettings: { mode: "bridge" },
+      storage: null,
+      getContext: () =>
+        new Promise<string>((r) => {
+          resolveCtx = r;
+        }),
+      createTransport: () => {
+        transportsCreated++;
+        return makeAgent((t) => promptsSent.push(t));
+      },
+    });
+    const sendP1 = chat1.send("hello");
+    chat1.destroy();
+    resolveCtx("some context");
+    await sendP1;
+    expect(transportsCreated).toBe(0);
+    expect(promptsSent).toEqual([]);
+    expect(chat1.store).toBeNull();
+
+    // 2. connect() after destroy() must not create a store.
+    await chat1.connect();
+    expect(transportsCreated).toBe(0);
+    expect(chat1.store).toBeNull();
+
+    // 3. destroy() while connect() awaits resuming or prepare() must not leak a store.
+    let prepareEntered!: () => void;
+    const prepared = new Promise<void>((r) => {
+      prepareEntered = r;
+    });
+    let resolvePrepare!: () => void;
+    const chat2 = mountAcpChat(host(), {
+      defaultSettings: { mode: "bridge" },
+      storage: null,
+      prepare: () => {
+        prepareEntered();
+        return new Promise<void>((r) => {
+          resolvePrepare = r;
+        });
+      },
+      createTransport: () => {
+        transportsCreated++;
+        return makeAgent((t) => promptsSent.push(t));
+      },
+    });
+    const connectP = chat2.connect();
+    await prepared;
+    chat2.destroy();
+    resolvePrepare();
+    await connectP;
+    expect(transportsCreated).toBe(0);
+    expect(chat2.store).toBeNull();
+
+    // 4. newSession() while getContext() is pending must not send the old message into the new session.
+    let resolveCtx3!: (v: string) => void;
+    let firstCtx = true;
+    const chat3 = mountAcpChat(host(), {
+      defaultSettings: { mode: "bridge" },
+      storage: null,
+      getContext: () => {
+        if (firstCtx) {
+          firstCtx = false;
+          return new Promise<string>((r) => {
+            resolveCtx3 = r;
+          });
+        }
+        return "fresh";
+      },
+      createTransport: () => makeAgent((t) => promptsSent.push(t)),
+    });
+    const staleSend = chat3.send("from old session");
+    chat3.newSession();
+    resolveCtx3("stale context");
+    await staleSend;
+    expect(promptsSent).toEqual([]);
+    await chat3.send("from new session");
+    expect(promptsSent).toEqual(["from new session\nfresh"]);
+    chat3.destroy();
+  });
 });
 
 describe("code highlighting (@pierre/highlights, optional)", () => {
@@ -1749,6 +1864,50 @@ describe("code highlighting (@pierre/highlights, optional)", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]![0])).toContain("acp-web/ui/highlight");
     warn.mockRestore();
+  });
+
+  test("concurrent loadLanguage() calls serialize rebuilds and a failing build does not poison later loads", async () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const hl = createLazyHighlighter({
+      langs: ["typescript", "json", "python"],
+      load: async (path) => {
+        if (path === "core") {
+          return {
+            async createHighlighter({ langs }: { langs: { name: string }[] }) {
+              const names = new Set(langs.map((l) => l.name));
+              if (names.has("python")) throw new Error("bad grammar");
+              // First build ([typescript]) finishes slower than a second ([typescript, json])
+              await sleep(names.size === 1 ? 40 : 5);
+              return {
+                codeToHtml(code: string, opts: { lang: string }) {
+                  if (!names.has(opts.lang)) throw new Error(`Unknown lang ${opts.lang}`);
+                  return new TextEncoder().encode(`<pre><code><span>${opts.lang}:${code}</span></code></pre>`);
+                },
+                codeToTokens() {
+                  return { tokens: [] };
+                },
+              };
+            },
+          };
+        }
+        if (path.startsWith("themes/")) return { default: { name: path } };
+        if (path === "langs/typescript") return { default: { name: "typescript" } };
+        if (path === "langs/json") {
+          await sleep(10);
+          return { default: { name: "json" } };
+        }
+        if (path === "langs/python") return { default: { name: "python" } };
+        throw new Error(`missing ${path}`);
+      },
+    });
+
+    hl.want("typescript");
+    hl.want("python"); // fails inside createHighlighter(); must not break json
+    hl.want("json");
+    await until(() => hl.want("typescript") && hl.want("json"));
+    expect(hl.html("const x = 1", "typescript")).toBe("<span>typescript:const x = 1</span>");
+    expect(hl.html("{}", "json")).toBe("<span>json:{}</span>");
+    expect(hl.want("python")).toBe(false);
   });
 
   test("the loader for bundled apps has the default themes and languages", async () => {
@@ -2022,6 +2181,8 @@ describe("prompts and resources", () => {
         send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } });
         if (commands)
           setTimeout(() => update({ sessionUpdate: "available_commands_update", availableCommands: commands }), 0);
+      } else if (msg.method === "session/resume" && (msg.params as { sessionId: string }).sessionId !== "hanging") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "unknown session" } });
       } else if (msg.method === "session/prompt") {
         const prompt = (msg.params as { prompt: Record<string, unknown>[] }).prompt;
         prompts.push(prompt);
@@ -2052,6 +2213,267 @@ describe("prompts and resources", () => {
   };
   const key = (chat: { shadowRoot: ShadowRoot }, k: string, target: Element = composerInput(chat)) =>
     target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+
+  describe("a message on its way", () => {
+    const tool = { name: "t", description: "d", inputSchema: { type: "object" }, handler: () => "x" };
+    /** A chat whose `getContext` and whose /slow prompt wait for `release()`. */
+    function slowChat() {
+      let release!: () => void;
+      const released = new Promise<void>((r) => {
+        release = r;
+      });
+      const sent: string[] = [];
+      const chat = mountAcpChat(host(), {
+        storage: httpStorage(),
+        prompts: [{ name: "slow", template: () => released.then(() => "filled in") }],
+        getContext: () => released.then(() => "ctx"),
+        createTransport: () => {
+          const agent = promptAgent({});
+          const push = agent.prompts.push.bind(agent.prompts);
+          agent.prompts.push = (...p) => {
+            sent.push(...p.map((blocks) => blocks.map((b) => b.text).join("|")));
+            return push(...p);
+          };
+          return agent.transport;
+        },
+      });
+      return { chat, sent, release };
+    }
+
+    test("goes to the new store when a tool, a setting or fetch changes meanwhile", async () => {
+      const resets: ((chat: AcpChat) => void)[] = [
+        (chat) => void chat.addTool(tool),
+        (chat) => chat.updateSettings({ httpUrl: "https://other.example" }),
+        (chat) => chat.setFetch(undefined),
+      ];
+      for (const reset of resets) {
+        const { chat, sent, release } = slowChat();
+        await chat.connect();
+        const before = chat.store;
+        const sending = chat.send("hello");
+        reset(chat);
+        expect(chat.store).not.toBe(before);
+        release();
+        await sending;
+        expect(sent).toEqual(["hello|ctx"]);
+        chat.destroy();
+      }
+    });
+
+    test("typed or from a page prompt survives a new tool, and is not put back", async () => {
+      for (const [typed, expected] of [
+        ["hello", "hello|ctx"],
+        ["/slow", "filled in|ctx"],
+      ] as const) {
+        const { chat, sent, release } = slowChat();
+        await chat.connect();
+        type(chat, typed);
+        chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+        chat.addTool(tool);
+        release();
+        await until(() => sent.length > 0);
+        expect(sent).toEqual([expected]);
+        expect(composerInput(chat).value).toBe("");
+        chat.destroy();
+      }
+    });
+
+    test("goes to a new session when the resume() it waits for fails first", async () => {
+      const { chat, sent, release } = slowChat();
+      const resumed = chat.resume("stale");
+      const sending = chat.send("hello");
+      await expect(resumed).rejects.toThrow("unknown session");
+      release();
+      await sending;
+      expect(sent).toEqual(["hello|ctx"]);
+      chat.destroy();
+    });
+
+    /** A chat whose first `prepare()` and first connection wait for `release()`, as asked for. */
+    function gatedChat(wait: "prepare" | "connect" | "nothing", options: AcpChatOptions = {}) {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const agents: ReturnType<typeof promptAgent>[] = [];
+      let prepares = 0;
+      const chat = mountAcpChat(host(), {
+        storage: httpStorage(),
+        prepare: () => (wait === "prepare" && prepares++ === 0 ? gate : undefined),
+        createTransport: () => {
+          const agent = promptAgent({ prompt: { embeddedContext: {} } });
+          agents.push(agent);
+          return wait === "connect" && agents.length === 1 ? { ...agent.transport, ready: gate } : agent.transport;
+        },
+        ...options,
+      });
+      const sent = () => agents.flatMap((a) => a.prompts.map((blocks) => blocks[0]!.text));
+      const submit = (text: string) => {
+        type(chat, text);
+        chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+      };
+      /** Nothing is left over in the UI of a message that is through. */
+      const expectIdle = () => {
+        expect(chat.shadowRoot.querySelector<HTMLElement>(".activity")!.hidden).toBe(true);
+        type(chat, "next");
+        expect(chat.shadowRoot.querySelector<HTMLButtonElement>("form.composer button[type=submit]")!.disabled).toBe(
+          false,
+        );
+      };
+      return { chat, agents, sent, submit, release, expectIdle };
+    }
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const resets: ((chat: AcpChat) => void)[] = [
+      (chat) => void chat.addTool(tool),
+      (chat) => chat.updateSettings({ httpUrl: "https://other.example" }),
+      (chat) => chat.setFetch(undefined),
+    ];
+
+    test("survives a reset during a running resume()", async () => {
+      for (const reset of resets) {
+        for (const first of ["send", "reset"]) {
+          const { chat, sent, expectIdle } = gatedChat("nothing");
+          const resumed = chat.resume("hanging").catch(() => "rejected");
+          await until(() => chat.store);
+          if (first === "send") {
+            void chat.send("hello");
+            await settle();
+            reset(chat);
+          } else {
+            reset(chat);
+            void chat.send("hello");
+          }
+          // A tool doesn't reset the store under a message that is shown already.
+          if (first === "send" && reset === resets[0]) chat.setFetch(undefined);
+          expect(await resumed).toBe("rejected");
+          await until(() => sent().length > 0);
+          await settle();
+          expect(sent()).toEqual(["hello"]);
+          expect(composerInput(chat).value).toBe("");
+          expectIdle();
+          chat.destroy();
+        }
+      }
+    });
+
+    test("does not wait for a resume() whose conversation is ended", async () => {
+      const { chat, sent, expectIdle } = gatedChat("nothing");
+      const resumed = chat.resume("hanging").catch(() => "rejected");
+      await until(() => chat.store);
+      chat.newSession();
+      await chat.send("hello");
+      expect(await resumed).toBe("rejected");
+      expect(sent()).toEqual(["hello"]);
+      expectIdle();
+      chat.destroy();
+    });
+
+    test("survives a reset during prepare() or while the store connects, and is sent once", async () => {
+      for (const wait of ["prepare", "connect"] as const) {
+        for (const reset of resets) {
+          for (const attach of [false, true]) {
+            for (const warm of [false, true]) {
+              const { chat, sent, release, expectIdle } = gatedChat(wait, {
+                resources: [{ uri: "page://notes", name: "notes", read: () => "text" }],
+              });
+              if (warm) void chat.connect().catch(() => {}); // the reset ends this one
+              if (attach) {
+                type(chat, "@notes");
+                key(chat, "Enter");
+              }
+              void chat.send("hello");
+              await settle();
+              expect(sent()).toEqual([]);
+              reset(chat);
+              release();
+              await until(() => sent().length > 0);
+              await settle();
+              expect(sent()).toEqual(["hello"]);
+              expect(composerInput(chat).value).toBe("");
+              expectIdle();
+              chat.destroy();
+            }
+          }
+        }
+      }
+    });
+
+    test("is withdrawn when the conversation is ended during prepare(), the connect or a resume()", async () => {
+      for (const wait of ["prepare", "connect", "nothing"] as const) {
+        const { chat, sent, release, expectIdle } = gatedChat(wait);
+        if (wait === "nothing") void chat.resume("hanging").catch(() => {});
+        void chat.send("hello");
+        await settle();
+        chat.newSession();
+        release();
+        await settle();
+        expect(sent()).toEqual([]);
+        expect(composerInput(chat).value).toBe("");
+        expectIdle();
+        chat.destroy();
+      }
+    });
+
+    test("that the agent has not answered yet keeps its session when a tool is added", async () => {
+      const [client, agent] = createMemoryTransportPair();
+      let prompted = false;
+      agent.onMessage((msg) => {
+        if (!("method" in msg) || !("id" in msg)) return;
+        if (msg.method === "session/prompt") prompted = true;
+        else {
+          const result =
+            msg.method === "initialize"
+              ? { protocolVersion: 2, info: { name: "mock", version: "1" }, capabilities: { session: {} } }
+              : { sessionId: "s1" };
+          void agent.send({ jsonrpc: "2.0", id: msg.id, result });
+        }
+      });
+      const { chat } = gatedChat("nothing", { createTransport: () => client });
+      void chat.send("hello");
+      await until(() => prompted);
+      const before = chat.store;
+      chat.addTool(tool);
+      expect(chat.store).toBe(before);
+      chat.destroy();
+    });
+
+    test("goes back to the composer when the page resets every new connection", async () => {
+      const { chat, agents, sent, submit } = gatedChat("nothing");
+      chat.element.addEventListener("acp-connect", () => chat.setFetch(undefined));
+      submit("hello");
+      await until(() => composerInput(chat).value !== "");
+      const connections = agents.length;
+      await settle();
+      expect(agents.length).toBe(connections);
+      expect(sent()).toEqual([]);
+      expect(composerInput(chat).value).toBe("hello");
+      expect(chat.shadowRoot.querySelector(".error")!.textContent).toContain("reset");
+      chat.destroy();
+    });
+
+    test("is withdrawn when the conversation is ended", async () => {
+      const ends: ((chat: AcpChat) => unknown)[] = [
+        (chat) => chat.newSession(),
+        (chat) => chat.shadowRoot.querySelector<HTMLButtonElement>('[title="Start a new conversation"]')!.click(),
+        (chat) => chat.resume("stale").catch(() => {}),
+        (chat) => chat.destroy(),
+      ];
+      for (const end of ends) {
+        for (const text of ["hello", "/slow"]) {
+          const { chat, sent, release } = slowChat();
+          await chat.connect();
+          type(chat, text);
+          chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+          const ended = end(chat);
+          release();
+          await ended;
+          await new Promise((r) => setTimeout(r, 20));
+          expect(sent).toEqual([]);
+          chat.destroy();
+        }
+      }
+    });
+  });
 
   const review = {
     name: "review",

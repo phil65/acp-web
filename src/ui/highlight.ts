@@ -137,6 +137,7 @@ export function createLazyHighlighter(options: HighlightOptions = {}): LazyHighl
   let highlighter: HighlighterInstance | null = null;
   let themeNames = { light: "", dark: "" };
   const languages: Language[] = [];
+  let rebuild: Promise<void> = Promise.resolve();
 
   const moduleDefault = <T>(m: unknown): T => ((m as { default?: T }).default ?? m) as T;
 
@@ -166,16 +167,25 @@ export function createLazyHighlighter(options: HighlightOptions = {}): LazyHighl
       const b = await loadBase();
       if (!b) return;
       const language = moduleDefault<Language>(await load(`langs/${id}`));
-      languages.push(language);
-      // A highlighter's languages are fixed: build a new one with all loaded so far.
-      highlighter = await b.core.createHighlighter({ langs: [...languages], themes: b.themes });
-      loaded.add(id);
-      for (const name of Object.keys(language.aliases ?? {})) {
-        aliases.set(name, id);
-        loaded.add(name);
-      }
-      for (const name of aliases.keys()) if (aliases.get(name) === id) loaded.add(name);
-      for (const listener of listeners) listener();
+      // A highlighter's languages are fixed: serialize rebuilds so an earlier build cannot
+      // overwrite a newer one, and only keep a language after createHighlighter() succeeds.
+      const step = rebuild.then(async () => {
+        const nextHighlighter = await b.core.createHighlighter({
+          langs: [...languages, language],
+          themes: b.themes,
+        });
+        languages.push(language);
+        highlighter = nextHighlighter;
+        loaded.add(id);
+        for (const name of Object.keys(language.aliases ?? {})) {
+          aliases.set(name, id);
+          loaded.add(name);
+        }
+        for (const name of aliases.keys()) if (aliases.get(name) === id) loaded.add(name);
+        for (const listener of listeners) listener();
+      });
+      rebuild = step.catch(() => {});
+      await step;
     })().catch(() => {
       // unavailable: code stays plain
     });

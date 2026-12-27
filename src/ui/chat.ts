@@ -363,6 +363,8 @@ function matchScore(query: string, ...fields: (string | null | undefined)[]): nu
   return fields.some((f) => f?.toLowerCase().includes(q)) ? 1 : -1;
 }
 
+/** How often a message moves on to a new store when the page resets the connection under it. */
+const MAX_RESETS = 5;
 /** Longer input and output of a tool call shows shortened at first. */
 const TOOL_TEXT_CHARS = 4000;
 
@@ -482,6 +484,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let unsubscribe: (() => void) | null = null;
   let opening: Promise<AcpSessionStore> | null = null;
   let generation = 0;
+  /** Counts the conversations ended on purpose; other resets (a new tool, settings) keep a message on its way. */
+  let conversation = 0;
   let snapshot: AcpSessionSnapshot | null = null;
   /** A message waiting for `prepare` / the first connect, shown until the store takes it. */
   let preparing: { text: string; images: string[]; resources: AcpUiResource[] } | null = null;
@@ -516,8 +520,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const announced = new Set<string>();
   /** A resumed session's past is being replayed: it is shown, but it doesn't happen again. */
   let replaying = false;
-  /** A `resume()` that has not settled: `true` when what waits for it can go on. */
-  let resuming: Promise<boolean> | null = null;
+  /** A `resume()` that has not settled, successful or not; `null` as well once the store was reset. */
+  let resuming: Promise<void> | null = null;
   let lastError: string | null = null;
   /** Ghost-text autocomplete (`ghost` option), once `acp-web/ui/ghost` has loaded. */
   let ghost: GhostChatText | null = null;
@@ -1026,6 +1030,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   }
 
   function ensureStore(): Promise<AcpSessionStore> {
+    if (destroyed) return Promise.reject(new ConnectionReset());
     if (store) return Promise.resolve(store);
     if (opening) return opening;
     const gen = generation;
@@ -1039,15 +1044,16 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
       const s = { ...settings };
       await options.prepare?.();
-      if (gen !== generation) throw new ConnectionReset();
+      if (destroyed || gen !== generation) throw new ConnectionReset();
       const servers = await resolveServers();
+      if (destroyed || gen !== generation) throw new ConnectionReset();
       // The page's server counts as tools only with tools: prompts and resources work here anyway.
       const toolServers = Object.keys(servers).filter((n) => servers[n] !== pageTools || pageTools.tools.size > 0);
       const cwd =
         s.mode === "bridge"
           ? await bridgeSessionCwd(s.bridgeUrl.trim() || defaultSettings().bridgeUrl, fetchImpl)
           : "/";
-      if (gen !== generation) throw new ConnectionReset();
+      if (destroyed || gen !== generation) throw new ConnectionReset();
       const prompt = resolveSystemPrompt();
       let inProcess = false;
       const meta = options.sessionMeta?.(s.mode);
@@ -1109,15 +1115,23 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     emit("acp-connect", { snapshot });
   }
 
+  /** The user or the page ends the conversation: a message on its way is withdrawn. */
+  function endConversation(): void {
+    conversation += 1;
+    preparing = null;
+    disposeStore();
+  }
+
+  /** Resets the connection; a message that is `preparing` stays and goes to the next store. */
   function disposeStore(): void {
     generation += 1;
     opening = null;
+    resuming = null;
     unsubscribe?.();
     unsubscribe = null;
     store?.dispose();
     store = null;
     snapshot = null;
-    preparing = null;
     localError = null;
     notices = [];
     resourceNotices = [];
@@ -1141,9 +1155,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     render();
   }
 
+  /** Whether the session has no message yet, so a new store can take its place. */
+  function isFresh(): boolean {
+    return Boolean(store) && !preparing && !snapshot?.messages.length && !snapshot?.pending.length;
+  }
+
   /** Connects in the background; failures show as the chat's error. */
   function warmUp(): void {
-    if (store || opening || !ready()) return;
+    if (destroyed || store || opening || !ready()) return;
     ensureStore()
       .then((s) => s.connect())
       .catch((err) => {
@@ -1709,6 +1728,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     picked: readonly PageResource[],
     boxes: typeof attachBoxes,
   ): Promise<boolean> {
+    const current = conversation;
     if (settingsOpen && ready()) {
       settingsOpen = false;
       syncSettingsForm();
@@ -1719,10 +1739,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       box.checked = false;
       try {
         const url = await attachment.capture();
+        if (current !== conversation) return false;
         if (!url || !dataUrlImage(url)) continue;
         images.push(url);
         imageNames.push(attachment.label);
       } catch {
+        if (current !== conversation) return false;
         // a failed capture just isn't attached
       }
     }
@@ -1732,6 +1754,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     } catch {
       context = null;
     }
+    if (current !== conversation) return false;
     const outgoing: OutgoingResource[] = [];
     let contextText: string | null = null;
     if (typeof context === "string") contextText = context || null;
@@ -1745,8 +1768,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     for (const r of picked) {
       try {
-        outgoing.push({ uri: r.uri, name: r.name, source: "resource", contents: await readPageResource(r) });
+        const contents = await readPageResource(r);
+        if (current !== conversation) return false;
+        outgoing.push({ uri: r.uri, name: r.name, source: "resource", contents });
       } catch (err) {
+        if (current !== conversation) return false;
         const reason = errorText(err);
         fallback(
           { ...r, source: "resource" },
@@ -1779,43 +1805,34 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       ],
       resources: outgoing.map((r) => ({ uri: r.uri, name: r.name })),
     };
-    if (!store || resuming) preparing = shown;
-    render();
-    scrollToEnd();
-    if (resuming) {
-      if (!(await resuming)) {
-        if (preparing === shown) preparing = null;
-        return false;
-      }
-      // Failing has cleared the chat; the message is still to be sent.
-      preparing = shown;
+    // Connected first: what the agent takes is only known then, and a store that is reset before
+    // (settings, fetch, a new tool) has not sent anything, so the message goes to the next one.
+    let s: AcpSessionStore | null = null;
+    for (let tries = 0; !s; tries++) {
+      if (resuming || !store?.isConnected) preparing = shown;
       render();
-    }
-    const gen = generation;
-    let s: AcpSessionStore;
-    try {
-      s = await ensureStore();
-    } catch (err) {
-      if (gen === generation && !(err instanceof ConnectionReset)) {
-        preparing = null;
-        localError = errorText(err);
+      scrollToEnd();
+      if (resuming) await resuming;
+      if (current !== conversation) return false;
+      const attempt = generation;
+      let error: unknown;
+      try {
+        const next = await ensureStore();
+        await next.connect();
+        if (attempt === generation) s = next;
+      } catch (err) {
+        error = err;
+      }
+      if (current !== conversation) return false;
+      if (!s && (attempt === generation || tries === MAX_RESETS)) {
+        if (preparing === shown) preparing = null;
+        if (attempt !== generation) localError = "The connection was reset each time before the message was sent.";
+        else if (!store) localError = errorText(error); // else the store shows it
         render();
         return true;
       }
-      return false;
     }
-    if (outgoing.length > 0 || shown.images.length > 0) {
-      // Whether the agent takes images and embedded resources is only known then: connect first.
-      try {
-        await s.connect();
-      } catch {
-        // the store shows the error
-        if (gen === generation && preparing === shown) preparing = null;
-        render();
-        return gen === generation;
-      }
-      if (gen !== generation || s !== store) return false;
-    }
+    const gen = generation;
     const caps = s.getSnapshot().agentCapabilities;
     const takesImages = Boolean(caps?.session?.prompt?.image);
     if (!takesImages) {
@@ -2082,14 +2099,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   /** Fills in a page prompt and sends it (with `extra` text the user typed after it). */
   async function runPrompt(prompt: PagePrompt, args: Record<string, string>, extra = ""): Promise<boolean> {
+    const current = conversation;
     let content: ContentBlock[];
     try {
       content = await renderPagePrompt(prompt, args);
     } catch (err) {
+      if (current !== conversation) return true;
       localError = `Prompt /${prompt.name} failed: ${errorText(err)}`;
       render();
       return false;
     }
+    if (current !== conversation) return true;
     if (extra) content = [...content, { type: "text", text: extra }];
     emit("acp-prompt-run", { name: prompt.name, arguments: args, content });
     return sendContent(content);
@@ -2122,7 +2142,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   });
   newBtn.addEventListener("click", () => {
     const had = Boolean(store);
-    disposeStore();
+    endConversation();
     if (had || ready()) warmUp();
     input.focus();
   });
@@ -2272,18 +2292,18 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       await store?.cancel();
     },
     newSession() {
-      disposeStore();
+      endConversation();
     },
     async resume(sessionId, resumeOptions) {
       if (destroyed) return;
-      disposeStore();
+      endConversation();
       const gen = generation;
       const attempt = (async () => {
         const s = await ensureStore();
-        if (gen !== generation) throw new ConnectionReset();
+        if (destroyed || gen !== generation) throw new ConnectionReset();
         replaying = true;
         await s.resume(sessionId, { replayFrom: { type: "start" }, ...resumeOptions });
-        if (gen !== generation) throw new ConnectionReset();
+        if (destroyed || gen !== generation) throw new ConnectionReset();
         render();
         replaying = false; // in the same step: an update in between would not be drawn
       })().finally(() => {
@@ -2291,11 +2311,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       });
       // A message sent meanwhile waits: it goes to this session or, when that fails, to a new one.
       const settled = attempt.then(
-        () => true,
+        () => {},
         () => {
-          if (gen !== generation) return false;
-          disposeStore();
-          return true;
+          if (gen === generation) disposeStore();
         },
       );
       resuming = settled;
@@ -2305,8 +2323,18 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       await attempt;
     },
     async connect() {
+      if (destroyed) return;
       await resuming;
-      const s = await ensureStore();
+      if (destroyed) return;
+      const gen = generation;
+      let s: AcpSessionStore;
+      try {
+        s = await ensureStore();
+      } catch (err) {
+        if (err instanceof ConnectionReset) return;
+        throw err;
+      }
+      if (destroyed || gen !== generation || s !== store) return;
       await s.connect();
     },
     open() {
@@ -2333,7 +2361,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     addTool(tool) {
       pageTools.tools.set(tool.name, tool);
       // A session that hasn't started talking yet picks the tool up at once.
-      if (store && (snapshot?.messages.length ?? 0) === 0 && !preparing) disposeStore();
+      if (isFresh()) disposeStore();
       return () => {
         if (pageTools.tools.get(tool.name) === tool) pageTools.tools.delete(tool.name);
       };
@@ -2341,7 +2369,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     addPrompt(prompt) {
       pageTools.prompts.set(prompt.name, prompt);
       // The page's MCP server answers from the live lists; a fresh session without it gets it.
-      if (store && !pageServed && (snapshot?.messages.length ?? 0) === 0 && !preparing) disposeStore();
+      if (!pageServed && isFresh()) disposeStore();
       if (menu) updateMenu();
       return () => {
         if (pageTools.prompts.get(prompt.name) !== prompt) return;
@@ -2352,7 +2380,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     },
     addResource(resource) {
       pageTools.resources.set(resource.uri, resource);
-      if (store && !pageServed && (snapshot?.messages.length ?? 0) === 0 && !preparing) disposeStore();
+      if (!pageServed && isFresh()) disposeStore();
       if (menu) updateMenu();
       return () => {
         if (pageTools.resources.get(resource.uri) !== resource) return;
@@ -2380,7 +2408,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     },
     destroy() {
       if (destroyed) return;
-      disposeStore();
+      endConversation();
       destroyed = true;
       offHighlight?.();
       resized?.disconnect();
