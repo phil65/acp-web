@@ -47,6 +47,8 @@ type InFlightRequest =
 interface SessionState {
   configOptions: JsonRecord[];
   activePromptId: RequestId | null;
+  /** The client has cancelled the running turn. */
+  isCancelled: boolean;
   turnSeq: number;
   /** Counts the messages of an agent that sends no message ids; see `speaker`. */
   messageSeq: number;
@@ -161,18 +163,18 @@ function normalizePromptCapabilities(raw: unknown): JsonRecord | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function normalizeMcpCapabilities(raw: unknown): JsonRecord | undefined {
-  if (!isRecord(raw)) return undefined;
-  const stdio = toCapabilityMarker(raw.stdio);
+function normalizeMcpCapabilities(value: unknown): JsonRecord {
+  const raw = isRecord(value) ? value : {};
+  // Every v1 agent has to take stdio servers, so v1 has no capability for them.
+  const stdio = toCapabilityMarker(raw.stdio) ?? {};
   const http = toCapabilityMarker(raw.http);
   const acp = toCapabilityMarker(raw.acp);
-  const out: JsonRecord = {
-    ...(stdio ? { stdio } : {}),
+  return {
+    stdio,
     ...(http ? { http } : {}),
     ...(acp ? { acp } : {}),
     ...(isRecord(raw._meta) ? { _meta: raw._meta } : {}),
   };
-  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function normalizeInitializeResult(result: JsonRecord, antigravitySystemPrompt: boolean): JsonRecord {
@@ -197,7 +199,7 @@ function normalizeInitializeResult(result: JsonRecord, antigravitySystemPrompt: 
 
   const session: JsonRecord = {
     ...(promptCaps ? { prompt: promptCaps } : {}),
-    ...(mcpCaps ? { mcp: mcpCaps } : {}),
+    mcp: mcpCaps,
     ...(isRecord(sessionCaps.fork) ? { fork: sessionCaps.fork } : {}),
     ...(isRecord(sessionCaps.delete) ? { delete: sessionCaps.delete } : {}),
     ...(isRecord(sessionCaps.archive) ? { archive: sessionCaps.archive } : {}),
@@ -228,11 +230,19 @@ function normalizeInitializeResult(result: JsonRecord, antigravitySystemPrompt: 
           typeof method.methodId === "string" ? method.methodId : typeof method.id === "string" ? method.id : "default";
         const name = typeof method.name === "string" && method.name ? method.name : methodId;
         const type = method.type === "terminal" ? "terminal" : "agent";
+        // What a terminal login adds to the agent's command. v1 has `env` as an object.
+        const args = type === "terminal" && Array.isArray(method.args) ? method.args : undefined;
+        const env =
+          type === "terminal" && isRecord(method.env)
+            ? Object.entries(method.env).map(([name, value]) => ({ name, value }))
+            : undefined;
         return {
           type,
           methodId,
           name,
           ...(typeof method.description === "string" ? { description: method.description } : {}),
+          ...(args ? { args } : {}),
+          ...(env ? { env } : {}),
           ...(isRecord(method._meta) ? { _meta: method._meta } : {}),
         };
       })
@@ -254,13 +264,7 @@ function normalizeSelectOptions(options: unknown): JsonRecord[] | null {
     if (!isRecord(entry)) continue;
     if (Array.isArray(entry.options)) {
       const groupId =
-        typeof entry.groupId === "string"
-          ? entry.groupId
-          : typeof entry.id === "string"
-            ? entry.id
-            : typeof entry.name === "string"
-              ? entry.name
-              : "group";
+        [entry.group, entry.groupId, entry.id, entry.name].find((id) => typeof id === "string") ?? "group";
       const subOptions = entry.options
         .filter(isRecord)
         .filter((o) => typeof o.value === "string" && typeof o.name === "string")
@@ -398,6 +402,11 @@ function normalizeAvailableCommands(raw: unknown): JsonRecord[] | undefined {
         ...(input ? { input } : {}),
       };
     });
+}
+
+/** A tool call without its `null` fields: in v1 they change nothing, in v2 they clear the field. */
+function withoutNulls(call: JsonRecord): JsonRecord {
+  return Object.fromEntries(Object.entries(call).filter(([, value]) => value !== null));
 }
 
 function normalizeToolCallContent(content: unknown): unknown {
@@ -623,13 +632,13 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
   const listeners = new Set<(message: JsonRpcMessage) => void>();
   const outQueue: JsonRpcMessage[] = [];
   let flushing = false;
-  /** The agent's permission requests the client has not answered, and their sessions. */
-  const openPermissions = new Map<RequestId, unknown>();
+  /** The agent's permission requests and elicitations the client has not answered, and their sessions. */
+  const openQuestions = new Map<RequestId, unknown>();
 
   const getSession = (sessionId: string): SessionState => {
     let state = sessions.get(sessionId);
     if (!state) {
-      state = { configOptions: [], activePromptId: null, turnSeq: 0, messageSeq: 0, speaker: null };
+      state = { configOptions: [], activePromptId: null, isCancelled: false, turnSeq: 0, messageSeq: 0, speaker: null };
       sessions.set(sessionId, state);
     }
     return state;
@@ -647,6 +656,20 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           for (const cb of listeners) cb(next);
         }
       });
+    }
+  };
+
+  const questionsOf = (sessionId: unknown) =>
+    [...openQuestions].filter(([, session]) => session === sessionId).map(([requestId]) => requestId);
+
+  /**
+   * Withdraws what the agent has asked and is still open, as a v2 agent does by itself. The client then
+   * answers `cancelled`, which a v1 agent may wait for.
+   */
+  const withdrawQuestions = (requestIds: RequestId[]) => {
+    for (const requestId of requestIds) {
+      if (!openQuestions.delete(requestId)) continue;
+      enqueueToClient({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
     }
   };
 
@@ -716,8 +739,10 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       if (req.kind === "prompt") {
         const session = getSession(req.sessionId);
         if (session.activePromptId === msg.id) session.activePromptId = null;
+        withdrawQuestions(questionsOf(req.sessionId));
 
-        if (isRecord(msg.error)) {
+        // Some agents end a cancelled turn with an error.
+        if (isRecord(msg.error) && !session.isCancelled) {
           const code = typeof msg.error.code === "number" ? msg.error.code : -32603;
           const rawMessage = typeof msg.error.message === "string" ? msg.error.message : "Agent error";
           enqueueToClient({
@@ -741,7 +766,12 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         }
 
         const result = isRecord(msg.result) ? msg.result : {};
-        const stopReason = typeof result.stopReason === "string" ? result.stopReason : "end_turn";
+        const stopReason =
+          typeof result.stopReason === "string"
+            ? result.stopReason
+            : msg.error !== undefined
+              ? "cancelled"
+              : "end_turn";
         const usage = normalizeUsage(result.usage);
         enqueueToClient({
           jsonrpc: "2.0",
@@ -889,15 +919,16 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
         if (kind === "tool_call" || kind === "tool_call_update") {
           if (kind === "tool_call") session.speaker = null;
+          const call = withoutNulls(update);
           enqueueToClient({
             jsonrpc: "2.0",
             method: "session/update",
             params: {
               ...msg.params,
               update: (kind === "tool_call" ? startsToolCall : Object)({
-                ...update,
+                ...call,
                 sessionUpdate: "tool_call_update",
-                ...(update.content !== undefined ? { content: normalizeToolCallContent(update.content) } : {}),
+                ...(call.content !== undefined ? { content: normalizeToolCallContent(call.content) } : {}),
               }),
             },
           });
@@ -985,9 +1016,23 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
 
     // JSON-RPC request from agent -> client
     if (hasId && hasMethod) {
-      if (msg.method === "session/request_permission" && isRecord(msg.params)) {
+      const isPermission = msg.method === "session/request_permission";
+      if ((isPermission || msg.method === "elicitation/create") && isRecord(msg.params)) {
+        const { sessionId } = msg.params;
+        const session = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
+        if (session?.isCancelled && session.activePromptId !== null) {
+          // Asked before the agent has heard of the cancel: nobody needs to see it any more.
+          const result = isPermission ? { outcome: { outcome: "cancelled" } } : { action: "cancel" };
+          Promise.resolve(inner.send({ jsonrpc: "2.0", id: msg.id!, result } as unknown as JsonRpcMessage)).catch(
+            () => {},
+          );
+          return;
+        }
+        openQuestions.set(msg.id!, sessionId);
+      }
+      if (isPermission && isRecord(msg.params)) {
         const params = msg.params;
-        const toolCall = isRecord(params.toolCall) ? params.toolCall : null;
+        const toolCall = isRecord(params.toolCall) ? withoutNulls(params.toolCall) : null;
         const title =
           typeof params.title === "string" && params.title
             ? params.title
@@ -1005,7 +1050,6 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
                 },
               }
             : undefined);
-        openPermissions.set(msg.id!, params.sessionId);
         enqueueToClient({
           jsonrpc: "2.0",
           id: msg.id,
@@ -1060,20 +1104,25 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       }
 
       // mode === "v1"
-      if (hasId && !method) openPermissions.delete(msg.id!);
+      if (hasId && !method) openQuestions.delete(msg.id!);
       if (method === "session/cancel" && !hasId) {
-        // A v2 agent withdraws what the cancelled work asked for. In v1 the client has to answer
-        // those requests with `cancelled` by itself, and the agent may wait for that.
         const sessionId = isRecord(msg.params) ? msg.params.sessionId : undefined;
+        const session = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
+        if (session && session.activePromptId !== null) session.isCancelled = true;
+        // Not those of the next turn, which can have begun before this is sent.
+        const questions = questionsOf(sessionId);
         await inner.send(rawMessage);
-        for (const [requestId, session] of openPermissions) {
-          if (session !== sessionId) continue;
-          enqueueToClient({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
-        }
+        withdrawQuestions(questions);
         return;
       }
       if (hasId && method) {
         const params = isRecord(msg.params) ? msg.params : {};
+
+        if (method === "auth/login" || method === "auth/logout") {
+          const v1Method = method === "auth/login" ? "authenticate" : "logout";
+          await inner.send({ ...msg, method: v1Method } as unknown as JsonRpcMessage);
+          return;
+        }
 
         if (method === "session/new") {
           inFlight.set(msg.id!, { kind: "session_new" });
@@ -1212,6 +1261,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
           const turnSeq = ++promptSeq;
           session.turnSeq = turnSeq;
           session.activePromptId = msg.id!;
+          session.isCancelled = false;
           inFlight.set(msg.id!, { kind: "prompt", sessionId, turnSeq });
           // Enqueue ack + running before forwarding so a fast/synchronous v1
           // response can never emit `idle` ahead of `running`.

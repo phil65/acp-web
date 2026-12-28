@@ -205,6 +205,9 @@ export interface AuthMethod {
   methodId: string;
   name: string;
   description?: string | null;
+  /** `terminal`: what to add to the agent's command and its environment to log in. */
+  args?: string[] | null;
+  env?: { name: string; value: string }[] | null;
   _meta?: Meta | null;
 }
 
