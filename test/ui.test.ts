@@ -3002,3 +3002,99 @@ describe("prompts and resources", () => {
     chat.destroy();
   });
 });
+
+describe("the agent's notices and compactions", () => {
+  /** An agent that sends `updates` on a prompt and then is idle. */
+  function agentWith(updates: object[]): () => AcpTransport {
+    return () => {
+      const [client, side] = createMemoryTransportPair();
+      const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+      side.onMessage((raw) => {
+        const { id, method } = raw as unknown as { id: number; method: string };
+        if (method === "initialize")
+          send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: {} } });
+        if (method === "session/new") send({ id, result: { sessionId: "s" } });
+        if (method !== "session/prompt") return;
+        send({ id, result: { messageId: `u${id}` } });
+        const idle = { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" };
+        for (const update of [...updates, idle]) send({ method: "session/update", params: { sessionId: "s", update } });
+      });
+      return client;
+    };
+  }
+  const mount = (updates: object[]) =>
+    mountAcpChat(host(), {
+      createTransport: agentWith(updates),
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+    });
+  const ask = (chat: AcpChat) => {
+    composerInput(chat).value = "hi";
+    chat.shadowRoot.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+  };
+  const say = (messageId: string, text: string) => ({
+    sessionUpdate: "agent_message_chunk",
+    messageId,
+    content: { type: "text", text },
+  });
+
+  test("a notice shows with its severity and goes with a click", async () => {
+    const chat = mount([
+      { sessionUpdate: "notice", severity: "warning", title: "Stop says: lint failed", description: "2 problems" },
+      { sessionUpdate: "notice", severity: "error", title: "MCP server unavailable" },
+      { sessionUpdate: "notice", severity: "warning", title: "Stop says: lint failed", description: "2 problems" },
+      say("m1", "Done."),
+    ]);
+    ask(chat);
+    const shown = () => Array.from(chat.shadowRoot.querySelectorAll<HTMLElement>(".agent-notice"));
+    await until(() => shown().length === 2 && shown()[0]!.textContent!.includes("2×"));
+    expect(shown().map((el) => [el.dataset.severity, el.getAttribute("role")])).toEqual([
+      ["warning", "status"],
+      ["error", "alert"],
+    ]);
+    expect(shown()[0]!.querySelector("strong")!.textContent).toBe("Stop says: lint failed (2×)");
+    expect(shown()[0]!.textContent).toContain("2 problems");
+    // The answer has none of it.
+    expect(chat.shadowRoot.querySelector(".msg-assistant .md")!.textContent!.trim()).toBe("Done.");
+    shown()[0]!.querySelector<HTMLButtonElement>(".notice-close")!.click();
+    await until(() => shown().length === 1);
+    expect(shown()[0]!.textContent).toContain("MCP server unavailable");
+    chat.destroy();
+  });
+
+  test("a compaction is a line between the messages, with its summary to open", async () => {
+    const compaction = (extra: object) => ({ sessionUpdate: "compaction_update", compactionId: "c1", ...extra });
+    const chat = mount([
+      say("m1", "Before."),
+      compaction({ status: "in_progress" }),
+      { sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: { type: "text", text: "**Kept:** " } },
+      compaction({ status: "completed" }),
+      { sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: { type: "text", text: "the plan." } },
+      say("m2", "After."),
+      compaction({ compactionId: "c2", status: "failed", error: "No room" }),
+    ]);
+    ask(chat);
+    const rows = () =>
+      Array.from(chat.shadowRoot.querySelectorAll<HTMLElement>(".msg-list > *")).map((el) =>
+        el.classList.contains("compaction")
+          ? `[${el.dataset.status}] ${(el.querySelector("details:not([hidden]) summary") ?? el.querySelector(".compaction-label"))!.textContent}`
+          : (el.querySelector(".md")?.textContent || el.textContent)!.trim(),
+      );
+    await until(() => rows().length === 5 && rows()[3] === "After.");
+    expect(rows()).toEqual([
+      "hi",
+      "Before.",
+      "[completed] Conversation compacted",
+      "After.",
+      "[failed] Compacting failed: No room",
+    ]);
+    const first = chat.shadowRoot.querySelector<HTMLElement>(".compaction")!;
+    await until(() => first.querySelector(".md strong"));
+    expect(first.querySelector(".md")!.textContent!.trim()).toBe("Kept: the plan.");
+    // Without a summary there is nothing to open.
+    const failed = chat.shadowRoot.querySelectorAll<HTMLElement>(".compaction")[1]!;
+    expect(failed.querySelector("details")!.hidden).toBe(true);
+    chat.destroy();
+  });
+});

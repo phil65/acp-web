@@ -1039,10 +1039,57 @@ export type SessionUpdate =
     }
   | UsageUpdate
   | TokenUsageUpdate
+  | NoticeUpdate
+  | CompactionUpdate
+  | CompactionSummaryChunk
   | {
       sessionUpdate: "replay_complete";
       _meta?: Meta | null;
     };
+
+/** How much a notice matters. Unknown values are shown as a plain notice. */
+export type NoticeSeverity = "info" | "warning" | "error" | string;
+
+/**
+ * Something the user should see that is not part of the conversation (ACP "Session Notices"): an
+ * integration that is not there, a fallback, what a hook says. It has no id and no end; whether it
+ * stays or can be closed is the client's choice. Not replayed.
+ */
+export interface NoticeUpdate {
+  sessionUpdate: "notice";
+  severity: NoticeSeverity;
+  /** Plain text that can stand alone. */
+  title: string;
+  /** Plain text with more detail. */
+  description?: string | null;
+  _meta?: Meta | null;
+}
+
+/** Unknown values are shown as they are, without a meaning. */
+export type CompactionStatus = "in_progress" | "completed" | "failed" | "cancelled" | string;
+
+/**
+ * The agent compacts its context (ACP "Session Compaction"). The first update with an id makes an
+ * entry at that place of the conversation; later ones and `compaction_summary_chunk`s change it.
+ * A patch: a field left out stays, `null` clears it (`status`: back to `"in_progress"`).
+ */
+export interface CompactionUpdate {
+  sessionUpdate: "compaction_update";
+  compactionId: string;
+  status?: CompactionStatus | null;
+  /** What was kept, for the user to read; replaces what came before, chunks included. */
+  summary?: ContentBlock[] | null;
+  error?: string | null;
+  _meta?: Meta | null;
+}
+
+/** One more block of a compaction's summary. */
+export interface CompactionSummaryChunk {
+  sessionUpdate: "compaction_summary_chunk";
+  compactionId: string;
+  content: ContentBlock;
+  _meta?: Meta | null;
+}
 
 export interface SessionUpdateNotification {
   sessionId: string;

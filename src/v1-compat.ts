@@ -62,6 +62,8 @@ const HISTORY_UPDATES: ReadonlySet<unknown> = new Set([
   "tool_call",
   "tool_call_update",
   "plan",
+  "compaction_update",
+  "compaction_summary_chunk",
 ]);
 
 const V1_MODEL_CONFIG_ID = "__v1_model__";
@@ -549,6 +551,8 @@ function capabilityMarkers(raw: unknown, keys: string[]): JsonRecord | undefined
  *   (a v2 client handles or ignores them), and a v1 agent sends them only to a client that asks;
  * - `session.configOptions.boolean` too: v2 has on/off options without a capability, and a v1 agent
  *   offers them only to a client that names it;
+ * - `session.notices` and `session.compaction` too: v2 sends `notice` and `compaction_update` without
+ *   a capability, and a v1 agent puts them into its messages as text for a client that names neither;
  * - `session.commands` has no v1 counterpart and is left out; `_meta` passes through.
  */
 export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
@@ -565,7 +569,7 @@ export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
   }
   const elicitation = capabilityMarkers(caps.elicitation, ["form", "url"]);
   if (elicitation) out.elicitation = elicitation;
-  const session = { tokenUsage: {}, configOptions: { boolean: {} } };
+  const session = { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} };
   if (isRecord(caps.session)) {
     const promptSuggestions = capabilityMarkers(caps.session.promptSuggestions, ["image", "audio", "embeddedContext"]);
     out.session = {

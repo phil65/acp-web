@@ -17,8 +17,10 @@ import {
   type AcpTransport,
   type AgentCapabilities,
   type AvailableCommand,
+  type CompactionStatus,
   type ContentBlock,
   type Implementation,
+  type NoticeSeverity,
   type PromptDelivery,
   type NewSessionResponse,
   type QuotaStatusResponse,
@@ -62,6 +64,34 @@ export interface AcpUiMessage {
   createdAt: number;
 }
 
+/**
+ * A notice of the agent (`notice` update): shown until the user closes it, not part of the
+ * conversation. One that says the same as one still shown counts up instead of showing twice.
+ */
+export interface AcpUiNotice {
+  /** Local id, for `dismissNotice()`. */
+  id: string;
+  severity: NoticeSeverity;
+  title: string;
+  description?: string;
+  /** How often it came. */
+  count: number;
+  createdAt: number;
+}
+
+/** A compaction of the agent's context (`compaction_update`), at its place in the conversation. */
+export interface AcpUiCompaction {
+  /** The agent's `compactionId`. */
+  id: string;
+  status: CompactionStatus;
+  /** What was kept, as Markdown; empty when the agent tells none. */
+  summary: string;
+  error?: string;
+  /** The message it follows; `null` before the first one. */
+  after: string | null;
+  createdAt: number;
+}
+
 /** A sent user message the agent has not inserted yet (a steer or queued message waiting). */
 export interface AcpPendingMessage {
   /** Local id, for `withdraw()`. */
@@ -96,6 +126,10 @@ export interface AcpSessionSnapshot {
   messages: readonly AcpUiMessage[];
   /** Sent messages not inserted yet, in send order. */
   pending: readonly AcpPendingMessage[];
+  /** The agent's context compactions, in the order they began; `after` says where each belongs. */
+  compactions: readonly AcpUiCompaction[];
+  /** The agent's notices that the user has not closed, oldest first; at most `MAX_NOTICES`. */
+  notices: readonly AcpUiNotice[];
   /**
    * What the last completed turn's model calls used: its `token_usage` updates added up, or the
    * idle state's `usage` from an agent that doesn't send those.
@@ -138,6 +172,13 @@ interface PendingSend {
 }
 
 const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
+/** Notices kept at once; an older one goes for a new one. */
+export const MAX_NOTICES = 5;
+
+/** The text of content blocks, as a compaction's summary shows it. */
+const blocksText = (blocks: readonly ContentBlock[]): string =>
+  blocks.map((block) => (block.type === "text" ? block.text : "")).join("");
 
 interface AssistantStream {
   assistantId: string;
@@ -274,6 +315,7 @@ export class AcpSessionStore {
   #turnUsage: Usage | null = null;
   /** No turn runs (the last `state_update` was `idle`, or none came yet). */
   #agentIdle = true;
+  #noticeSeq = 0;
   /** The agent said right behind `session/new` that it works, but has shown nothing yet. */
   #earlyRun = false;
 
@@ -287,6 +329,8 @@ export class AcpSessionStore {
     availableCommands: [],
     messages: [],
     pending: [],
+    compactions: [],
+    notices: [],
     usage: null,
     context: null,
     quota: null,
@@ -469,6 +513,8 @@ export class AcpSessionStore {
       availableCommands: [],
       messages: [],
       pending: [],
+      compactions: [],
+      notices: [],
       usage: null,
       context: null,
       error: null,
@@ -527,6 +573,8 @@ export class AcpSessionStore {
           error: message,
           messages: [],
           pending: [],
+          compactions: [],
+          notices: [],
           configOptions: [],
           availableCommands: [],
           usage: null,
@@ -766,6 +814,51 @@ export class AcpSessionStore {
     this.#stream = null;
   }
 
+  /** Closes a notice. */
+  dismissNotice = (id: string): void => {
+    const notices = this.#snapshot.notices.filter((notice) => notice.id !== id);
+    if (notices.length !== this.#snapshot.notices.length) this.#setState({ notices });
+  };
+
+  #onNotice(severity: NoticeSeverity, title: string, description?: string): void {
+    if (typeof title !== "string" || !title) return;
+    const { notices } = this.#snapshot;
+    const same = notices.find((n) => n.severity === severity && n.title === title && n.description === description);
+    if (same) {
+      this.#setState({ notices: notices.map((n) => (n === same ? { ...n, count: n.count + 1 } : n)) });
+      return;
+    }
+    const notice: AcpUiNotice = {
+      id: `notice_${this.#noticeSeq++}`,
+      severity,
+      title,
+      ...(description ? { description } : {}),
+      count: 1,
+      createdAt: Date.now(),
+    };
+    this.#setState({ notices: [...notices, notice].slice(-MAX_NOTICES) });
+  }
+
+  /** Changes a compaction; the first update with an id puts it behind what has come so far. */
+  #patchCompaction(id: string, patch: (compaction: AcpUiCompaction) => AcpUiCompaction): void {
+    if (typeof id !== "string" || !id) return;
+    const { compactions, messages } = this.#snapshot;
+    if (compactions.some((c) => c.id === id)) {
+      this.#setState({ compactions: compactions.map((c) => (c.id === id ? patch(c) : c)) });
+      return;
+    }
+    const first: AcpUiCompaction = {
+      id,
+      status: "in_progress",
+      summary: "",
+      after: messages.at(-1)?.id ?? null,
+      createdAt: Date.now(),
+    };
+    this.#setState({ compactions: [...compactions, patch(first)] });
+    // What the agent says from here on comes behind it.
+    this.#stream = null;
+  }
+
   #startAssistantMessage(): AssistantStream {
     if (this.#earlyRun) this.#onRunning();
     const id = `msg_${this.#msgSeq++}`;
@@ -990,6 +1083,20 @@ export class AcpSessionStore {
       case "usage_update":
         this.#setState({ context: applyUsageUpdate(this.#snapshot.context, u) });
         break;
+      case "notice":
+        this.#onNotice(u.severity, u.title, u.description ?? undefined);
+        break;
+      case "compaction_update":
+        this.#patchCompaction(u.compactionId, (c) => ({
+          ...c,
+          ...(u.status !== undefined ? { status: u.status ?? "in_progress" } : {}),
+          ...(u.summary !== undefined ? { summary: blocksText(u.summary ?? []) } : {}),
+          ...(u.error !== undefined ? { error: u.error ?? undefined } : {}),
+        }));
+        break;
+      case "compaction_summary_chunk":
+        this.#patchCompaction(u.compactionId, (c) => ({ ...c, summary: c.summary + blocksText([u.content]) }));
+        break;
       case "token_usage":
         // New model calls of the running turn. Between turns they belong to no turn.
         if (!this.#agentIdle) this.#turnUsage = addUsage(this.#turnUsage, u.usage);
@@ -1077,6 +1184,8 @@ export class AcpSessionStore {
       availableCommands: [],
       messages: [],
       pending: [],
+      compactions: [],
+      notices: [],
       usage: null,
       context: null,
       quota: null,

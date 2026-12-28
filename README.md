@@ -49,6 +49,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Model lists without provider upkeep** — the BYOK agent's Model option fills itself from the provider's `GET /models` (OpenAI's shape; OpenRouter's fields, plus the other spellings of Vercel AI Gateway, Anthropic and Gemini), with context size and prices where the list has them. `fetchModelList` / `parseModelList` / `isChatModel` are exported for your own pickers.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
+- **Notices and compaction (ACP session notices, session compaction)** — `notice`, `compaction_update` and `compaction_summary_chunk` updates are typed, a v1 agent is told that the client takes them (`session.notices`, `session.compaction`; v2 needs no capability), `AcpSessionStore` keeps them (`notices` with `dismissNotice(id)`, `compactions` with their place in the conversation), and the chat shows them: what a hook says as a line to close, a compaction as a line between the messages with its summary to open.
 - **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), optional code highlighting (`@pierre/highlights`), tool calls with diffs, permission prompts, model options and usage; page functions as MCP tools in a few lines.
 - **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency, React StrictMode-safe).
 - **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic MCP server injection for both v2 (`session/new`, `session/resume`, `session/fork` with `type: "stdio"`) and v1 (`session/new`, `session/load` untagged), `--unset-env`, `/health` endpoint, and explicit `Origin` allow-listing.
@@ -433,6 +434,17 @@ reply after a steer continues in a new assistant message), `withdraw(pendingId)`
 which keeps pending messages. The in-browser BYOK agent supports both values: queued prompts run
 after the turn, steers go in between model requests (after the running tool calls).
 
+**Notices and compactions.** An agent's `notice` updates (an MCP server that is not there, what a
+hook says) are in `notices`, oldest first: `{ id, severity, title, description?, count }`. They are
+not part of `messages` and stay until `dismissNotice(id)`; one that says the same as one still shown
+counts up, and only the newest five are kept. A context compaction (`compaction_update`,
+`compaction_summary_chunk`) is one entry of `compactions`: `{ id, status, summary, error?, after }`,
+where `after` is the id of the message it follows (`null` before the first) and `summary` is
+Markdown, empty when the agent tells none. What the agent says after it begins a new assistant
+message. A v1 agent sends both only to a client that names `session.notices` and
+`session.compaction`, which the v1 layer always does; a client that reads neither `notices` nor
+`compactions` then doesn't get them as text in the answer either.
+
 ### 7. Drop-in Chat UI (`acp-web/ui`)
 
 A small chat sidebar for any page, built on `AcpSessionStore` and the standards underneath it:
@@ -678,7 +690,8 @@ a drawer (`closable`), or a section of the page. It renders in a shadow root, so
 leak in; restyle it with CSS custom properties on the element (`--acp-chat-bg`, `-surface`,
 `-field`, `-border`, `-text`, `-muted`, `-accent`, `-accent-text`, `-link`, `-ok`, `-warn`,
 `-danger`, `-code-bg`, `-user-bg`, `-font`, `-mono`, `-font-size`, `-radius`), with `::part()`
-(`header`, `messages`, `composer`, `settings`, `tool-call`, `markdown`, …) or the `styles` option.
+(`header`, `messages`, `composer`, `settings`, `tool-call`, `markdown`, `notice`, `agent-notice`,
+`compaction`, …) or the `styles` option.
 Unset properties follow `prefers-color-scheme` (or `theme`). Slots take your own elements:
 `header`, `empty`, `composer`, `footer` (`<button slot="header">`).
 

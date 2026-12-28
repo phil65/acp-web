@@ -33,3 +33,11 @@ type = "github-pr"
 repo = "agentclientprotocol/agent-client-protocol"
 number = 1261
 code = ["src/client.ts", "src/session-store.ts", "src/byok-agent.ts"]
+
+[[watch]]
+name = "Claude Agent ACP adapter"
+type = "npm"
+package = "@agentclientprotocol/claude-agent-acp"
+pin = "0.120.1"
+notes = "No dependency: the version whose notices (what hooks say), compaction updates and `_meta.claudeCode` options were looked at. Claude Code is the agent most used with this client."
+code = ["src/session-store.ts", "src/ui/chat.ts", "src/v1-compat.ts"]

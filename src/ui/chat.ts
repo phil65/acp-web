@@ -21,7 +21,9 @@ import {
   RESOURCE_META_KEY,
   type AcpResumeOptions,
   type AcpSessionSnapshot,
+  type AcpUiCompaction,
   type AcpUiMessage,
+  type AcpUiNotice,
   type AcpUiResource,
 } from "../session-store.js";
 import { createHttpSseTransport, createWebSocketTransport } from "../transports.js";
@@ -421,6 +423,26 @@ function uriName(uri: string): string {
   }
 }
 
+/** A compaction's line in the log; its summary opens on a click. */
+interface CompactionView {
+  el: HTMLElement;
+  label: HTMLElement;
+  /** Shown instead of `label` once there is a summary to open. */
+  details: HTMLDetailsElement;
+  summary: HTMLElement;
+  md: MarkdownView;
+  shown: AcpUiCompaction | null;
+}
+
+/** What a compaction's line says. */
+function compactionLabel({ status, error }: AcpUiCompaction): string {
+  if (status === "in_progress") return "Compacting the conversation…";
+  if (status === "completed") return "Conversation compacted";
+  if (status === "cancelled") return "Compacting was cancelled";
+  if (status === "failed") return error ? `Compacting failed: ${error}` : "Compacting failed";
+  return `Compaction: ${status}`;
+}
+
 interface MessageView {
   el: HTMLElement;
   message: AcpUiMessage | null;
@@ -525,6 +547,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let optionSeq = 0;
   let optionPending = false;
   const views = new Map<string, MessageView>();
+  const compactionViews = new Map<string, CompactionView>();
+  let shownNotices: readonly AcpUiNotice[] | undefined;
   const pendingPermissions = new Set<{ el: HTMLElement; resolve: (r: RequestPermissionResponse) => void }>();
   const seenTools = new Map<string, string>();
   const endedTurns = new Set<string>();
@@ -698,6 +722,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   );
   const permissionsEl = h("div", { class: "permissions", style: "display:contents" });
   const noticesEl = h("div", { style: "display:contents" });
+  const agentNoticesEl = h("div", { style: "display:contents" });
   const errorEl = h("div", { class: "error", role: "alert" });
   const messagesEl = h(
     "div",
@@ -708,6 +733,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     activityEl,
     permissionsEl,
     noticesEl,
+    agentNoticesEl,
     errorEl,
   );
   const logEl = h("div", { class: "log", part: "log", hidden: true });
@@ -1632,6 +1658,57 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
   }
 
+  function compactionView(): CompactionView {
+    const label = h("div", { class: "compaction-label" });
+    const summary = h("summary");
+    const body = h("div", { class: "md", part: "markdown" });
+    const details = h("details", { hidden: true }, summary, body);
+    const el = h("div", { class: "compaction", part: "compaction", role: "status" }, label, details);
+    return { el, label, details, summary, md: renderMarkdown(body, markdownOptions), shown: null };
+  }
+
+  function updateCompaction(view: CompactionView, compaction: AcpUiCompaction): void {
+    if (view.shown === compaction) return;
+    const text = compactionLabel(compaction);
+    const open = Boolean(compaction.summary);
+    view.el.dataset.status = compaction.status;
+    setText(view.label, text);
+    setText(view.summary, text);
+    view.label.hidden = open;
+    view.details.hidden = !open;
+    if (compaction.summary !== view.shown?.summary || compaction.status !== view.shown?.status)
+      view.md.update(compaction.summary, compaction.status === "in_progress");
+    view.shown = compaction;
+  }
+
+  /** One of the agent's notices, with a button that closes it. */
+  function noticeView(notice: AcpUiNotice): HTMLElement {
+    const title = notice.count > 1 ? `${notice.title} (${notice.count}×)` : notice.title;
+    return h(
+      "div",
+      {
+        class: "notice agent-notice",
+        part: "notice agent-notice",
+        role: notice.severity === "error" ? "alert" : "status",
+        "data-severity": notice.severity,
+      },
+      h(
+        "div",
+        { class: "notice-text" },
+        h("strong", { text: title }),
+        notice.description && h("div", { text: notice.description }),
+      ),
+      h("button", {
+        class: "ghost notice-close",
+        type: "button",
+        title: "Close",
+        "aria-label": "Close",
+        text: "×",
+        onclick: () => store?.dismissNotice(notice.id),
+      }),
+    );
+  }
+
   function dropView(view: MessageView): void {
     view.md?.dispose();
     list.unobserve(view.el);
@@ -1644,7 +1721,30 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const messages = snap?.messages ?? [];
     const working = Boolean(preparing) || snap?.status === "streaming" || snap?.status === "connecting";
 
-    // Messages, in order.
+    // Messages, in order; a compaction stands behind the message it follows.
+    const compactions = snap?.compactions ?? [];
+    const known = new Set(messages.map((m) => m.id));
+    let at = 0;
+    const place = (el: HTMLElement) => {
+      if (listEl.children[at] !== el) listEl.insertBefore(el, listEl.children[at] ?? null);
+      at++;
+    };
+    const placeCompactions = (after: string | null) => {
+      for (const compaction of compactions) {
+        // One whose message is gone (a replay that began again) goes to the top.
+        if (after === null ? compaction.after !== null && known.has(compaction.after) : compaction.after !== after)
+          continue;
+        let view = compactionViews.get(compaction.id);
+        if (!view) {
+          view = compactionView();
+          compactionViews.set(compaction.id, view);
+          list.observe(view.el);
+        }
+        updateCompaction(view, compaction);
+        place(view.el);
+      }
+    };
+    placeCompactions(null);
     const live = new Set<string>();
     messages.forEach((m, i) => {
       live.add(m.id);
@@ -1670,13 +1770,21 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         const streaming = snap?.status === "streaming" && i === messages.length - 1 && m.stopReason === undefined;
         updateAssistant(view, m, streaming);
       }
-      if (listEl.children[i] !== view.el) listEl.insertBefore(view.el, listEl.children[i] ?? null);
+      place(view.el);
+      placeCompactions(m.id);
     });
     for (const [id, view] of views) {
       if (!live.has(id)) {
         dropView(view);
         views.delete(id);
       }
+    }
+    for (const [id, view] of compactionViews) {
+      if (compactions.some((compaction) => compaction.id === id)) continue;
+      view.md.dispose();
+      list.unobserve(view.el);
+      view.el.remove();
+      compactionViews.delete(id);
     }
 
     // Messages the agent has not taken yet.
@@ -1702,7 +1810,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       );
     }
 
-    emptyEl.hidden = messages.length > 0 || Boolean(preparing) || (snap?.pending.length ?? 0) > 0;
+    emptyEl.hidden =
+      messages.length > 0 || compactions.length > 0 || Boolean(preparing) || (snap?.pending.length ?? 0) > 0;
 
     // What the agent is doing.
     const last = messages[messages.length - 1];
@@ -1724,6 +1833,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       else noticesEl.append(h("div", { class: "notice", part: "notice", role: "status", text }));
     });
     while (noticesEl.children.length > texts.length) noticesEl.lastElementChild!.remove();
+    if (snap?.notices !== shownNotices) {
+      shownNotices = snap?.notices;
+      agentNoticesEl.replaceChildren(...(snap?.notices ?? []).map(noticeView));
+    }
 
     const error = localError ?? snap?.error ?? null;
     setText(errorEl, error ? `Error: ${error}` : "");

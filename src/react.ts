@@ -32,6 +32,8 @@ export interface UseAcpSessionResult extends AcpSessionSnapshot {
   send: (content: string | ContentBlock[], options?: AcpSendOptions) => Promise<boolean>;
   /** Withdraws a pending message by its `pending[].id` (no effect once inserted). */
   withdraw: (pendingId: string) => void;
+  /** Closes one of the agent's notices by its `notices[].id`. */
+  dismissNotice: (noticeId: string) => void;
   /** Cancels the running turn; pending messages stay and go next. */
   cancel: () => Promise<void>;
   setModel: (modelId: string) => Promise<void>;
@@ -116,6 +118,7 @@ export function useAcpSession(options: UseAcpSessionOptions): UseAcpSessionResul
     resume: (sessionId, resumeOptions) => store.resume(sessionId, resumeOptions),
     send: (content, sendOptions) => store.send(content, sendOptions),
     withdraw: (pendingId) => store.withdraw(pendingId),
+    dismissNotice: (noticeId) => store.dismissNotice(noticeId),
     cancel: () => store.cancel(),
     setModel: (modelId) => store.setModel(modelId),
     setConfigOption: (configId, value) => store.setConfigOption(configId, value),

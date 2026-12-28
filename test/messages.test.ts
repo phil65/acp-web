@@ -426,3 +426,108 @@ describe("updates right behind the session/new answer", () => {
     }
   });
 });
+
+describe("notices and compaction", () => {
+  const notice = (title: string, extra: object = {}) => ({
+    sessionUpdate: "notice",
+    severity: "warning",
+    title,
+    ...extra,
+  });
+
+  test("a notice stays until it is closed, and the same one counts up", async () => {
+    const turn = (update: Update) => {
+      update(notice("MCP server unavailable", { description: "Continuing without it." }));
+      update(notice("Stop says: done", { severity: "info" }));
+      update(notice("MCP server unavailable", { description: "Continuing without it." }));
+      update({ sessionUpdate: "notice", severity: "_loud", title: "Another kind", description: null });
+      update({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text("Hello") });
+      update(idle);
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+    await store.send("hi");
+    const { notices, messages } = store.getSnapshot();
+    expect(notices.map(({ severity, title, description, count }) => ({ severity, title, description, count }))).toEqual(
+      [
+        { severity: "warning", title: "MCP server unavailable", description: "Continuing without it.", count: 2 },
+        { severity: "info", title: "Stop says: done", description: undefined, count: 1 },
+        { severity: "_loud", title: "Another kind", description: undefined, count: 1 },
+      ],
+    );
+    // Not part of the conversation.
+    expect(messages.map((m) => m.text)).toEqual(["hi", "Hello"]);
+    store.dismissNotice(notices[0]!.id);
+    expect(store.getSnapshot().notices.map((n) => n.title)).toEqual(["Stop says: done", "Another kind"]);
+  });
+
+  test("only the newest notices are kept", async () => {
+    const turn = (update: Update) => {
+      for (let i = 1; i <= 7; i++) update(notice(`Notice ${i}`));
+      update(idle);
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn) });
+    await store.send("hi");
+    expect(store.getSnapshot().notices.map((n) => n.title)).toEqual([3, 4, 5, 6, 7].map((i) => `Notice ${i}`));
+  });
+
+  test("a compaction is one entry at its place: updates and summary chunks change it", async () => {
+    for (const v1 of [false, true]) {
+      const turn = (update: Update, { id, send }: { id: number; send: Send }) => {
+        const say = (messageId: string, t: string) =>
+          update({ sessionUpdate: "agent_message_chunk", messageId, content: text(t) });
+        const compaction = (extra: object) =>
+          update({ sessionUpdate: "compaction_update", compactionId: "c1", ...extra });
+        const chunk = (t: string) =>
+          update({ sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: text(t) });
+        say("m1", "Before.");
+        compaction({ status: "in_progress" });
+        chunk("## Kept\n\n");
+        chunk("The plan.");
+        compaction({ status: "completed" });
+        say("m2", "After.");
+        if (v1) send({ id, result: { stopReason: "end_turn" } });
+        else update(idle);
+      };
+      using store = new AcpSessionStore({ createTransport: () => agent(turn, v1) });
+      await store.send("hi");
+      const { compactions, messages } = store.getSnapshot();
+      // What the agent says after it is a message of its own, behind it.
+      expect(messages.map((m) => m.text)).toEqual(["hi", "Before.", "After."]);
+      expect(compactions).toHaveLength(1);
+      expect(compactions[0]).toMatchObject({
+        id: "c1",
+        status: "completed",
+        summary: "## Kept\n\nThe plan.",
+        after: messages[1]!.id,
+      });
+    }
+  });
+
+  test("a summary replaces the chunks before it, null clears, and a failure keeps its error", async () => {
+    const seen: object[] = [];
+    const turn = (update: Update) => {
+      const compaction = (compactionId: string, extra: object) =>
+        update({ sessionUpdate: "compaction_update", compactionId, ...extra });
+      update({ sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: text("draft") });
+      compaction("c1", { status: "completed", summary: [text("Final "), text("summary.")] });
+      update({ sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: text(" More.") });
+      compaction("c2", { status: "failed", error: "No room", summary: [text("gone")] });
+      // A patch: what is left out stays, null clears, a status of null is in progress again.
+      compaction("c2", { summary: null });
+      compaction("c3", { status: "_paused" });
+      compaction("c3", { status: null });
+      update(idle);
+    };
+    using store = new AcpSessionStore({ createTransport: () => agent(turn), onUpdate: (u) => void seen.push(u) });
+    await store.send("hi");
+    const { compactions, messages } = store.getSnapshot();
+    expect(compactions.map(({ id, status, summary, error, after }) => ({ id, status, summary, error, after }))).toEqual(
+      [
+        { id: "c1", status: "completed", summary: "Final summary. More.", error: undefined, after: messages[0]!.id },
+        { id: "c2", status: "failed", summary: "", error: "No room", after: messages[0]!.id },
+        { id: "c3", status: "in_progress", summary: "", error: undefined, after: messages[0]!.id },
+      ],
+    );
+    expect(seen.length).toBeGreaterThan(6);
+  });
+});

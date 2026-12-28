@@ -272,6 +272,23 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
   color: var(--_text); border: 1px solid color-mix(in srgb, var(--_warn) 45%, transparent);
   background: color-mix(in srgb, var(--_warn) 8%, var(--_bg));
 }
+.agent-notice { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
+.agent-notice .notice-text { flex: 1; min-width: 0; }
+.agent-notice .notice-close { padding: 0 6px; line-height: 1.3; }
+.agent-notice[data-severity="info"] {
+  border-color: var(--_border); background: var(--_field);
+}
+.agent-notice[data-severity="error"] {
+  border-color: color-mix(in srgb, var(--_danger) 40%, transparent);
+  background: color-mix(in srgb, var(--_danger) 7%, var(--_bg));
+}
+.compaction {
+  color: var(--_muted); font-size: 0.9em; padding: 2px 0;
+  border-top: 1px dashed var(--_border); border-bottom: 1px dashed var(--_border);
+}
+.compaction[data-status="failed"] { color: var(--_danger); }
+.compaction summary { cursor: pointer; user-select: none; }
+.compaction .md { margin-top: 6px; max-height: 320px; overflow-y: auto; color: var(--_text); }
 .error {
   padding: 8px 12px; border-radius: 8px; font-size: 0.92em; overflow-wrap: anywhere;
   color: var(--_danger); border: 1px solid color-mix(in srgb, var(--_danger) 40%, transparent);

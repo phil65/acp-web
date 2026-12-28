@@ -978,7 +978,7 @@ describe("ACP v1 compatibility transport", () => {
       await client.initialize();
       // A v1 agent sends `token_usage` only to a client that asked for it.
       expect(log.initializes[0]!.clientCapabilities).toMatchObject({
-        session: { tokenUsage: {}, configOptions: { boolean: {} } },
+        session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} },
       });
       const { sessionId } = await client.newSession();
       const turn = await client.prompt(sessionId, "hi");
@@ -1076,7 +1076,7 @@ describe("ACP v1 compatibility transport", () => {
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
       elicitation: { form: {}, url: {} },
-      session: { tokenUsage: {}, configOptions: { boolean: {} } },
+      session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} },
     });
     // v2's own fields stay for a v2 agent
     expect(params.capabilities).toEqual({ elicitation: { form: {}, url: {} } });
@@ -1104,7 +1104,7 @@ describe("ACP v1 compatibility transport", () => {
     expect(init.params.clientCapabilities).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
-      session: { tokenUsage: {}, configOptions: { boolean: {} } },
+      session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} },
     });
   });
 });
@@ -1129,6 +1129,8 @@ describe("toV1ClientCapabilities", () => {
       session: {
         tokenUsage: {},
         configOptions: { boolean: {} },
+        notices: {},
+        compaction: {},
         promptSuggestions: { image: {}, embeddedContext: { _meta: { c: 3 } } },
       },
       _meta: { d: 4 },
@@ -1139,7 +1141,7 @@ describe("toV1ClientCapabilities", () => {
   const EMPTY_V1_CAPS = {
     fs: { readTextFile: false, writeTextFile: false },
     terminal: false,
-    session: { tokenUsage: {}, configOptions: { boolean: {} } },
+    session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} },
   };
 
   test("leaves out what is not advertised", () => {
@@ -1154,7 +1156,7 @@ describe("toV1ClientCapabilities", () => {
     expect(toV1ClientCapabilities({ elicitation: {}, session: { promptSuggestions: {} } })).toEqual({
       ...EMPTY_V1_CAPS,
       elicitation: {},
-      session: { tokenUsage: {}, configOptions: { boolean: {} }, promptSuggestions: {} },
+      session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {}, promptSuggestions: {} },
     });
   });
 
