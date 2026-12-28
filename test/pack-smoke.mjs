@@ -160,6 +160,9 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
   console.log(`PASS: ghost text is a lazy chunk (${ghostChunk})`);
   // Voice calls are loaded with the first call.
   assert.equal(uiEntry.includes("oai-events"), false, "the default UI bundle must not include the voice calls");
+  // The view of the raw messages is loaded with the `debug` option, when it shows.
+  const logChunk = uiFiles.find((f) => readFileSync(join(consumerDir, "ui-out", f), "utf8").includes("log-list"));
+  assert.ok(logChunk?.startsWith("log-"), "the message log's view should be its own chunk");
 
   // 4c. Code highlighting in a bundled app: what the loader names is in the bundle, in lazy chunks
   writeFileSync(join(consumerDir, "highlight-entry.js"), `export { loadHighlights } from "acp-web/ui/highlight";\n`);

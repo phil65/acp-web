@@ -86,6 +86,7 @@ button.primary { background: var(--_accent); border-color: var(--_accent); color
 button.primary:hover:not(:disabled) { filter: brightness(1.07); }
 button.ghost { background: transparent; border-color: transparent; color: var(--_muted); }
 button.ghost:hover:not(:disabled) { color: var(--_text); background: var(--_surface); border-color: transparent; }
+button.ghost[aria-pressed="true"], button.ghost[aria-pressed="true"]:hover:not(:disabled) { color: var(--_accent); background: color-mix(in srgb, var(--_accent) 12%, transparent); }
 button.link { background: none; border: none; padding: 0 2px; color: var(--_link); }
 button.link:hover { text-decoration: underline; }
 .muted { color: var(--_muted); }
@@ -96,7 +97,11 @@ button.link:hover { text-decoration: underline; }
   padding: 9px 10px 9px 14px;
   border-bottom: 1px solid var(--_border);
 }
-.title { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; font-weight: 600; }
+/* One line: a badge that doesn't fit wraps out of sight. */
+.title {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; flex: 1; font-weight: 600;
+  height: 1.5em; overflow: hidden;
+}
 .title-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge {
   font: 500 10.5px/1 var(--_mono); padding: 3px 6px; border-radius: 999px;
@@ -158,6 +163,10 @@ button.link:hover { text-decoration: underline; }
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   display: flex; flex-direction: column; gap: 12px; padding: 14px;
 }
+/* The log in the place of the messages (\`debug\`): what needs the user's eye stays, below it. */
+.log { flex: 1; min-height: 90px; display: flex; flex-direction: column; }
+.messages.below-log { flex: 0 1 auto; max-height: 60%; border-top: 1px solid var(--_border); }
+.messages.below-log > :not(.permissions, .error) { display: none !important; }
 .empty { margin: auto 0; padding: 4px 2px; }
 .empty-title { font-weight: 600; font-size: 1.08em; margin-bottom: 4px; }
 .empty p { margin: 0; color: var(--_muted); }

@@ -10,7 +10,7 @@ export interface AcpChatElement extends HTMLElement {
 
 /**
  * Registers `<acp-chat>` (or `tagName`). Attributes: `title`, `system-prompt`, `storage-key`,
- * `theme` (`auto` | `light` | `dark`), `closable`, `open`. Everything else goes in the `options`
+ * `theme` (`auto` | `light` | `dark`), `closable`, `open`, `debug`. Everything else goes in the `options`
  * property; `element.chat` is the `AcpChat` handle (`addTool`, `send`, …).
  */
 export function defineAcpChatElement(tagName = "acp-chat"): CustomElementConstructor {
@@ -39,6 +39,7 @@ export function defineAcpChatElement(tagName = "acp-chat"): CustomElementConstru
         theme: theme === "light" || theme === "dark" ? theme : undefined,
         closable: this.hasAttribute("closable") || undefined,
         open: this.hasAttribute("open") || undefined,
+        debug: this.hasAttribute("debug") || undefined,
         ...this.options,
       });
     }

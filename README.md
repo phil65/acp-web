@@ -525,10 +525,11 @@ chat.open();
 | `emptyState`, `starterPrompts`, `placeholder`, `title`, `badge` | text |
 | `voice` | `false` hides the "Talk" button that agents with voice calls get (see *Voice calls* below) |
 | `closable`, `open`, `theme`, `styles`, `allowRemoteImages` | layout and look |
+| `debug`, `chat.mountLog(element)` | for developing: a log of the raw ACP messages (see *Debugging* below); off by default |
 
 Methods: `send(text)`, `cancel()`, `newSession()`, `resume(sessionId)`, `connect()`, `open()`, `close()`, `toggle()`,
 `setSystemPrompt()`, `addTool()`, `addPrompt()`, `addResource()`, `updateSettings()`,
-`showSettings()`, `setFetch()`, `focus()`, `destroy()`; `store` is the current `AcpSessionStore`.
+`showSettings()`, `setFetch()`, `mountLog()`, `focus()`, `destroy()`; `store` is the current `AcpSessionStore`.
 Events on the element (bubbling, composed): `acp-message`, `acp-tool-call`, `acp-tool-result`,
 `acp-turn-end`, `acp-error`, `acp-connect`, `acp-tools-unavailable`, `acp-prompt-run`,
 `acp-resource-attached`, `acp-context-fallback`, `acp-open`, `acp-close`, and with `ghost`
@@ -604,6 +605,35 @@ so far, over an extension of its own: `agentCapabilities._meta.agentpool.realtim
 straight between the browser and the agent's model provider, not over ACP. The browser asks for the
 microphone at the first call; that needs HTTPS or localhost, and in an iframe `allow="microphone"`.
 The microphone is off as soon as either side hangs up, the session changes or the chat closes.
+
+**Debugging.** With `debug: true` (`<acp-chat debug>`) the chat records its ACP messages as they go over
+the transport, from `initialize` on: the last 2000, in memory only. A v1 agent's messages show as it
+sends them, before they are translated. Without the option nothing is recorded and nothing shows. The log is
+in three places, also at the same time:
+
+- in the chat: "Log" in the header puts it in the place of the messages. The composer stays, and so do
+  permission requests and errors, below the log.
+- in a window of its own: "↗" in that log.
+- in the page: `const remove = chat.mountLog(element)` shows it in an element with a height, beside the chat.
+
+A request and its answer are one row, with the time between them; so are the chunks of a stream that
+follow each other (`×38`). A click shows the messages as JSON, the arrow keys go from row to row. The
+filter looks at methods, details and the JSON. "Copy" copies what the filter shows as JSON lines
+(`{ at, direction, message }`) without the values of fields that usually hold credentials: names that end like
+`authorization`, `cookie`, `token`, `secret`, `password` or `apiKey`, and everything in `headers` and
+`env`. Secrets in other places stay in the copy (a prompt, a file, a tool's output, a command line, a
+URL), and the log on the screen hides nothing. The BYOK agent's requests to the model's API are not ACP, so
+they are not in the log; the browser's network tab has them.
+
+For your own client, `MessageLog` records any transport:
+
+```ts
+import { AcpClient, MessageLog, createWebSocketTransport } from "acp-web";
+
+const log = new MessageLog(); // { maxMessages: 2000, maxChars: 20_000_000 }
+const client = new AcpClient(log.tap(createWebSocketTransport("ws://127.0.0.1:4174")));
+log.subscribe(() => console.log(log.entries.at(-1)));
+```
 
 **Ghost text.** With the `ghost` option the composer suggests how the message goes on, in grey
 after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 5 KB gzip)
@@ -720,7 +750,7 @@ export function Chat() {
 
 | Import | Environment | Contents |
 | --- | --- | --- |
-| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toV1ClientCapabilities`, `toolsFromMcpHandler`, `applyUsageUpdate`, `addUsage`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `quotaPoolUrl`, `openRouterQuotaError`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
+| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toV1ClientCapabilities`, `MessageLog`, `redactSecrets`, `toolsFromMcpHandler`, `applyUsageUpdate`, `addUsage`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `quotaPoolUrl`, `openRouterQuotaError`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |

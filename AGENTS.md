@@ -20,6 +20,7 @@ bun test test/ui.test.ts # one file
 - `src/byok-agent.ts`, `src/models.ts`, `src/quota.ts`: the in-browser agent.
 - `src/transports.ts` (browser), `src/stdio.ts`, `src/bridge.ts`, `src/cli.ts` (Node only).
 - `src/session-store.ts`: UI state without a framework; `src/react.ts` is a thin hook over it.
+- `src/message-log.ts`: `MessageLog`, the raw messages of a transport; `src/ui/log.ts` shows it (the chat's `debug` option).
 - `src/ui/`: the drop-in chat (`acp-web/ui`).
 
 ## Rules

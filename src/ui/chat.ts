@@ -1,5 +1,6 @@
 import { createByokTransport, type ByokAcpAgentOptions } from "../byok-agent.js";
 import type { AcpClient, AgentRequestContext, CollectedToolCall } from "../client.js";
+import { MessageLog } from "../message-log.js";
 import type {
   AcpTransport,
   AgentCapabilities,
@@ -37,6 +38,7 @@ import {
   type PageTool,
 } from "./page-tools.js";
 import { renderDiffView, type DiffRenderer } from "./diff.js";
+import { followEnd, h } from "./dom.js";
 import { createLazyHighlighter, type HighlightOptions } from "./highlight.js";
 import type { GhostByokConnection, GhostChatText, GhostOptions } from "./ghost.js";
 import {
@@ -200,6 +202,11 @@ export interface AcpChatOptions {
    * the settings ("Suggest completions"); with `"byok"` (paid requests) it starts off.
    */
   ghost?: GhostOptions;
+  /**
+   * For developing: records the raw ACP messages and gives the header a "Log" button that shows them
+   * (see `mountLog` too). Default `false`: nothing is recorded and nothing shows.
+   */
+  debug?: boolean;
 }
 
 /** Events the chat dispatches on its element (`bubbles`, `composed`). */
@@ -283,6 +290,11 @@ export interface AcpChat {
   updateSettings(patch: Partial<AcpChatSettings>): void;
   showSettings(show?: boolean): void;
   setFetch(fetch: FetchLike | undefined): void;
+  /**
+   * Shows the log of the ACP messages in an element of the page (which needs a height), beside the
+   * chat; returns its removal. Throws without the `debug` option.
+   */
+  mountLog(element: HTMLElement): () => void;
   focus(): void;
   destroy(): void;
 }
@@ -291,28 +303,6 @@ class ConnectionReset extends Error {
   constructor() {
     super("Connection was reset");
   }
-}
-
-type Child = Node | string | null | undefined | false;
-
-function h<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props: Record<string, unknown> = {},
-  ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  for (const [key, value] of Object.entries(props)) {
-    if (value === undefined || value === null || value === false) continue;
-    if (key === "class") el.className = String(value);
-    else if (key === "text") el.textContent = String(value);
-    else if (key.startsWith("on") && typeof value === "function") {
-      el.addEventListener(key.slice(2), value as EventListener);
-    } else if (key in el && typeof value !== "string") {
-      (el as unknown as Record<string, unknown>)[key] = value;
-    } else el.setAttribute(key, value === true ? "" : String(value));
-  }
-  for (const child of children) if (child) el.append(child);
-  return el;
 }
 
 /** Changes the text only when it is another one: screen readers read a live region that changes. */
@@ -548,6 +538,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let voice: ActiveCall | null = null;
   /** Ghost-text autocomplete (`ghost` option), once `acp-web/ui/ghost` has loaded. */
   let ghost: GhostChatText | null = null;
+  /** The raw messages (`debug` option). */
+  const log = options.debug ? new MessageLog() : null;
+  /** Removes the log that shows in the place of the messages; `null` when the messages show. */
+  let hideLog: (() => void) | null = null;
+  /** Removals of the logs that show, by `mountLog` too. */
+  const shownLogs = new Set<() => void>();
+  let logWindow: { win: Window; close: () => void } | null = null;
 
   // ----- DOM -------------------------------------------------------------------------------
   const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
@@ -559,6 +556,14 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const style = h("style", { text: CHAT_CSS + (options.styles ?? "") });
   const titleEl = h("span", { class: "title-text", text: title });
   const settingsBtn = h("button", { type: "button", class: "ghost", title: "Connection settings", text: "Setup" });
+  const logBtn = h("button", {
+    type: "button",
+    class: "ghost",
+    title: "Show the raw ACP messages",
+    "aria-pressed": "false",
+    text: "Log",
+    hidden: !log,
+  });
   const newBtn = h("button", { type: "button", class: "ghost", title: "Start a new conversation", text: "New" });
   const closeBtn = h("button", { type: "button", class: "ghost", title: "Close", "aria-label": "Close", text: "✕" });
   closeBtn.hidden = !options.closable;
@@ -572,7 +577,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       options.badge === null ? null : h("span", { class: "badge", text: options.badge ?? "acp-web" }),
     ),
     h("slot", { name: "header" }),
-    h("div", { class: "header-actions" }, settingsBtn, newBtn, closeBtn),
+    h("div", { class: "header-actions" }, logBtn, settingsBtn, newBtn, closeBtn),
   );
 
   const connDot = h("span", { class: "dot" });
@@ -691,7 +696,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     h("span", { class: "dots" }, h("i"), h("i"), h("i")),
     activityLabel,
   );
-  const permissionsEl = h("div", { style: "display:contents" });
+  const permissionsEl = h("div", { class: "permissions", style: "display:contents" });
   const noticesEl = h("div", { style: "display:contents" });
   const errorEl = h("div", { class: "error", role: "alert" });
   const messagesEl = h(
@@ -705,6 +710,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     noticesEl,
     errorEl,
   );
+  const logEl = h("div", { class: "log", part: "log", hidden: true });
 
   // Composer
   const input = h("textarea", {
@@ -777,6 +783,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     connBar,
     optionsBar,
     settingsForm,
+    logEl,
     messagesEl,
     composer,
     h("slot", { name: "footer" }),
@@ -801,37 +808,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       h("img", { src, alt }),
     );
 
-  const toBottom = () => messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
-  /**
-   * The list stays at its end until the user scrolls up, and again once they are back there. The
-   * distance alone can't tell: Markdown is drawn a frame after `render()`, and one frame may add a lot.
-   */
-  let following = true;
-  let lastTop = 0;
-  const scrollToEnd = () => {
-    following = true;
-    messagesEl.scrollTop = messagesEl.scrollHeight;
-    lastTop = messagesEl.scrollTop;
-  };
-  const noticeScroll = () => {
-    const top = messagesEl.scrollTop;
-    if (top < lastTop) following = toBottom() < 2;
-    else if (top > lastTop && toBottom() < 48) following = true;
-    lastTop = top;
-  };
-  const follow = () => {
-    noticeScroll(); // the event comes a frame later, and this would undo the user's scrolling before
-    if (following) scrollToEnd();
-  };
-  messagesEl.addEventListener("scroll", noticeScroll);
-  // Opening a card at the end must not scroll its top away.
-  messagesEl.addEventListener("click", (e) => {
-    if ((e.target as Element).closest("summary")) following = false;
-  });
-  messagesEl.addEventListener("toggle", () => (following ||= toBottom() < 48), true);
-  // The messages (their text is drawn later, images load later) and the list itself.
-  const resized = typeof ResizeObserver === "function" ? new ResizeObserver(follow) : null;
-  resized?.observe(messagesEl);
+  // Its messages (their text is drawn a frame after `render()`, images load later) and the list itself.
+  const list = followEnd(messagesEl);
 
   const preset = () => findPreset(providers, settings.provider);
   const ready = () => settingsReady(settings, providers);
@@ -1099,7 +1077,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         createTransport: () => {
           const made = makeTransport(s, servers);
           inProcess = made.inProcess;
-          return made.transport;
+          return log ? log.tap(made.transport) : made.transport;
         },
         clientOptions: {
           clientInfo: options.clientInfo ?? { name: "acp-web-chat", title, version: VERSION },
@@ -1220,6 +1198,52 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const status = h("div", { class: "muted", text: voice.connected ? "Listening…" : "Calling…" });
     voiceEl.replaceChildren(...(said.length ? said : [status]));
     voiceEl.scrollTop = voiceEl.scrollHeight;
+  }
+
+  // ----- log of the messages (`debug`) -------------------------------------------------------
+  /** Shows the log in `element` as soon as its module is there; returns its removal. */
+  function showLog(element: HTMLElement, messages: MessageLog): () => void {
+    let unmount: (() => void) | null = null;
+    const remove = () => {
+      shownLogs.delete(remove);
+      unmount?.();
+    };
+    shownLogs.add(remove);
+    import("./log.js")
+      .then((view) => {
+        if (!shownLogs.has(remove)) return;
+        const popOut = () => {
+          if (logWindow && !logWindow.win.closed) logWindow.win.focus();
+          else logWindow = view.openLogWindow(messages, host, `${title}: ACP messages`);
+          if (!logWindow) return false;
+          toggleLog(messages); // the chat shows its messages again
+          logBtn.focus();
+          return true;
+        };
+        unmount = view.mountLogView(element, messages, { chat: host, popOut: element === logEl ? popOut : undefined });
+      })
+      .catch((err) => {
+        if (!shownLogs.has(remove)) return;
+        shownLogs.delete(remove);
+        localError = `The log could not be loaded: ${errorText(err)}`;
+        if (element === logEl)
+          toggleLog(messages); // the messages again, not an empty log
+        else render();
+      });
+    return remove;
+  }
+
+  /** The log in the place of the messages, or the messages again. */
+  function toggleLog(messages: MessageLog): void {
+    if (hideLog) {
+      hideLog();
+      hideLog = null;
+    } else hideLog = showLog(logEl, messages);
+    logBtn.setAttribute("aria-pressed", String(Boolean(hideLog)));
+    logEl.hidden = !hideLog;
+    messagesEl.classList.toggle("below-log", Boolean(hideLog));
+    render();
+    list.toEnd();
   }
 
   /** Resets the connection; a message that is `preparing` stays and goes to the next store. */
@@ -1364,7 +1388,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       // Also runs when the chat is opened or its width changes.
       if (typeof ResizeObserver === "function") new ResizeObserver(updateMore).observe(body);
       render();
-      scrollToEnd();
+      list.toEnd();
     });
   }
 
@@ -1610,7 +1634,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   function dropView(view: MessageView): void {
     view.md?.dispose();
-    resized?.unobserve(view.el);
+    list.unobserve(view.el);
     view.el.remove();
   }
 
@@ -1628,7 +1652,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       if (!view) {
         view = m.role === "user" ? { el: userView(m, null), message: m, streaming: false } : assistantView();
         views.set(m.id, view);
-        resized?.observe(view.el);
+        list.observe(view.el);
         if (m.role === "user" && !announced.has(m.id)) {
           announced.add(m.id);
           if (!replaying) emit("acp-message", { message: m });
@@ -1636,8 +1660,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       } else if (m.role === "user" && view.message !== m) {
         // A replayed message may come in pieces.
         const el = userView(m, null);
-        resized?.unobserve(view.el);
-        resized?.observe(el);
+        list.unobserve(view.el);
+        list.observe(el);
         view.el.replaceWith(el);
         view.el = el;
         view.message = m;
@@ -1706,6 +1730,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     errorEl.hidden = !error;
     if (error && error !== lastError) emit("acp-error", { message: error });
     lastError = error;
+    // Below the log only what the user has to see or answer.
+    messagesEl.hidden = Boolean(hideLog) && !error && pendingPermissions.size === 0;
 
     // Composer.
     const busy = working && (snap?.promptDelivery.length ?? 0) === 0;
@@ -1734,7 +1760,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     renderVoice();
     renderOptions();
     renderConnection();
-    follow();
+    list.follow();
   }
 
   // ----- sending ---------------------------------------------------------------------------
@@ -1913,7 +1939,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     for (let tries = 0; !s; tries++) {
       if (resuming || !store?.isConnected) preparing = shown;
       render();
-      scrollToEnd();
+      list.toEnd();
       if (resuming) await resuming;
       if (current !== conversation) return false;
       const attempt = generation;
@@ -1955,7 +1981,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     const sending = s.send(blocks);
     render();
-    scrollToEnd();
+    list.toEnd();
     return !(await sending) && gen === generation && s.getSnapshot().error !== null;
   }
 
@@ -2248,6 +2274,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     if (had || ready()) warmUp();
     input.focus();
   });
+  if (log) logBtn.addEventListener("click", () => toggleLog(log));
   closeBtn.addEventListener("click", () => chat.close());
   modeSelect.addEventListener("change", () => {
     settings.mode = modeSelect.value as AcpChatMode;
@@ -2426,7 +2453,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       resuming = settled;
       await settled;
       if (resuming === settled) resuming = null;
-      scrollToEnd();
+      list.toEnd();
       await attempt;
     },
     async connect() {
@@ -2512,6 +2539,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       fetchImpl = next;
       disposeStore();
     },
+    mountLog(element) {
+      if (!log) throw new Error("mountLog() needs the chat's `debug` option: without it nothing is recorded");
+      return destroyed ? () => {} : showLog(element, log);
+    },
     focus() {
       input.focus();
     },
@@ -2520,7 +2551,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       endConversation();
       destroyed = true;
       offHighlight?.();
-      resized?.disconnect();
+      list.disconnect();
+      for (const remove of shownLogs) remove();
+      logWindow?.close();
       ghost?.dispose();
       ghost = null;
       root.replaceChildren();
