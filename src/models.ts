@@ -13,6 +13,20 @@
 
 import type { FetchLike } from "./protocol.js";
 
+/** Benchmark results of a model. Name their source where you show them. */
+export interface ModelBenchmarks {
+  /**
+   * Artificial Analysis' indexes (higher is better), without `_index`: `coding_agent`, `intelligence`,
+   * `legal`, … All but `openness`, which is about the license.
+   */
+  indexes?: Record<string, number>;
+  /**
+   * Elo in Design Arena, where people choose the better of two results, by arena (`models`,
+   * `agents`) and category (`website`, `3d`, …). Only comparable within a category.
+   */
+  elo?: Record<string, Record<string, number>>;
+}
+
 /** One model of a model API's list, in the fields this module reads. */
 export interface ModelInfo {
   /** The id to send as `model` (Gemini's `models/` prefix removed). */
@@ -41,6 +55,8 @@ export interface ModelInfo {
   reasoningEfforts?: string[];
   /** The effort the model uses when none is sent (OpenRouter's `reasoning.default_effort`). */
   defaultEffort?: string;
+  /** From OpenRouter's `benchmarks`, which not every model has. */
+  benchmarks?: ModelBenchmarks;
 }
 
 /** The wire protocol a list is fetched with (auth headers and URL differ, the parsing does not). */
@@ -144,7 +160,34 @@ export function parseModelEntry(entry: unknown): ModelInfo | undefined {
     if (efforts && efforts.length > 0) info.reasoningEfforts = sortEfforts(efforts);
     set("defaultEffort", str(reasoning.default_effort));
   }
+  set("benchmarks", parseBenchmarks(entry.benchmarks));
   return info;
+}
+
+/** OpenRouter's `benchmarks`; what is no number is left out. */
+function parseBenchmarks(raw: unknown): ModelBenchmarks | undefined {
+  if (!isRecord(raw)) return undefined;
+  const indexes = new Map<string, number>();
+  for (const [key, value] of Object.entries(isRecord(raw.artificial_analysis) ? raw.artificial_analysis : {})) {
+    const score = num(value);
+    if (key.endsWith("_index") && key !== "openness_index" && score !== undefined) {
+      indexes.set(key.slice(0, -"_index".length), score);
+    }
+  }
+  const elo = new Map<string, Map<string, number>>();
+  for (const result of Array.isArray(raw.design_arena) ? raw.design_arena : []) {
+    if (!isRecord(result)) continue;
+    const [arena, category, score] = [str(result.arena), str(result.category), num(result.elo)];
+    if (!arena || !category || score === undefined) continue;
+    elo.set(arena, (elo.get(arena) ?? new Map<string, number>()).set(category, score));
+  }
+  if (indexes.size === 0 && elo.size === 0) return undefined;
+  return {
+    ...(indexes.size > 0 ? { indexes: Object.fromEntries(indexes) } : {}),
+    ...(elo.size > 0
+      ? { elo: Object.fromEntries([...elo].map(([arena, scores]) => [arena, Object.fromEntries(scores)])) }
+      : {}),
+  };
 }
 
 const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -249,8 +292,11 @@ export async function fetchModelList(options: FetchModelListOptions): Promise<Mo
   return parseModelList(await res.json());
 }
 
-/** One line of facts for a model picker, e.g. `"200K context · $3 / $15 per 1M tokens"`. */
-export function describeModel(model: ModelInfo): string | undefined {
+/**
+ * One line of facts for a model picker, e.g. `"200K context · $3 / $15 per 1M tokens"`. With
+ * `benchmarks` also the two main indexes: `"coding 60, intelligence 65 (Artificial Analysis)"`.
+ */
+export function describeModel(model: ModelInfo, options: { benchmarks?: boolean } = {}): string | undefined {
   const parts: string[] = [];
   if (model.contextLength) parts.push(`${formatTokens(model.contextLength)} context`);
   const p = model.pricing;
@@ -260,6 +306,14 @@ export function describeModel(model: ModelInfo): string | undefined {
         ? "free"
         : `$${formatPrice(p.prompt)} / $${formatPrice(p.completion)} per 1M tokens`,
     );
+  }
+  if (options.benchmarks) {
+    const { coding_agent: coding, intelligence } = model.benchmarks?.indexes ?? {};
+    const scores = [
+      ...(coding !== undefined ? [`coding ${coding}`] : []),
+      ...(intelligence !== undefined ? [`intelligence ${intelligence}`] : []),
+    ];
+    if (scores.length > 0) parts.push(`${scores.join(", ")} (Artificial Analysis)`);
   }
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }

@@ -131,8 +131,11 @@ createByokTransport({
   discoverModels: true,
   modelFilter: (m) => !m.id.endsWith(":free"), // default: isChatModel
   modelListTtlMs: 60 * 60 * 1000,
+  describeBenchmarks: true, // the main benchmark indexes in the descriptions too, default: only in _meta
 });
 ```
+
+**Benchmarks (OpenRouter):** where the list has them, a model's choice carries `_meta["acp-web/benchmarks"]`: `{ indexes?: { coding_agent: 60, intelligence: 65, legal: 69, … }, elo?: { models: { website: 1387, … }, agents: { … } } }` (`ModelBenchmarks`), for a client that sorts by them or shows them its own way. `indexes` are [Artificial Analysis](https://artificialanalysis.ai)' (OpenRouter asks to name them as the source where they are shown), `elo` is from [Design Arena](https://www.designarena.ai) and only comparable within a category. `describeBenchmarks: true` also adds the two main ones to the description: `1M context · $4 / $20 per 1M tokens · coding 60, intelligence 65 (Artificial Analysis)`.
 
 **Effort (OpenRouter):** a model whose list entry has reasoning levels (OpenRouter's `reasoning.supported_efforts`) gets an Effort option (`configId: "effort"`, category `thought_level`): `Default` (the model's own, e.g. "Default (medium)") plus its levels from least to most. A picked level is sent as `reasoning: { effort }`, which OpenRouter maps to each upstream provider; switching to a model without that level goes back to `Default`. Other lists report reasoning in other shapes and fields, so the option is OpenRouter-only for now. OpenRouter's batch-only variants (`…:batch`, no chat endpoint) are left out of the Model option.
 

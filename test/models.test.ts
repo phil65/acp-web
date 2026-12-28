@@ -7,6 +7,7 @@ import {
   createByokTransport,
   describeModel,
   fetchModelList,
+  findModelOption,
   isChatModel,
   parseModelList,
   type FetchLike,
@@ -154,6 +155,61 @@ test("describeModel: context and price per 1M tokens", () => {
     "1M context · free",
   );
   expect(describeModel({ id: "x" })).toBeUndefined();
+});
+
+describe("benchmarks", () => {
+  // Trimmed entry of the live list (checked 2026-12-28), plus what is no result.
+  const entry = {
+    id: "anthropic/claude-opus-5.6",
+    context_length: 1000000,
+    benchmarks: {
+      design_arena: [
+        { arena: "models", category: "3d", elo: 1521, win_rate: 70, rank: 2 },
+        { arena: "models", category: "gamedev", elo: 1527, win_rate: 74.9, rank: 2 },
+        { arena: "agents", category: "webapps", elo: 1300 },
+        { arena: "models", category: "svg", elo: null },
+        { arena: "__proto__", category: "polluted", elo: 1 },
+        null,
+      ],
+      artificial_analysis: { intelligence_index: 65, coding_index: null, openness_index: 44, coding_agent_index: 60 },
+    },
+  };
+  const line = "1M context · coding 60, intelligence 65 (Artificial Analysis)";
+
+  test("read from OpenRouter's list", () => {
+    const [m] = parseModelList([entry]);
+    expect(m?.benchmarks?.indexes).toEqual({ intelligence: 65, coding_agent: 60 });
+    expect(m?.benchmarks?.elo?.models).toEqual({ "3d": 1521, gamedev: 1527 });
+    expect(m?.benchmarks?.elo?.agents).toEqual({ webapps: 1300 });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    for (const benchmarks of [undefined, null, [], {}, { design_arena: [], artificial_analysis: null }]) {
+      expect(parseModelList([{ id: "x", benchmarks }])[0]).toEqual({ id: "x" });
+    }
+  });
+
+  test("in the description only when asked for", () => {
+    const [m] = parseModelList([entry]);
+    expect(describeModel(m!)).toBe("1M context");
+    expect(describeModel(m!, { benchmarks: true })).toBe(line);
+    expect(describeModel({ id: "x", benchmarks: { indexes: { coding_agent: 0 } } }, { benchmarks: true })).toBe(
+      "coding 0 (Artificial Analysis)",
+    );
+    expect(describeModel({ id: "x", benchmarks: { indexes: { legal: 1 } } }, { benchmarks: true })).toBeUndefined();
+  });
+
+  test("the Model option has them in _meta, and in the description with describeBenchmarks", async () => {
+    const availableModels = parseModelList([entry, { id: "plain" }]);
+    for (const describeBenchmarks of [undefined, true]) {
+      const transport = createByokTransport({ apiKey: "k", model: "plain", availableModels, describeBenchmarks });
+      using client = new AcpClient(transport);
+      await client.initialize();
+      const { configOptions } = await client.newSession({});
+      const choices = findModelOption(configOptions)!.choices;
+      expect(choices[0]?._meta).toEqual({ "acp-web/benchmarks": availableModels[0]!.benchmarks });
+      expect(choices[0]?.description).toBe(describeBenchmarks ? line : "1M context");
+      expect(choices[1]).toEqual({ value: "plain", name: "plain" });
+    }
+  });
 });
 
 describe("fetchModelList", () => {

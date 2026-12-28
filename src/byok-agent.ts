@@ -154,6 +154,8 @@ export type ByokModelOption = ModelInfo;
 /** Above this many models the Model option groups them by the vendor prefix of their id (`anthropic/…`). */
 const GROUP_MODELS_ABOVE = 20;
 const DEFAULT_MODEL_LIST_TTL_MS = 24 * 60 * 60 * 1000;
+/** A model's `ModelBenchmarks` in the `_meta` of its choice in the Model option. */
+const BENCHMARKS_META_KEY = "acp-web/benchmarks";
 
 export type ByokProvider = "openai" | "anthropic" | "gemini";
 
@@ -205,6 +207,12 @@ export interface ByokAcpAgentOptions {
   modelFilter?: (model: ModelInfo) => boolean;
   /** How long a loaded model list is reused, in `storage` when given. Default 24 hours. */
   modelListTtlMs?: number;
+  /**
+   * Also tell a model's two main benchmark indexes in its description in the Model option, for
+   * clients that only show text. Default `false`: they are in the choice's `_meta` only
+   * (`"acp-web/benchmarks"`, a `ModelBenchmarks`), with all others.
+   */
+  describeBenchmarks?: boolean;
   /** Maximum tool-calling loop iterations per prompt turn. Defaults to `12`. */
   maxSteps?: number;
   /** Optional sampling temperature. */
@@ -302,6 +310,7 @@ export class ByokAcpAgent {
   readonly #openSessions = new Set<string>();
   readonly #modelFilter: (model: ModelInfo) => boolean;
   readonly #modelListTtlMs: number;
+  readonly #describeBenchmarks: boolean;
   /** The provider's list (unfiltered), once loaded. */
   #discoveredModels: ModelInfo[] | null = null;
   #modelDiscovery: Promise<void> | null = null;
@@ -361,6 +370,7 @@ export class ByokAcpAgent {
     this.#cacheModelList = discover === true;
     this.#modelFilter = options.modelFilter ?? isChatModel;
     this.#modelListTtlMs = options.modelListTtlMs ?? DEFAULT_MODEL_LIST_TTL_MS;
+    this.#describeBenchmarks = options.describeBenchmarks ?? false;
     this.#maxSteps = Math.max(1, options.maxSteps ?? 12);
     this.#temperature = options.temperature;
     this.#maxTokens = options.maxTokens;
@@ -634,8 +644,14 @@ export class ByokAcpAgent {
     }
     const models = discovered && discovered.length > 0 ? discovered : this.#availableModels;
     const choices: SessionConfigSelectOption[] = models.map((m) => {
-      const description = [describeModel(m), m.description].filter(Boolean).join("\n\n");
-      return { value: m.id, name: m.name ?? m.id, ...(description ? { description } : {}) };
+      const facts = describeModel(m, { benchmarks: this.#describeBenchmarks });
+      const description = [facts, m.description].filter(Boolean).join("\n\n");
+      return {
+        value: m.id,
+        name: m.name ?? m.id,
+        ...(description ? { description } : {}),
+        ...(m.benchmarks ? { _meta: { [BENCHMARKS_META_KEY]: m.benchmarks } } : {}),
+      };
     });
     if (!choices.some((o) => o.value === session.model)) {
       choices.unshift({ value: session.model, name: session.model });
