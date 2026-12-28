@@ -1056,6 +1056,63 @@ describe("mountAcpChat", () => {
     chat.destroy();
   });
 
+  test("the first line of the picked model's description is shown, and follows the pick", async () => {
+    const [client, side] = createMemoryTransportPair();
+    const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+    const model = (currentValue: string) => ({
+      configId: "m",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue,
+      options: [
+        { value: "a", name: "A", description: "1M context · <b>coding 60</b>\n\nA long text." },
+        { value: "b", name: "B", description: "200K context" },
+        { value: "c", name: "C" },
+      ],
+    });
+    const mode = {
+      configId: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: "x",
+      options: [
+        { value: "x", name: "X", description: "Not a model" },
+        { value: "y", name: "Y" },
+      ],
+    };
+    side.onMessage((raw) => {
+      const { id, method, params } = raw as unknown as { id: number; method: string; params: { value: string } };
+      if (method === "initialize")
+        send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: { session: {} } } });
+      if (method === "session/new") send({ id, result: { sessionId: "s", configOptions: [mode, model("a")] } });
+      if (method === "session/set_config_option") send({ id, result: { configOptions: [mode, model(params.value)] } });
+    });
+    const chat = mountAcpChat(host(), {
+      storage: null,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example" },
+      createTransport: () => client,
+    });
+    await chat.connect();
+    const { shadowRoot: root } = chat;
+    const facts = () => root.querySelector<HTMLElement>(".model-facts");
+    const select = () => root.querySelector<HTMLSelectElement>('[data-option="m"]')!;
+    expect(facts()?.textContent).toBe("1M context · <b>coding 60</b>");
+    expect(facts()?.title).toContain("A long text.");
+    expect(select().getAttribute("aria-describedby")).toBe(facts()!.id);
+    for (const [value, text] of [
+      ["b", "200K context"],
+      ["c", undefined],
+    ] as const) {
+      select().value = value;
+      select().dispatchEvent(new Event("change"));
+      await until(() => facts()?.textContent === text);
+    }
+    chat.destroy();
+  });
+
   test("a new session cancels an open permission request", async () => {
     let answer: JsonRpcMessage | null = null;
     const agent = mockAgent({}, async (_send, _id, ask) => {

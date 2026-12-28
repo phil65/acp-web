@@ -953,6 +953,17 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         wrap.append(name, sel);
       } else continue;
       optionsBar.append(wrap);
+      if (opt.type === "select" && opt.category === "model") {
+        // A closed select shows only the name, and not every browser has the choices' tooltips.
+        const choices = (opt.options ?? []).flatMap((e) => ("options" in e ? e.options : [e]));
+        const about = choices.find((c) => c.value === opt.currentValue)?.description?.trim();
+        if (about) {
+          const facts = h("span", { class: "model-facts", part: "model-facts", id: "model-facts", title: about });
+          facts.append(visibleText(about.split("\n", 1)[0]!));
+          wrap.querySelector("select")?.setAttribute("aria-describedby", facts.id);
+          optionsBar.append(facts);
+        }
+      }
     }
     if (optionStatus) optionsBar.append(h("span", { class: "option-status", text: optionStatus }));
     optionsBar.hidden = !optionsBar.hasChildNodes();
@@ -1048,6 +1059,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         availableModels: p?.models ?? [],
         ...(conn.model === p?.defaultModel ? { fallbackModels: p.models?.map((m) => m.id) } : {}),
         discoverModels: true,
+        describeBenchmarks: true,
         ...options.byokOptions,
         ...(fetchImpl ? { fetch: fetchImpl } : {}),
       }),

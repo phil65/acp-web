@@ -127,6 +127,10 @@ button.link:hover { text-decoration: underline; }
 }
 .option input { accent-color: var(--_accent); margin: 0; }
 .option-status { flex-basis: 100%; color: var(--_warn); }
+.model-facts {
+  flex-basis: 100%; color: var(--_muted); font-size: 0.94em; line-height: 1.4; text-wrap: pretty;
+  overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere;
+}
 
 .settings {
   display: flex; flex-direction: column; gap: 10px;
