@@ -73,7 +73,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && bun build src/index.ts src/byok-agent.ts src/bridge.ts src/stdio.ts src/react.ts src/cli.ts src/ui/index.ts src/ui/highlight-modules.ts src/ui/ghost.ts --outdir dist --root src --target node --format esm --splitting --packages external --dts",
     "typecheck": "bun check",
     "lint": "bun lint --no-script --max-warnings=0 src test",
     "fmt": "bun fmt --no-script src test",
@@ -91,8 +91,7 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "typescript": "^7.1.2"
+    "react-dom": "^19.3.1"
   },
   "keywords": [
     "acp",

@@ -87,7 +87,6 @@ export type P = ByokProvider;
 `;
   writeFileSync(join(consumerDir, "check.ts"), consumerTs);
 
-  const tscBin = resolve(rootDir, "node_modules/.bin/tsc");
   for (const mode of ["NodeNext", "Bundler"]) {
     const cfg = {
       compilerOptions: {
@@ -103,7 +102,7 @@ export type P = ByokProvider;
     };
     const cfgPath = join(consumerDir, `tsconfig.${mode}.json`);
     writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-    execFileSync(tscBin, ["-p", cfgPath], { cwd: consumerDir, stdio: "pipe" });
+    execFileSync("bun", ["check", "--no-script", "--no-pretty", "-p", cfgPath], { cwd: consumerDir, stdio: "pipe" });
     console.log(`PASS: TypeScript (${mode}, skipLibCheck: false)`);
   }
 

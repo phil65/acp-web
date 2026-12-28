@@ -9,7 +9,7 @@ Usage: `README.md`; ideas not built yet: `docs/roadmap.md`.
 ```bash
 bun install
 bun run test:all         # format check, lint, build, type check, Bun tests, Node smoke test, npm pack test (what CI runs)
-bun run fmt              # bun fmt; typecheck is bun check, tsc only builds dist/ and checks the packed package
+bun run fmt              # bun fmt; typecheck is bun check; bun build --dts writes dist/ (one file per entry plus chunks)
 bun test test/ui.test.ts # one file
 ```
 
@@ -27,7 +27,8 @@ bun test test/ui.test.ts # one file
 - The root entry and `acp-web/byok` run in browsers and workers: no `node:*` imports, no runtime
   dependencies. Only `acp-web/ui` may import `@pierre/words`, and it loads on first use. Ghost text
   stays a lazy chunk. `test/pack-smoke.mjs` checks the browser bundles.
-- Relative imports end in `.js`: the build is plain `tsc`, and Node loads the output as is.
+- Relative imports end in `.js`. Bun builds `dist/` (`bun build --dts`): one file per entry of `exports` plus shared chunks, so
+  a new entry also goes into the `build` script. What needs `node:*` stays in the chunks of `bridge`, `stdio` and `cli`.
 - New protocol features are v2 first and gated on the capability the agent advertises. What a v1
   agent needs goes into `v1-compat.ts`, not into the client.
 - Agent output is untrusted: no raw HTML, safe link schemes only, no remote images by default
