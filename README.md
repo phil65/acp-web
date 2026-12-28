@@ -520,6 +520,7 @@ chat.open();
 | `byokOptions`, `sessionMeta`, `clientInfo`, `prepare`, `createTransport`, `fetch` | connection details (e.g. `maxSteps`, Claude Code `_meta`, an async setup step) |
 | `onPermissionRequest` | answer permission requests yourself (default: a prompt in the chat) |
 | `emptyState`, `starterPrompts`, `placeholder`, `title`, `badge` | text |
+| `voice` | `false` hides the "Talk" button that agents with voice calls get (see *Voice calls* below) |
 | `closable`, `open`, `theme`, `styles`, `allowRemoteImages` | layout and look |
 
 Methods: `send(text)`, `cancel()`, `newSession()`, `resume(sessionId)`, `connect()`, `open()`, `close()`, `toggle()`,
@@ -591,6 +592,15 @@ A `template` is a string with `{arg}` placeholders or a function `(args) => stri
 (sync or async); `read()` returns a string or a `Uint8Array` (sent base64-encoded as `blob`).
 Page prompts and resources are text in the chat: names, descriptions and values are never
 interpreted as HTML.
+
+**Voice calls.** With an agent that offers them the composer has a "Talk" button: the user speaks
+with the agent, sees what was said above the input, and what they ask for runs as turns of the
+session, permission prompts included. [agentpool](https://github.com/phil65/agentpool)'s Codex agent does
+so far, over an extension of its own: `agentCapabilities._meta.agentpool.realtime.transports` has
+`"webrtc"`, and `_agentpool/realtime/start` answers the browser's WebRTC offer. The audio goes
+straight between the browser and the agent's model provider, not over ACP. The browser asks for the
+microphone at the first call; that needs HTTPS or localhost, and in an iframe `allow="microphone"`.
+The microphone is off as soon as either side hangs up, the session changes or the chat closes.
 
 **Ghost text.** With the `ghost` option the composer suggests how the message goes on, in grey
 after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 5 KB gzip)

@@ -1108,6 +1108,15 @@ export class AcpSessionStore {
     }
   }
 
+  /**
+   * The connected client (`null` without a connection, or until the session goes on; another one
+   * after each reconnect), for what
+   * the store has no method for, e.g. an agent's extension methods.
+   */
+  get client(): AcpClient | null {
+    return this.isConnected && this.#snapshot.status !== "connecting" ? this.#client : null;
+  }
+
   /** Whether there is a connection now. After a loss it is `false`, while `sessionId` stays. */
   get isConnected(): boolean {
     return this.#client !== null && this.#snapshot.sessionId !== null;

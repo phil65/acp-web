@@ -159,6 +159,8 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
   );
   assert.ok(ghostChunk && ghostChunk !== "ui-entry.js", "acp-web/ui/ghost should be its own chunk");
   console.log(`PASS: ghost text is a lazy chunk (${ghostChunk})`);
+  // Voice calls are loaded with the first call.
+  assert.equal(uiEntry.includes("oai-events"), false, "the default UI bundle must not include the voice calls");
 
   // 4c. Code highlighting in a bundled app: what the loader names is in the bundle, in lazy chunks
   writeFileSync(join(consumerDir, "highlight-entry.js"), `export { loadHighlights } from "acp-web/ui/highlight";\n`);

@@ -333,6 +333,8 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 .usage-page { color: inherit; text-decoration: none; margin-left: -6px; }
 .usage-page:hover { color: var(--_accent); }
 .usage-page[hidden] { display: none; }
+.voice { padding: 6px 10px; border-radius: var(--_radius); background: var(--_surface); font-size: 0.92em; max-height: 6em; overflow-y: auto; }
+.voice[hidden] { display: none; }
 .composer-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
 .lightbox {

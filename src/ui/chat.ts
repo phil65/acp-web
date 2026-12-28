@@ -1,5 +1,5 @@
 import { createByokTransport, type ByokAcpAgentOptions } from "../byok-agent.js";
-import type { AgentRequestContext, CollectedToolCall } from "../client.js";
+import type { AcpClient, AgentRequestContext, CollectedToolCall } from "../client.js";
 import type {
   AcpTransport,
   AgentCapabilities,
@@ -59,6 +59,7 @@ import {
 } from "./settings.js";
 import { CHAT_CSS } from "./styles.js";
 import { visibleText } from "./visible.js";
+import type { VoiceCall, VoiceTranscript } from "./voice.js";
 
 /** Renders a tool call's own content (e.g. a preview) into `element`, again on every update. */
 export type ToolRenderer = (ctx: { toolCall: CollectedToolCall; element: HTMLElement; chat: AcpChat }) => void;
@@ -183,6 +184,11 @@ export interface AcpChatOptions {
   highlightCode?: HighlightCode;
   /** Replaces the built-in view of a tool call's `diff` content (file list and patch). */
   renderDiff?: DiffRenderer;
+  /**
+   * A button to talk with an agent that offers voice calls (agentpool's Codex agent). Default `true`;
+   * nothing shows with other agents. The microphone is only asked for when the user clicks it.
+   */
+  voice?: boolean;
   /** Load images linked in the agent's Markdown. Default `false`. */
   allowRemoteImages?: boolean;
   /** Custom rendering for tool calls, by tool name (`"*"`: any tool). */
@@ -395,6 +401,21 @@ interface ToolView {
   last: CollectedToolCall | null;
 }
 
+interface ActiveCall {
+  client: AcpClient;
+  sessionId: string;
+  hangUp?: VoiceCall["hangUp"];
+  connected: boolean;
+  said: VoiceTranscript[];
+}
+
+/** Whether the agent takes voice calls over WebRTC (see `voice.ts`). */
+function offersVoice(caps: AgentCapabilities | null | undefined): boolean {
+  const meta = caps?._meta?.agentpool as { realtime?: { transports?: unknown } } | null | undefined;
+  const transports = meta?.realtime?.transports;
+  return Array.isArray(transports) && transports.includes("webrtc");
+}
+
 /** What a resource without a name is called: the last part of its URI. */
 function uriName(uri: string): string {
   const last =
@@ -523,6 +544,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   /** A `resume()` that has not settled, successful or not; `null` as well once the store was reset. */
   let resuming: Promise<void> | null = null;
   let lastError: string | null = null;
+  /** The voice call in progress; `hangUp` is missing while its module loads. */
+  let voice: ActiveCall | null = null;
   /** Ghost-text autocomplete (`ghost` option), once `acp-web/ui/ghost` has loaded. */
   let ghost: GhostChatText | null = null;
 
@@ -718,6 +741,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   // tab that gets neither the opener nor the referrer.
   const usagePageEl = h("a", { class: "usage-page", target: "_blank", rel: "noopener noreferrer", text: "↗" });
   usagePageEl.hidden = true;
+  const voiceEl = h("div", { class: "voice", part: "voice", hidden: true });
+  const voiceBtn = h("button", { type: "button", hidden: true });
   const stopBtn = h("button", { type: "button", text: "Stop" });
   const sendBtn = h("button", { type: "submit", class: "primary", text: "Send" });
   const composer = h(
@@ -726,6 +751,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     menuEl,
     argsEl,
     attachedEl,
+    voiceEl,
     input,
     h(
       "div",
@@ -738,7 +764,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         usageEl,
         usagePageEl,
       ),
-      h("div", { class: "composer-actions" }, stopBtn, sendBtn),
+      h("div", { class: "composer-actions" }, voiceBtn, stopBtn, sendBtn),
     ),
   );
   const lightboxImg = h("img", { alt: "" });
@@ -1122,9 +1148,72 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     disposeStore();
   }
 
+  // ----- voice -----------------------------------------------------------------------------
+  function endCall(): void {
+    const call = voice;
+    voice = null;
+    call?.hangUp?.();
+  }
+
+  async function startCall(): Promise<void> {
+    const client = store?.client;
+    const sessionId = snapshot?.sessionId;
+    if (voice || !client || !sessionId) return;
+    const call: ActiveCall = { client, sessionId, connected: false, said: [] };
+    voice = call;
+    localError = null;
+    render();
+    const ended = (error: string | null) => {
+      if (voice !== call) return;
+      voice = null;
+      if (error) localError = error;
+      render();
+    };
+    try {
+      const { startVoiceCall } = await import("./voice.js");
+      if (voice !== call) return;
+      call.hangUp = startVoiceCall({
+        client,
+        sessionId,
+        onConnected: () => {
+          call.connected = true;
+          if (voice === call) render();
+        },
+        onTranscript: (t) => {
+          const last = call.said.at(-1);
+          // The last two things said: the captions, not a record (the turns are in the chat).
+          if (last?.role !== t.role || last.final) call.said = [...call.said, t].slice(-2);
+          else call.said = [...call.said.slice(0, -1), { ...t, text: t.final ? t.text : last.text + t.text }];
+          if (voice === call) render();
+        },
+        onEnd: ended,
+      }).hangUp;
+    } catch (err) {
+      ended(errorText(err));
+    }
+  }
+
+  function renderVoice(): void {
+    // The connection was lost, or the session is another one.
+    if (voice && (store?.client !== voice.client || snapshot?.sessionId !== voice.sessionId)) endCall();
+    const can = options.voice !== false && typeof RTCPeerConnection === "function" && navigator.mediaDevices;
+    voiceBtn.hidden = !voice && !(can && store?.client && offersVoice(snapshot?.agentCapabilities));
+    setText(voiceBtn, voice ? "Hang up" : "Talk");
+    voiceBtn.title = voice ? "End the voice call" : "Talk with the agent (uses the microphone)";
+    voiceEl.hidden = !voice;
+    if (!voice) return voiceEl.replaceChildren();
+    const said = voice.said
+      .filter((t) => t.text.trim())
+      .map((t) => h("div", {}, h("b", { text: t.role === "user" ? "You: " : "Agent: " }), t.text.trim()));
+    const status = h("div", { class: "muted", text: voice.connected ? "Listening…" : "Calling…" });
+    voiceEl.replaceChildren(...(said.length ? said : [status]));
+    voiceEl.scrollTop = voiceEl.scrollHeight;
+  }
+
   /** Resets the connection; a message that is `preparing` stays and goes to the next store. */
   function disposeStore(): void {
     generation += 1;
+    endCall();
     opening = null;
     resuming = null;
     unsubscribe?.();
@@ -1630,6 +1719,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       usagePageEl.removeAttribute("href");
     }
 
+    renderVoice();
     renderOptions();
     renderConnection();
     follow();
@@ -2191,6 +2281,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   });
   probeBtn.addEventListener("click", () => void probeBridgeHealth());
   stopBtn.addEventListener("click", () => void chat.cancel());
+  voiceBtn.addEventListener("click", () => {
+    if (!voice) return void startCall();
+    endCall();
+    render();
+  });
   composer.addEventListener("submit", (e) => {
     e.preventDefault();
     closeMenu();
@@ -2348,6 +2443,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     close() {
       if (!isOpen) return;
       isOpen = false;
+      endCall(); // the button to hang up is hidden with the chat
+      render();
       host.toggleAttribute("open", false);
       emit("acp-close");
     },
