@@ -176,9 +176,11 @@ const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "cancelled
 /** Notices kept at once; an older one goes for a new one. */
 export const MAX_NOTICES = 5;
 
-/** The text of content blocks, as a compaction's summary shows it. */
-const blocksText = (blocks: readonly ContentBlock[]): string =>
-  blocks.map((block) => (block.type === "text" ? block.text : "")).join("");
+/** The text of content blocks, as a compaction's summary shows it; an agent may send anything. */
+const blocksText = (blocks: readonly ContentBlock[] | null | undefined): string =>
+  Array.isArray(blocks)
+    ? blocks.map((block) => (block?.type === "text" && typeof block.text === "string" ? block.text : "")).join("")
+    : "";
 
 interface AssistantStream {
   assistantId: string;
@@ -1084,13 +1086,13 @@ export class AcpSessionStore {
         this.#setState({ context: applyUsageUpdate(this.#snapshot.context, u) });
         break;
       case "notice":
-        this.#onNotice(u.severity, u.title, u.description ?? undefined);
+        this.#onNotice(u.severity, u.title, u.description || undefined);
         break;
       case "compaction_update":
         this.#patchCompaction(u.compactionId, (c) => ({
           ...c,
           ...(u.status !== undefined ? { status: u.status ?? "in_progress" } : {}),
-          ...(u.summary !== undefined ? { summary: blocksText(u.summary ?? []) } : {}),
+          ...(u.summary !== undefined ? { summary: blocksText(u.summary) } : {}),
           ...(u.error !== undefined ? { error: u.error ?? undefined } : {}),
         }));
         break;

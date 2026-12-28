@@ -441,6 +441,10 @@ describe("notices and compaction", () => {
       update(notice("Stop says: done", { severity: "info" }));
       update(notice("MCP server unavailable", { description: "Continuing without it." }));
       update({ sessionUpdate: "notice", severity: "_loud", title: "Another kind", description: null });
+      // No description, however it is said, is the same notice.
+      update({ sessionUpdate: "notice", severity: "_loud", title: "Another kind", description: "" });
+      // Not a notice at all.
+      update({ sessionUpdate: "notice", severity: "info" });
       update({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: text("Hello") });
       update(idle);
     };
@@ -451,7 +455,7 @@ describe("notices and compaction", () => {
       [
         { severity: "warning", title: "MCP server unavailable", description: "Continuing without it.", count: 2 },
         { severity: "info", title: "Stop says: done", description: undefined, count: 1 },
-        { severity: "_loud", title: "Another kind", description: undefined, count: 1 },
+        { severity: "_loud", title: "Another kind", description: undefined, count: 2 },
       ],
     );
     // Not part of the conversation.
@@ -516,6 +520,9 @@ describe("notices and compaction", () => {
       compaction("c2", { summary: null });
       compaction("c3", { status: "_paused" });
       compaction("c3", { status: null });
+      // Not what the protocol says: nothing breaks, nothing is added.
+      update({ sessionUpdate: "compaction_summary_chunk", compactionId: "c3" });
+      compaction("c3", { summary: "text" });
       update(idle);
     };
     using store = new AcpSessionStore({ createTransport: () => agent(turn), onUpdate: (u) => void seen.push(u) });

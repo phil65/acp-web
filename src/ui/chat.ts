@@ -1731,7 +1731,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     };
     const placeCompactions = (after: string | null) => {
       for (const compaction of compactions) {
-        // One whose message is gone (a replay that began again) goes to the top.
+        // Before the first message, or its message is not there: at the top.
         if (after === null ? compaction.after !== null && known.has(compaction.after) : compaction.after !== after)
           continue;
         let view = compactionViews.get(compaction.id);
@@ -2674,6 +2674,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   };
 
   const offHighlight = highlighter?.onLoad(() => {
+    for (const view of compactionViews.values()) view.md.refresh?.();
     for (const view of views.values()) {
       view.md?.refresh?.();
       for (const tv of view.toolViews?.values() ?? []) {
