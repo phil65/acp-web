@@ -1,0 +1,35 @@
+#:schema https://raw.githubusercontent.com/phil65/repodeck/main/schema/repodeck.schema.json
+schema_version = 1
+
+[[watch]]
+name = "ACP v2 (draft)"
+type = "github-release"
+repo = "agentclientprotocol/agent-client-protocol"
+prefix = "schema-v2."
+include_prereleases = true
+pin = "schema-v2.0.0-beta.6"
+code = ["src/protocol.ts", "src/client.ts", "src/v1-compat.ts"]
+
+[[watch]]
+name = "ACP TypeScript SDK"
+type = "npm"
+package = "@agentclientprotocol/sdk"
+pin = "2.14.0"
+notes = "No dependency: the version whose v1 schema and HTTP server we follow."
+code = ["src/v1-compat.ts", "src/transports.ts"]
+
+[[watch]]
+name = "ACP Streamable HTTP transport (RFD)"
+type = "github-commits"
+repo = "agentclientprotocol/agent-client-protocol"
+branch = "main"
+paths = ["docs/rfds/streamable-http-websocket-transport.mdx"]
+pin = "90475e75fbd239bc8f85a91d1173a120eb05e324"
+code = ["src/transports.ts"]
+
+[[watch]]
+name = "ACP prompt delivery (RFD)"
+type = "github-pr"
+repo = "agentclientprotocol/agent-client-protocol"
+number = 1261
+code = ["src/client.ts", "src/session-store.ts", "src/byok-agent.ts"]
