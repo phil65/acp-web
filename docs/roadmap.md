@@ -35,3 +35,26 @@ minimum, so in-browser models are a "try without an account" mode, not a replace
 
 **Shared with ghost-prompt (later):** worker lifecycle, download progress, Cache Storage handling.
 The model use differs (chat with tools here, completion with logits tricks there).
+
+## Page tools for agents without MCP over ACP
+
+Status: idea, not started (2026-12-28). Owner: only write it down for now; nobody has asked for it.
+
+**What:** page tools, prompts and resources are one in-browser MCP server, and they reach an agent
+over ACP (`mcp/message`). An agent that doesn't advertise MCP over ACP (`capabilities.session.mcp.acp`,
+v1 `mcpCapabilities.acp`) can't receive them: the chat says so in a notice, `chat.toolsAvailable` is
+`false` and the element dispatches `acp-tools-unavailable`. The bridge could close that gap for
+local agents: `acp-web bridge` would offer the page's MCP server to the agent as an ordinary stdio
+(or local HTTP) MCP server in `session/new`'s `mcpServers`, the way `--mcp "npx formcad mcp"`
+injects one today, and tunnel its messages over the WebSocket to the page.
+
+**Why:** every local agent would get the page's tools, whatever it implements of the MCP-over-ACP
+RFD. Today that is the only way in for bridge agents.
+
+**Open questions before building:**
+- Which agents this is for. Claude Code, Codex and Gemini are to be checked first: if all three
+  advertise MCP over ACP by then, the tunnel has no user.
+- The tunnel is a small MCP proxy process (or a port) per session that the bridge starts and the
+  agent connects to; it has to end with the session and must not be reachable by anything else on
+  the machine (a token, as the WebSocket has).
+- Only the bridge can do it. A remote agent behind a URL stays without page tools.
