@@ -66,6 +66,8 @@ const HISTORY_UPDATES: ReadonlySet<unknown> = new Set([
   "plan",
   "compaction_update",
   "compaction_summary_chunk",
+  "session_message",
+  "session_message_chunk",
 ]);
 
 const V1_MODEL_CONFIG_ID = "__v1_model__";
@@ -562,6 +564,8 @@ function capabilityMarkers(raw: unknown, keys: string[]): JsonRecord | undefined
  *   offers them only to a client that names it;
  * - `session.notices` and `session.compaction` too: v2 sends `notice` and `compaction_update` without
  *   a capability, and a v1 agent puts them into its messages as text for a client that names neither;
+ * - `subagents` too: v2 shows subagents as child sessions without a capability, and a v1 agent mixes
+ *   their tool calls into the session's own for a client that doesn't name it;
  * - `session.commands` has no v1 counterpart and is left out; `_meta` passes through.
  */
 export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
@@ -569,6 +573,7 @@ export function toV1ClientCapabilities(capabilities: unknown): JsonRecord {
   const out: JsonRecord = {
     fs: { readTextFile: false, writeTextFile: false },
     terminal: false,
+    subagents: {},
   };
   if (isRecord(caps.auth)) {
     out.auth = {
@@ -657,6 +662,15 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         }
       });
     }
+  };
+
+  /** The parents of the subagents' sessions, by the subagent's session id. */
+  const parents = new Map<string, string>();
+  /** `sessionId` and the sessions above it. */
+  const lineage = (sessionId: string): string[] => {
+    const line = [sessionId];
+    for (let up = parents.get(sessionId); up !== undefined && !line.includes(up); up = parents.get(up)) line.push(up);
+    return line;
   };
 
   const questionsOf = (sessionId: unknown) =>
@@ -807,7 +821,12 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       const result = isRecord(msg.result) ? msg.result : {};
 
       if (req.kind === "session_resume" && req.method === "session/load" && req.replay) {
-        // What a v2 agent sends after a replay: its end, and that no turn is running.
+        // What a v2 agent sends after a replay: its end, for the subagents too, and that no turn is running.
+        for (const child of parents.keys()) {
+          if (!lineage(child).includes(req.sessionId)) continue;
+          const params = { sessionId: child, update: { sessionUpdate: "replay_complete" } };
+          enqueueToClient({ jsonrpc: "2.0", method: "session/update", params });
+        }
         for (const update of [{ sessionUpdate: "replay_complete" }, { sessionUpdate: "state_update", state: "idle" }]) {
           enqueueToClient({ jsonrpc: "2.0", method: "session/update", params: { sessionId: req.sessionId, update } });
         }
@@ -896,7 +915,23 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         const session = getSession(sessionId);
         const update = msg.params.update;
         const kind = update.sessionUpdate;
-        if (loadingSilently.has(sessionId) && HISTORY_UPDATES.has(kind)) return;
+        const past = lineage(sessionId).some((id) => loadingSilently.has(id));
+        if (past && (HISTORY_UPDATES.has(kind) || (kind === "config_option_update" && parents.has(sessionId)))) return;
+
+        if (kind === "session_message") session.speaker = null;
+
+        if (kind === "subagent_update" && typeof update.sessionId === "string") {
+          const child = update.sessionId;
+          if (!parents.has(child) && child !== sessionId) parents.set(child, sessionId);
+          // Of the past, only that there is this subagent.
+          const { capabilities: _, state: __, ...known } = update;
+          enqueueToClient(past ? { ...msg, params: { ...msg.params, update: known } } : msg);
+          // A v2 agent withdraws by itself what the cancelled work had asked.
+          const { state } = update;
+          if (!past && isRecord(state) && state.state === "idle" && state.stopReason === "cancelled")
+            withdrawQuestions(questionsOf(child));
+          return;
+        }
 
         if (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk") {
           // Without message ids a new message starts after a tool call and when the speaker changes.

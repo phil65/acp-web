@@ -248,6 +248,11 @@ export interface CollectedToolCall {
   content: ContentBlock[];
   /** The tool call's `diff` content (files it changes, and a patch when the agent sends one). */
   diffs?: ToolCallDiff[];
+  /**
+   * The sessions it operates on (`session` content), such as the subagent that it stops. Only kept
+   * by `AcpSessionStore`.
+   */
+  sessions?: string[];
 }
 
 /** A tool call's `diff` content item. */

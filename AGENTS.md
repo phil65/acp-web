@@ -19,7 +19,7 @@ bun test test/ui.test.ts # one file
 - `src/v1-compat.ts`: translates v1 agents to v2 at the transport, so the rest only knows v2.
 - `src/byok-agent.ts`, `src/models.ts`, `src/quota.ts`: the in-browser agent.
 - `src/transports.ts` (browser), `src/stdio.ts`, `src/bridge.ts`, `src/cli.ts` (Node only).
-- `src/session-store.ts`: UI state without a framework; `src/react.ts` is a thin hook over it.
+- `src/session-store.ts`: UI state without a framework; `src/transcript.ts` folds the updates of one session (its own or a subagent's) into messages; `src/react.ts` is a thin hook over it.
 - `src/message-log.ts`: `MessageLog`, the raw messages of a transport; `src/ui/log.ts` shows it (the chat's `debug` option).
 - `src/ui/`: the drop-in chat (`acp-web/ui`).
 
@@ -49,6 +49,7 @@ publishes to npm through Trusted Publishing.
 |---|---|---|---|---|
 | Agent Client Protocol v2 | https://agentclientprotocol.com | `PROTOCOL_VERSION = 2`, schema release in `.repodeck.toml`, plus from v2.0.0-beta.7 / v1.38.0 the quota pool `url` (not session rewind), and token usage (`token_usage`, `cumulativeUsage`: upstream #3129, merged but in no schema release yet); v1 through the adapter (its `clientCapabilities` as in the v1 unstable schema of the `@agentclientprotocol/sdk` in `.repodeck.toml`) | `src/protocol.ts`, `src/client.ts`, `src/v1-compat.ts` | https://github.com/agentclientprotocol/agent-client-protocol/releases |
 | ACP session notices, session compaction (RFDs, completed) | https://agentclientprotocol.com/rfds/session-notices, https://agentclientprotocol.com/rfds/session-compaction | as in the schema release in `.repodeck.toml`: `notice`, `compaction_update` (in v2 `status` is a patch field), `compaction_summary_chunk`; v1's `session.notices` and `session.compaction` always named | `src/protocol.ts`, `src/session-store.ts`, `src/v1-compat.ts`, `src/ui/chat.ts` | the RFDs' revision histories |
+| ACP subagents (RFD, completed) | https://agentclientprotocol.com/protocol/v2/subagents | as in the schema release in `.repodeck.toml`: `subagent_update`, `session_message`, `session_message_chunk`, `session` tool content; v1's `subagents` always named. `additionalDirectories` is typed but not kept | `src/protocol.ts`, `src/session-store.ts`, `src/transcript.ts`, `src/v1-compat.ts`, `src/ui/chat.ts` | the RFD's revision history |
 | Claude Agent ACP adapter | https://github.com/agentclientprotocol/claude-agent-acp | the version in `.repodeck.toml`: what it sends as notices (hook messages, "Stop says: …") and for a compaction, and its `_meta.claudeCode` options | `src/session-store.ts`, `src/ui/chat.ts` | its releases |
 | ACP Streamable HTTP transport (RFD) | https://agentclientprotocol.com/rfds/streamable-http-websocket-transport | the commit in `.repodeck.toml` (connection + session `GET` streams, 202 POSTs, `DELETE`; no `Last-Event-ID` yet), as that `@agentclientprotocol/sdk`'s `AcpServer` speaks it; WebSocket upgrade not implemented | `src/transports.ts` (`createHttpSseTransport`) | the RFD's revision history; the SDK's `experimental/http-client` |
 | agentpool voice calls (ACP extension) | https://phil65.github.io/agentpool/advanced/acp-integration/ ("Voice Calls") | `_agentpool/realtime/*` with the `webrtc` transport | `src/ui/voice.ts` | agentpool's `docs/advanced/acp-integration.md` |

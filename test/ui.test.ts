@@ -3098,3 +3098,95 @@ describe("the agent's notices and compactions", () => {
     chat.destroy();
   });
 });
+
+describe("subagents", () => {
+  test("each has a card with its own conversation, a Stop button and named requests", async () => {
+    const sent: { id?: number; method?: string; params?: { sessionId?: string }; result?: unknown }[] = [];
+    let send = (_: object) => {};
+    const chat = mountAcpChat(host(), {
+      createTransport: () => {
+        const [client, side] = createMemoryTransportPair();
+        send = (m) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+        side.onMessage((raw) => {
+          const msg = raw as (typeof sent)[number];
+          sent.push(msg);
+          const { id, method } = msg;
+          if (method === "initialize")
+            send({ id, result: { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities: {} } });
+          if (method === "session/new") send({ id, result: { sessionId: "s" } });
+          if (method === "session/prompt") send({ id, result: { messageId: "u" } });
+        });
+        return client;
+      },
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+    });
+    const up = (sessionId: string, sessionUpdate: string, fields: object) =>
+      send({ method: "session/update", params: { sessionId, update: { sessionUpdate, ...fields } } });
+    const say = (sessionId: string, messageId: string, text: string) =>
+      up(sessionId, "agent_message", { messageId, content: [{ type: "text", text }] });
+    const calls: unknown[] = [];
+    chat.element.addEventListener("acp-tool-call", (e) => {
+      const { toolCall, subagent } = (e as CustomEvent).detail;
+      calls.push([toolCall.title, subagent]);
+    });
+    const root = chat.shadowRoot;
+    composerInput(chat).value = "hi";
+    root.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+    await until(() => sent.some((m) => m.method === "session/prompt"));
+
+    say("s", "m1", "I'll ask someone.");
+    up("s", "subagent_update", { sessionId: "c1", title: "Investigator", capabilities: { cancel: {} } });
+    const task = { senderSessionId: "s", recipientSessionId: "c1", content: [{ type: "text", text: "Find **it**" }] };
+    up("s", "session_message", { messageId: "t", ...task });
+    up("c1", "session_message", { messageId: "t", ...task });
+    up("c1", "state_update", { state: "running" });
+    up("c1", "tool_call_update", { toolCallId: "x", title: "Read a.ts", status: "in_progress" });
+    up("c1", "subagent_update", { sessionId: "c2", title: "Helper", state: { state: "running" } });
+    say("c2", "m1", "Helping.");
+    say("s", "m2", "Meanwhile.");
+
+    const card = () => root.querySelector<HTMLElement>(".msg-list > .subagent")!;
+    await until(() =>
+      card()?.querySelector(".subagent .subagent .msg-assistant .md")?.textContent?.includes("Helping."),
+    );
+    await until(() => root.querySelector(".msg-list")!.textContent!.includes("Meanwhile."));
+    const shown = Array.from(root.querySelector(".msg-list")!.children).filter((el) => !(el as HTMLElement).hidden);
+    expect(shown.map((el) => el.classList.item(1) ?? el.className)).toEqual([
+      ...["msg-user", "msg-assistant", "subagent", "msg-assistant"],
+    ]);
+    expect(card().querySelector(".subagent-name")!.textContent).toBe("Investigator");
+    expect(card().querySelector(".subagent-doing")!.textContent).toBe("Running Read a.ts…");
+    const asked = card().querySelector<HTMLDetailsElement>(".msg-session")!;
+    expect([asked.open, asked.querySelector("summary")!.textContent]).toEqual([true, "From the main agent"]);
+    expect(asked.querySelector(".md strong")!.textContent).toBe("it");
+    expect(calls).toEqual([["Read a.ts", "c1"]]);
+
+    const options = [{ optionId: "y", name: "Yes", kind: "allow_once" }];
+    send({ id: 9, method: "session/request_permission", params: { sessionId: "c1", title: "Run tests", options } });
+    await until(() => root.querySelector(".permission"));
+    expect(root.querySelector(".permission-title")!.textContent).toBe(
+      "The subagent “Investigator” wants to: Run tests",
+    );
+    root.querySelector<HTMLButtonElement>(".permission button.allow")!.click();
+    await until(() => sent.some((m) => m.id === 9 && m.result));
+
+    const stop = card().querySelector<HTMLButtonElement>(":scope > .subagent-stop")!;
+    expect(card().querySelector<HTMLElement>(".subagent .subagent .subagent-stop")!.hidden).toBe(true); // can't be cancelled
+    stop.click();
+    await until(() => sent.some((m) => m.method === "session/cancel"));
+    expect(sent.find((m) => m.method === "session/cancel")!.params).toEqual({ sessionId: "c1" });
+    up("s", "subagent_update", { sessionId: "c1", state: { state: "idle", stopReason: "cancelled" } });
+    const reply = { senderSessionId: "c1", recipientSessionId: "s", content: [{ type: "text", text: "Half of it" }] };
+    up("s", "session_message", { messageId: "r", ...reply });
+    await until(() => stop.hidden && root.querySelector(".msg-list > .msg-session:not([hidden])"));
+    expect(card().querySelector(".subagent-doing")!.textContent).toBe("Cancelled.");
+    const line = root.querySelector<HTMLDetailsElement>(".msg-list > .msg-session:not([hidden])")!;
+    expect([line.open, line.querySelector("summary")!.textContent]).toEqual([false, "From Investigator"]);
+
+    chat.newSession();
+    expect(root.querySelector(".msg-list")!.children).toHaveLength(0);
+    chat.destroy();
+  });
+});

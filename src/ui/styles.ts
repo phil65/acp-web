@@ -224,10 +224,27 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
   display: inline-grid; place-items: center; font-size: 10px; line-height: 1;
   color: var(--_muted); border: 1.5px solid currentColor;
 }
-.status.pending, .status.in_progress { border-color: color-mix(in srgb, var(--_accent) 30%, transparent); border-top-color: var(--_accent); animation: spin 0.9s linear infinite; }
+.status.pending, .status.in_progress { border-color: color-mix(in srgb, var(--_accent) 30%, transparent); border-top-color: var(--_accent); animation: spin 0.9s linear infinite; animation-play-state: var(--_spin, running); }
+.status.waiting { color: var(--_warn); }
 .status.completed { color: var(--_ok); }
 .status.failed { color: var(--_danger); }
 @keyframes spin { to { transform: rotate(360deg); } }
+.tool-about { color: var(--_muted); }
+.tool-about:empty { display: none; }
+/* A subagent: a card like a tool call's, with its own conversation in it. */
+.subagent { display: flex; align-items: flex-start; font-size: 1em; }
+.subagent > .tool-details { flex: 1; min-width: 0; }
+.subagent > .tool-details > summary { padding: 7px 10px; font-size: 0.95em; }
+.subagent-name { flex-shrink: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.subagent-doing { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--_muted); font-size: 0.92em; }
+.subagent-stop { margin: 4px 6px 4px 0; padding: 2px 8px; font-size: 0.85em; }
+.subagent-body { padding: 2px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+.subagent-about { color: var(--_muted); font-size: 0.92em; }
+.subagent-log { display: flex; flex-direction: column; gap: 10px; padding-left: 10px; border-left: 2px solid var(--_border); min-width: 0; }
+.subagent-log:empty { display: none; }
+.msg-session { color: var(--_muted); font-size: 0.9em; }
+.msg-session summary { cursor: pointer; user-select: none; }
+.msg-session .md { margin-top: 6px; max-height: 320px; overflow-y: auto; color: var(--_text); }
 .tool-body { padding: 0 10px 8px; display: flex; flex-direction: column; gap: 6px; }
 .tool-body pre {
   margin: 0; max-height: 200px; overflow: auto; padding: 6px 8px; border-radius: 6px;

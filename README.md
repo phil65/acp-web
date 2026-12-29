@@ -50,6 +50,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
 - **Notices and compaction (ACP session notices, session compaction)** — `notice`, `compaction_update` and `compaction_summary_chunk` updates are typed, a v1 agent is told that the client takes them (`session.notices`, `session.compaction`; v2 needs no capability), `AcpSessionStore` keeps them (`notices` with `dismissNotice(id)`, `compactions` with their place in the conversation), and the chat shows them: what a hook says as a line to close, a compaction as a line between the messages with its summary to open.
+- **Subagents (ACP subagent sessions)** — `subagent_update`, `session_message` and `session_message_chunk` updates are typed, a v1 agent is told that the client takes them (`subagents`; v2 needs no capability), `AcpSessionStore` keeps each subagent with its own conversation (`subagents`, `cancelSubagent(id)`), and the chat shows it as a card: what it does now, its task, tool calls and answer to open, a Stop button when the agent allows it, and its name on what it asks permission for.
 - **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), optional code highlighting (`@pierre/highlights`), tool calls with diffs, permission prompts, model options and usage; page functions as MCP tools in a few lines.
 - **Headless session store & React hook** — framework-agnostic `AcpSessionStore` (`subscribe` / `getSnapshot`) plus `useAcpSession` from `acp-web/react` (optional React ≥ 18 peer dependency, React StrictMode-safe).
 - **Zero-dep stdio-to-WebSocket CLI bridge** — `acp-web bridge --agent <cmd> --mcp "npx formcad mcp"` implemented directly over `node:http` + `node:crypto` with RFC 6455 framing, automatic MCP server injection for both v2 (`session/new`, `session/resume`, `session/fork` with `type: "stdio"`) and v1 (`session/new`, `session/load` untagged), `--unset-env`, `/health` endpoint, and explicit `Origin` allow-listing.
@@ -445,6 +446,18 @@ message. A v1 agent sends both only to a client that names `session.notices` and
 `session.compaction`, which the v1 layer always does; a client that reads neither `notices` nor
 `compactions` then doesn't get them as text in the answer either.
 
+**Subagents.** An agent that shows its subagents (Claude Code does) announces each as a child
+session, and its messages and tool calls come with that session's id. They are in `subagents`, in the
+order they were announced, and not in `messages`: `{ sessionId, parentSessionId, title, description,
+cwd, state, cancellable, messages, compactions, configOptions, context, after }`. `messages` has the
+same shape as the session's own, `after` is the id of the parent's message it follows, and
+`parentSessionId` is another subagent's for a nested one. `state` is the last `state_update`; `null`
+means that nothing is known now (a lost connection, a replayed conversation). A message with the role
+`session` is one between two sessions, such as a subagent's task or its answer, with
+`senderSessionId` and `recipientSessionId`. `cancelSubagent(sessionId)` stops one that is
+`cancellable`; the client can do nothing else with a subagent. A permission request of a subagent has
+its `sessionId`. The store's `onUpdate` only sees the session's own updates.
+
 ### 7. Drop-in Chat UI (`acp-web/ui`)
 
 A small chat sidebar for any page, built on `AcpSessionStore` and the standards underneath it:
@@ -691,7 +704,7 @@ leak in; restyle it with CSS custom properties on the element (`--acp-chat-bg`, 
 `-field`, `-border`, `-text`, `-muted`, `-accent`, `-accent-text`, `-link`, `-ok`, `-warn`,
 `-danger`, `-code-bg`, `-user-bg`, `-font`, `-mono`, `-font-size`, `-radius`), with `::part()`
 (`header`, `messages`, `composer`, `settings`, `tool-call`, `markdown`, `notice`, `agent-notice`,
-`compaction`, …) or the `styles` option.
+`compaction`, `subagent`, `session-message`, …) or the `styles` option.
 Unset properties follow `prefers-color-scheme` (or `theme`). Slots take your own elements:
 `header`, `empty`, `composer`, `footer` (`<button slot="header">`).
 

@@ -25,6 +25,7 @@ import {
   type AcpUiMessage,
   type AcpUiNotice,
   type AcpUiResource,
+  type AcpUiSubagent,
 } from "../session-store.js";
 import { createHttpSseTransport, createWebSocketTransport } from "../transports.js";
 import { VERSION } from "../version.js";
@@ -214,8 +215,9 @@ export interface AcpChatOptions {
 /** Events the chat dispatches on its element (`bubbles`, `composed`). */
 export interface AcpChatEventMap {
   "acp-message": CustomEvent<{ message: AcpUiMessage }>;
-  "acp-tool-call": CustomEvent<{ toolCall: CollectedToolCall }>;
-  "acp-tool-result": CustomEvent<{ toolCall: CollectedToolCall }>;
+  /** `subagent`: the `sessionId` of the subagent that makes the call (`toolCallId` is unique per session). */
+  "acp-tool-call": CustomEvent<{ toolCall: CollectedToolCall; subagent?: string }>;
+  "acp-tool-result": CustomEvent<{ toolCall: CollectedToolCall; subagent?: string }>;
   "acp-turn-end": CustomEvent<{ message: AcpUiMessage; stopReason: string }>;
   "acp-error": CustomEvent<{ message: string }>;
   "acp-connect": CustomEvent<{ snapshot: AcpSessionSnapshot }>;
@@ -366,7 +368,7 @@ const MAX_RESETS = 5;
 /** Longer input and output of a tool call shows shortened at first. */
 const TOOL_TEXT_CHARS = 4000;
 
-const STATUS_ICON: Record<string, string> = { completed: "✓", failed: "✕" };
+const STATUS_ICON: Record<string, string> = { completed: "✓", failed: "✕", waiting: "!" };
 
 const STOP_NOTES: Record<string, string> = {
   cancelled: "Cancelled.",
@@ -380,6 +382,8 @@ type ShownImage = AcpUiMessage["images"][number];
 
 interface ToolView {
   el: HTMLElement;
+  /** The subagents that the call is about. */
+  about: HTMLElement;
   diffs: HTMLElement;
   /** The `diffs` array the diff view shows. */
   diffSrc?: CollectedToolCall["diffs"] | null;
@@ -443,7 +447,56 @@ function compactionLabel({ status, error }: AcpUiCompaction): string {
   return `Compaction: ${status}`;
 }
 
+/** A subagent's card in the log of its parent; its own log opens on a click. */
+interface SubagentView {
+  el: HTMLElement;
+  status: HTMLElement;
+  name: HTMLElement;
+  doing: HTMLElement;
+  model: HTMLElement;
+  stop: HTMLButtonElement;
+  about: HTMLElement;
+  aboutMd: MarkdownView;
+  log: LogView;
+  shown: AcpUiSubagent | null;
+}
+
+/** The name of what an option is set to. */
+function choiceName(option: SessionConfigOption): string {
+  if (option.type !== "select") return String(option.currentValue);
+  const choices = (option.options ?? []).flatMap((e) => ("options" in e ? e.options : [e]));
+  return choices.find((c) => c.value === option.currentValue)?.name || option.currentValue;
+}
+
+/** What a subagent's card says about its work, and its icon (a class of `.status`). */
+function subagentState({ state, messages }: AcpUiSubagent): { label: string; icon: string } {
+  if (!state) return { label: "", icon: "" }; // nothing is known: only its past is there
+  if (state.state === "running") {
+    const calls = messages.at(-1)?.toolCalls ?? [];
+    const call = calls.find((t) => t.status === "pending" || t.status === "in_progress");
+    return { label: call ? `Running ${call.title}…` : "Working…", icon: "in_progress" };
+  }
+  if (state.state === "requires_action") return { label: "Needs an answer", icon: "waiting" };
+  if (state.state === "unknown") return { label: "Not known whether it still works", icon: "" };
+  if (state.state !== "idle") return { label: String((state as { state: unknown }).state), icon: "" };
+  if (state.stopReason === "error")
+    return { label: state.error?.message ? `Failed: ${state.error.message}` : "Failed", icon: "failed" };
+  if (state.stopReason && STOP_NOTES[state.stopReason]) return { label: STOP_NOTES[state.stopReason]!, icon: "" };
+  if (state.background?.length) return { label: "Waits for work in the background", icon: "waiting" };
+  return { label: "Done", icon: "completed" };
+}
+
+/** The messages of one session in the page: the chat's own, or those in a subagent's card. */
+interface LogView {
+  el: HTMLElement;
+  views: Map<string, MessageView>;
+  compactions: Map<string, CompactionView>;
+  subagents: Map<string, SubagentView>;
+}
+
 interface MessageView {
+  /** The subagent whose message it is; `null` for the session itself. */
+  owner: string | null;
   el: HTMLElement;
   message: AcpUiMessage | null;
   streaming: boolean;
@@ -546,8 +599,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let optionStatus = "";
   let optionSeq = 0;
   let optionPending = false;
-  const views = new Map<string, MessageView>();
-  const compactionViews = new Map<string, CompactionView>();
   let shownNotices: readonly AcpUiNotice[] | undefined;
   const pendingPermissions = new Set<{ el: HTMLElement; resolve: (r: RequestPermissionResponse) => void }>();
   const seenTools = new Map<string, string>();
@@ -836,6 +887,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   // Its messages (their text is drawn a frame after `render()`, images load later) and the list itself.
   const list = followEnd(messagesEl);
+  const mainLog = logView(listEl);
 
   const preset = () => findPreset(providers, settings.provider);
   const ready = () => settingsReady(settings, providers);
@@ -1295,8 +1347,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     for (const p of pendingPermissions) p.resolve({ outcome: { outcome: "cancelled" } });
     pendingPermissions.clear();
     permissionsEl.replaceChildren();
-    for (const view of views.values()) dropView(view);
-    views.clear();
+    clearLog(mainLog);
     seenTools.clear();
     endedTurns.clear();
     announced.clear();
@@ -1331,7 +1382,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     return new Promise((resolve) => {
       const subject = params.subject;
       const what = params.title || (subject?.type === "tool_call" ? subject.toolCall?.title : "") || "an action";
-      const title = h("div", { class: "permission-title" }, "The agent wants to: ");
+      const title = h("div", { class: "permission-title" });
+      const asking = subagentOf(params.sessionId);
+      if (!asking) title.append("The agent wants to: ");
+      else if (!asking.title) title.append("A subagent wants to: ");
+      else title.append("The subagent “", visibleText(asking.title), "” wants to: ");
       title.append(visibleText(what));
       const body = h("div", { class: "permission-body", tabindex: "0" }, title);
       if (params.description) {
@@ -1487,7 +1542,47 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     );
   }
 
-  function assistantView(): MessageView {
+  const subagentOf = (sessionId: string | null | undefined): AcpUiSubagent | undefined =>
+    snapshot?.subagents.find((s) => s.sessionId === sessionId);
+
+  /** What a session is called in the text. */
+  function sessionName(sessionId: string | null | undefined): string {
+    if (!sessionId) return "another session";
+    const subagent = subagentOf(sessionId);
+    if (subagent) return subagent.title || "a subagent";
+    return sessionId === snapshot?.sessionId ? "the main agent" : "another session";
+  }
+
+  /** A message between two sessions: whom it is from or to, and its text on a click. */
+  function sessionMessageView(owner: string | null): MessageView {
+    const textEl = h("div", { class: "md", part: "markdown" });
+    const images = h("div", { class: "gallery" });
+    const meta = h("summary");
+    // Open in a subagent's card: what it was asked to do, and its answer.
+    const open = owner !== null;
+    const el = h("details", { class: "msg-session", part: "session-message", open }, meta, textEl, images);
+    const md = renderMarkdown(textEl, markdownOptions);
+    return { owner, el, message: null, streaming: false, md, textEl, images, shownImages: [], meta };
+  }
+
+  function updateSessionMessage(view: MessageView, m: AcpUiMessage, first: boolean): void {
+    const own = view.owner ?? snapshot?.sessionId;
+    const { senderSessionId: from, recipientSessionId: to } = m;
+    const sent = Boolean(from) && from === own;
+    setText(
+      view.meta!,
+      sent ? `To ${sessionName(to)}` : from || to === own ? `From ${sessionName(from)}` : "Message between sessions",
+    );
+    // The card of the subagent begins with the same text.
+    view.el.hidden = sent && first && Boolean(subagentOf(to)?.messages.some((other) => other.role === "session"));
+    if (view.message === m) return;
+    view.message = m;
+    view.md!.update(m.text, false);
+    showImages(view.images!, view.shownImages!, m.images, "Image");
+    view.shownImages = m.images;
+  }
+
+  function assistantView(owner: string | null): MessageView {
     const thoughtPre = h("pre");
     const thought = h("details", { class: "thought" }, h("summary", { text: "Reasoning" }), thoughtPre);
     const tools = h("div", { class: "tools" });
@@ -1506,6 +1601,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       meta,
     );
     return {
+      owner,
       el,
       message: null,
       streaming: false,
@@ -1577,12 +1673,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       const status = h("span", { class: "status" });
       const name = h("span", { class: "tool-name" });
       const body = h("div", { class: "tool-body" });
-      const details = h("details", { class: "tool-details" }, h("summary", {}, status, name), body);
+      const about = h("span", { class: "tool-about" });
+      const details = h("details", { class: "tool-details" }, h("summary", {}, status, name, about), body);
       const custom = h("div", { class: "tool-custom" });
       const diffs = h("div", { class: "tool-diffs" });
       const gallery = h("div", { class: "gallery" });
       const el = h("div", { class: "tool", part: "tool-call" }, details, diffs, custom, gallery);
-      tv = { el, diffs, diffSrc: undefined, status, name, body, custom, gallery, images: [], last: null };
+      tv = { el, about, diffs, diffSrc: undefined, status, name, body, custom, gallery, images: [], last: null };
       view.toolViews!.set(tc.toolCallId, tv);
       view.tools!.append(el);
     }
@@ -1593,6 +1690,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     tv.status.textContent = STATUS_ICON[tc.status] ?? "";
     tv.status.title = tc.status;
     tv.name.textContent = tc.title || tc.name || tc.toolCallId;
+    tv.about.textContent = (tc.sessions ?? []).map((id) => `→ ${sessionName(id)}`).join(" ");
     const parts: HTMLElement[] = [];
     if (tc.rawInput !== undefined && tc.rawInput !== null) {
       parts.push(
@@ -1622,11 +1720,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         tv.custom.textContent = `Tool renderer failed: ${errorText(err)}`;
       }
     }
-    const before = seenTools.get(tc.toolCallId);
-    if (before === undefined && !replaying) emit("acp-tool-call", { toolCall: tc });
+    const detail = { toolCall: tc, ...(view.owner !== null ? { subagent: view.owner } : {}) };
+    const key = JSON.stringify([view.owner, tc.toolCallId]);
+    const before = seenTools.get(key);
+    if (before === undefined && !replaying) emit("acp-tool-call", detail);
     if (!replaying && before !== tc.status && (tc.status === "completed" || tc.status === "failed"))
-      emit("acp-tool-result", { toolCall: tc });
-    seenTools.set(tc.toolCallId, tc.status);
+      emit("acp-tool-result", detail);
+    seenTools.set(key, tc.status);
   }
 
   function updateAssistant(view: MessageView, m: AcpUiMessage, streaming: boolean): void {
@@ -1650,7 +1750,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     view.note!.hidden = !view.note!.textContent;
     view.meta!.textContent = m.usage ? formatTurnUsage(m.usage) : "";
     view.meta!.hidden = !m.usage;
-    if (ended && !endedTurns.has(m.id)) {
+    if (ended && view.owner === null && !endedTurns.has(m.id)) {
       endedTurns.add(m.id);
       if (replaying) return;
       emit("acp-message", { message: m });
@@ -1683,7 +1783,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   /** One of the agent's notices, with a button that closes it. */
   function noticeView(notice: AcpUiNotice): HTMLElement {
-    const title = notice.count > 1 ? `${notice.title} (${notice.count}×)` : notice.title;
+    const text = notice.subagent ? `${sessionName(notice.subagent)}: ${notice.title}` : notice.title;
+    const title = notice.count > 1 ? `${text} (${notice.count}×)` : text;
     return h(
       "div",
       {
@@ -1709,51 +1810,167 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     );
   }
 
+  function subagentView(sessionId: string): SubagentView {
+    const status = h("span", { class: "status" });
+    const name = h("span", { class: "subagent-name" });
+    const doing = h("span", { class: "subagent-doing" });
+    const model = h("div", { class: "small muted" });
+    const about = h("div", { class: "md subagent-about", part: "markdown" });
+    const messages = h("div", { class: "subagent-log" });
+    const stop = h("button", {
+      type: "button",
+      class: "subagent-stop",
+      text: "Stop",
+      onclick: () => store?.cancelSubagent(sessionId).catch(() => {}), // the lost connection shows by itself
+    });
+    const details = h(
+      "details",
+      { class: "tool-details" },
+      h("summary", {}, status, name, doing),
+      h("div", { class: "subagent-body" }, about, model, messages),
+    );
+    const el = h("div", { class: "tool subagent", part: "subagent" }, details, stop);
+    const aboutMd = renderMarkdown(about, markdownOptions);
+    return { el, status, name, doing, model, stop, about, aboutMd, log: logView(messages), shown: null };
+  }
+
+  function updateSubagent(view: SubagentView, subagent: AcpUiSubagent): void {
+    const { title, description, state, cancellable, configOptions } = subagent;
+    const { shown } = view;
+    const works = state?.state === "running" || state?.state === "requires_action";
+    if (shown !== subagent) {
+      view.shown = subagent;
+      const { label, icon } = subagentState(subagent);
+      view.el.dataset.state = state?.state ?? "";
+      // Without a known state, its unfinished calls are not known to run either.
+      view.el.style.setProperty("--_spin", state && state.state !== "unknown" ? "running" : "paused");
+      view.status.className = `status ${icon}`;
+      setText(view.status, STATUS_ICON[icon] ?? "");
+      setText(view.name, title || "Subagent");
+      setText(view.doing, label);
+      view.doing.title = label;
+      view.stop.setAttribute("aria-label", `Stop ${title || "the subagent"}`);
+      view.stop.hidden = !cancellable || !works;
+      if (description !== shown?.description) view.aboutMd.update(description ?? "", false);
+      view.about.hidden = !description;
+      const model = configOptions.find((o) => o.type === "select" && o.category === "model");
+      setText(view.model, model ? `${model.name}: ${choiceName(model)}` : "");
+      view.model.hidden = !model;
+    }
+    updateLog(view.log, subagent.sessionId, subagent, works);
+  }
+
+  function logView(el: HTMLElement): LogView {
+    return { el, views: new Map(), compactions: new Map(), subagents: new Map() };
+  }
+
   function dropView(view: MessageView): void {
     view.md?.dispose();
     list.unobserve(view.el);
     view.el.remove();
   }
 
-  function render(): void {
-    if (destroyed) return;
-    const snap = snapshot;
-    const messages = snap?.messages ?? [];
-    const working = Boolean(preparing) || snap?.status === "streaming" || snap?.status === "connecting";
+  function dropCompaction(view: CompactionView): void {
+    view.md.dispose();
+    list.unobserve(view.el);
+    view.el.remove();
+  }
 
-    // Messages, in order; a compaction stands behind the message it follows.
-    const compactions = snap?.compactions ?? [];
+  function dropSubagent(view: SubagentView): void {
+    view.aboutMd.dispose();
+    clearLog(view.log);
+    list.unobserve(view.el);
+    view.el.remove();
+  }
+
+  function clearLog(log: LogView): void {
+    for (const view of log.views.values()) dropView(view);
+    for (const view of log.compactions.values()) dropCompaction(view);
+    for (const view of log.subagents.values()) dropSubagent(view);
+    log.views.clear();
+    log.compactions.clear();
+    log.subagents.clear();
+  }
+
+  /** Every Markdown view and diff of a log again, once the highlighter is there. */
+  function refreshLog(log: LogView): void {
+    for (const view of log.compactions.values()) view.md.refresh?.();
+    for (const view of log.views.values()) {
+      view.md?.refresh?.();
+      for (const tv of view.toolViews?.values() ?? []) {
+        if (tv.last?.diffs?.length) {
+          tv.diffSrc = null;
+          renderDiffs(tv, tv.last);
+        }
+      }
+    }
+    for (const view of log.subagents.values()) {
+      view.aboutMd.refresh?.();
+      refreshLog(view.log);
+    }
+  }
+
+  /**
+   * Shows a session's messages in order; a compaction and a subagent's card stand behind the message
+   * they follow. `owner`: the subagent whose log it is, `null` for the chat's own.
+   */
+  function updateLog(
+    log: LogView,
+    owner: string | null,
+    { messages, compactions }: Pick<AcpUiSubagent, "messages" | "compactions">,
+    working: boolean,
+  ): void {
+    // One that has shown nothing and whose state nobody knows is not worth a card. Those of an
+    // earlier session (its agent could not go on with it) stay in the chat's own log.
+    const all = snapshot?.subagents ?? [];
+    const subagents = all.filter(
+      (s) =>
+        (s.state || s.messages.length > 0) &&
+        (owner === null ? !subagentOf(s.parentSessionId) : s.parentSessionId === owner),
+    );
     const known = new Set(messages.map((m) => m.id));
     let at = 0;
     const place = (el: HTMLElement) => {
-      if (listEl.children[at] !== el) listEl.insertBefore(el, listEl.children[at] ?? null);
+      if (log.el.children[at] !== el) log.el.insertBefore(el, log.el.children[at] ?? null);
       at++;
     };
-    const placeCompactions = (after: string | null) => {
+    // Before the first message, or its message is not there: at the top.
+    const follows = (item: { after: string | null }, id: string | null) =>
+      id === null ? item.after === null || !known.has(item.after) : item.after === id;
+    const placeFollowers = (id: string | null) => {
       for (const compaction of compactions) {
-        // Before the first message, or its message is not there: at the top.
-        if (after === null ? compaction.after !== null && known.has(compaction.after) : compaction.after !== after)
-          continue;
-        let view = compactionViews.get(compaction.id);
+        if (!follows(compaction, id)) continue;
+        let view = log.compactions.get(compaction.id);
         if (!view) {
           view = compactionView();
-          compactionViews.set(compaction.id, view);
+          log.compactions.set(compaction.id, view);
           list.observe(view.el);
         }
         updateCompaction(view, compaction);
         place(view.el);
       }
+      for (const subagent of subagents) {
+        if (!follows(subagent, id)) continue;
+        let view = log.subagents.get(subagent.sessionId);
+        if (!view) {
+          view = subagentView(subagent.sessionId);
+          log.subagents.set(subagent.sessionId, view);
+          list.observe(view.el);
+        }
+        updateSubagent(view, subagent);
+        place(view.el);
+      }
     };
-    placeCompactions(null);
-    const live = new Set<string>();
+    placeFollowers(null);
+    const recipients = new Set<string | null | undefined>();
     messages.forEach((m, i) => {
-      live.add(m.id);
-      let view = views.get(m.id);
+      let view = log.views.get(m.id);
       if (!view) {
-        view = m.role === "user" ? { el: userView(m, null), message: m, streaming: false } : assistantView();
-        views.set(m.id, view);
+        if (m.role === "user") view = { owner, el: userView(m, null), message: m, streaming: false };
+        else view = m.role === "session" ? sessionMessageView(owner) : assistantView(owner);
+        log.views.set(m.id, view);
         list.observe(view.el);
-        if (m.role === "user" && !announced.has(m.id)) {
+        if (m.role === "user" && owner === null && !announced.has(m.id)) {
           announced.add(m.id);
           if (!replaying) emit("acp-message", { message: m });
         }
@@ -1767,25 +1984,39 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         view.message = m;
       }
       if (m.role === "assistant") {
-        const streaming = snap?.status === "streaming" && i === messages.length - 1 && m.stopReason === undefined;
-        updateAssistant(view, m, streaming);
+        updateAssistant(view, m, working && i === messages.length - 1 && m.stopReason === undefined);
+      } else if (m.role === "session") {
+        updateSessionMessage(view, m, !recipients.has(m.recipientSessionId));
+        recipients.add(m.recipientSessionId);
       }
       place(view.el);
-      placeCompactions(m.id);
+      placeFollowers(m.id);
     });
-    for (const [id, view] of views) {
-      if (!live.has(id)) {
-        dropView(view);
-        views.delete(id);
-      }
+    for (const [id, view] of log.views) {
+      if (known.has(id)) continue;
+      dropView(view);
+      log.views.delete(id);
     }
-    for (const [id, view] of compactionViews) {
+    for (const [id, view] of log.compactions) {
       if (compactions.some((compaction) => compaction.id === id)) continue;
-      view.md.dispose();
-      list.unobserve(view.el);
-      view.el.remove();
-      compactionViews.delete(id);
+      dropCompaction(view);
+      log.compactions.delete(id);
     }
+    for (const [id, view] of log.subagents) {
+      if (subagents.some((subagent) => subagent.sessionId === id)) continue;
+      dropSubagent(view);
+      log.subagents.delete(id);
+    }
+  }
+
+  function render(): void {
+    if (destroyed) return;
+    const snap = snapshot;
+    const messages = snap?.messages ?? [];
+    const working = Boolean(preparing) || snap?.status === "streaming" || snap?.status === "connecting";
+
+    const compactions = snap?.compactions ?? [];
+    updateLog(mainLog, null, { messages, compactions }, snap?.status === "streaming");
 
     // Messages the agent has not taken yet.
     if (preparing !== shownPreparing || snap?.pending !== shownPending) {
@@ -2674,16 +2905,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   };
 
   const offHighlight = highlighter?.onLoad(() => {
-    for (const view of compactionViews.values()) view.md.refresh?.();
-    for (const view of views.values()) {
-      view.md?.refresh?.();
-      for (const tv of view.toolViews?.values() ?? []) {
-        if (tv.last?.diffs?.length) {
-          tv.diffSrc = null;
-          renderDiffs(tv, tv.last);
-        }
-      }
-    }
+    refreshLog(mainLog);
   });
 
   // ----- ghost text (optional: loaded only with the `ghost` option) -------------------------
@@ -2698,7 +2920,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           // Not while a turn runs (a parallel paid request, rate limits), nor with a menu open.
           idle: () =>
             !menu && !argsState && !preparing && snapshot?.status !== "streaming" && snapshot?.status !== "connecting",
-          messages: () => (snapshot?.messages ?? []).map((msg) => ({ role: msg.role, text: msg.text })),
+          messages: () =>
+            (snapshot?.messages ?? []).flatMap(({ role, text }) => (role === "session" ? [] : [{ role, text }])),
           emit,
           // The user's BYOK provider, in BYOK mode only (other modes have no key to use).
           byok: () =>

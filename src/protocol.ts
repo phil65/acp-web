@@ -1045,10 +1045,62 @@ export type SessionUpdate =
   | NoticeUpdate
   | CompactionUpdate
   | CompactionSummaryChunk
+  | SubagentUpdate
+  | SessionMessageUpdate
+  | SessionMessageChunk
   | {
       sessionUpdate: "replay_complete";
       _meta?: Meta | null;
     };
+
+/**
+ * Announces a subagent as a child session of the session that this update is for, or changes what is
+ * known of it (ACP "Subagents"). From then on the child's messages, tool calls and requests come with
+ * its own `sessionId`. A patch: a field left out stays, `null` clears it, a value replaces it as a
+ * whole. The client can't prompt, resume, close or configure a child.
+ */
+export interface SubagentUpdate {
+  sessionUpdate: "subagent_update";
+  /** The child, not the session of this update. */
+  sessionId: string;
+  /** The parent's name for it, plain text. */
+  title?: string | null;
+  /** Its role or purpose, Markdown; not the task it was given. */
+  description?: string | null;
+  /** What the client may send for it: `session/cancel` with `cancel`, else nothing. */
+  capabilities?: { cancel?: CapabilityMarker | null; _meta?: Meta | null } | null;
+  /** The child's own `state_update`, once more; from a v1 agent only here. */
+  state?: StateUpdate | null;
+  /** Where it works; `null` or never sent: where its parent does. */
+  cwd?: string | null;
+  additionalDirectories?: string[] | null;
+  _meta?: Meta | null;
+}
+
+/**
+ * A message between two sessions, such as the task of a subagent, in the transcript of the one that
+ * this update is for. The first one with an id makes an entry; later ones patch it.
+ */
+export interface SessionMessageUpdate {
+  sessionUpdate: "session_message";
+  messageId: string;
+  senderSessionId?: string | null;
+  recipientSessionId?: string | null;
+  /** On an incoming message: its `messageId` in the sender's transcript. */
+  senderMessageId?: string | null;
+  /** On an outgoing message: its `messageId` in the recipient's transcript. */
+  recipientMessageId?: string | null;
+  content?: ContentBlock[] | null;
+  _meta?: Meta | null;
+}
+
+/** One more block of a message between two sessions. */
+export interface SessionMessageChunk {
+  sessionUpdate: "session_message_chunk";
+  messageId: string;
+  content: ContentBlock;
+  _meta?: Meta | null;
+}
 
 /** How much a notice matters. Unknown values are shown as a plain notice. */
 export type NoticeSeverity = "info" | "warning" | "error" | string;

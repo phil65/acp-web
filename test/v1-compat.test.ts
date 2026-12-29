@@ -1075,6 +1075,7 @@ describe("ACP v1 compatibility transport", () => {
     expect(params.clientCapabilities).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      subagents: {},
       elicitation: { form: {}, url: {} },
       session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} },
     });
@@ -1104,6 +1105,7 @@ describe("ACP v1 compatibility transport", () => {
     expect(init.params.clientCapabilities).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      subagents: {},
       session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} },
     });
   });
@@ -1124,6 +1126,7 @@ describe("toV1ClientCapabilities", () => {
     ).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      subagents: {},
       auth: { terminal: true, _meta: { a: 1 } },
       elicitation: { form: {}, _meta: { b: 2 } },
       session: {
@@ -1141,6 +1144,7 @@ describe("toV1ClientCapabilities", () => {
   const EMPTY_V1_CAPS = {
     fs: { readTextFile: false, writeTextFile: false },
     terminal: false,
+    subagents: {},
     session: { tokenUsage: {}, configOptions: { boolean: {} }, notices: {}, compaction: {} },
   };
 
