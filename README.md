@@ -657,7 +657,7 @@ the extension in the client's capabilities. Servers that the agent connects to i
 
 - The page may call tools of its own server, but not those with `visibility: ["model"]`. Unless a tool has
   `readOnlyHint: true`, the chat asks the user first (always in the chat, also with `onPermissionRequest`).
-- Links open in a new tab, `http(s)` only and only after a click. What the page wants to say
+- Links open in a new tab, `http(s)` only and only after a click in the page. What the page wants to say
   (`app.sendMessage`) goes into the input; the user sends it.
 - The page belongs to the call that the agent names (`sessionId` and `toolCallId` of `mcp/message`; the BYOK agent
   and the Claude and Codex adapters send them). Without them the card stays a normal one. So it does after a
@@ -667,7 +667,8 @@ the extension in the client's capabilities. Servers that the agent connects to i
 *What the sandbox guarantees.* The page runs in a frame with an origin of its own that is nobody's: it can't reach
 the site's DOM, cookies or storage, nor navigate it, open windows or send forms. It loads from and connects to
 only the origins in `ui.csp` (`connectDomains`, `resourceDomains`, `frameDomains`, `baseUriDomains`), by default
-none, and can't leave for another address itself.
+none, and can't leave for another address itself, except for those in `frameDomains`: a page from there can take
+its place, without this CSP, and ask the chat for what it could. Name only origins there that you trust like the page.
 
 *What it doesn't.* Browsers have no working rule against WebRTC, and Firefox opens a bare connection for
 `<link rel="preconnect">`, so a hostile page could still send out what it was given: the tool's input and result, not

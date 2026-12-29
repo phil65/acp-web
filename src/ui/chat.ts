@@ -1187,6 +1187,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         const before = snapshot;
         snapshot = next.getSnapshot();
         if (before?.sessionId && snapshot.sessionId && before.sessionId !== snapshot.sessionId) {
+          unseenApps.clear();
           onConnected(toolServers, Boolean(prompt), inProcess);
           notices.unshift(`${agentName()} could not go on with the session: it doesn't know the messages before.`);
         }
@@ -1441,9 +1442,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       body.addEventListener("scroll", updateMore);
       body.addEventListener("toggle", updateMore, true); // a file of a diff was folded
 
+      const resized = typeof ResizeObserver === "function" ? new ResizeObserver(updateMore) : null;
+      const aborted = () => finish({ outcome: { outcome: "cancelled" } });
       const entry = { el: h("div"), resolve: (r: RequestPermissionResponse) => resolve(r) };
       const finish = (r: RequestPermissionResponse, click?: MouseEvent) => {
         if (!pendingPermissions.delete(entry)) return;
+        signal.removeEventListener("abort", aborted);
+        resized?.disconnect();
         // Not after a click or tap (`detail`): focusing the input would open a phone's keyboard.
         const focused = !click?.detail && entry.el.contains(root.activeElement);
         entry.el.remove();
@@ -1484,10 +1489,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         h("div", { class: "row" }, ...buttons),
       );
       pendingPermissions.add(entry);
-      signal.addEventListener("abort", () => finish({ outcome: { outcome: "cancelled" } }));
+      signal.addEventListener("abort", aborted);
       permissionsEl.append(entry.el);
       // Also runs when the chat is opened or its width changes.
-      if (typeof ResizeObserver === "function") new ResizeObserver(updateMore).observe(body);
+      resized?.observe(body);
       render();
       list.toEnd();
     });
@@ -1853,6 +1858,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     view.meta!.hidden = !m.usage;
     if (ended && view.owner === null && !endedTurns.has(m.id)) {
       endedTurns.add(m.id);
+      // What the agent did not report in its turn must not come up in a later call with the same id.
+      for (const key of unseenApps.keys()) if (JSON.parse(key)[0] === null) unseenApps.delete(key);
       if (replaying) return;
       emit("acp-message", { message: m });
       emit("acp-turn-end", { message: m, stopReason: m.stopReason });

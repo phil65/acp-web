@@ -134,7 +134,8 @@ export class AppServer implements McpHandlerLike {
     if (req.method !== "tools/call") return this.#handler.handleRequest(request, context);
 
     const name = String(req.params?.name ?? "");
-    const tool = this.#tools.get(name) ?? (await this.#list().catch(() => null))?.get(name);
+    // As it is now: a page may change its tools at any time.
+    const tool = (await this.#list().catch(() => this.#tools)).get(name);
     if (tool && !visibleTo(tool, "model"))
       return { jsonrpc: "2.0", id: req.id ?? null, error: { code: -32602, message: `Unknown tool: ${name}` } };
     const uri = tool?._meta?.ui?.resourceUri;

@@ -304,6 +304,28 @@ describe("the page of a tool (MCP Apps)", () => {
     chat.destroy();
   });
 
+  test("a page that never got its card is not in a later call with the same id", async () => {
+    const { chat, mcp, report, up, root } = await chatWith({ tools: [chart()] });
+    report("t0", "in_progress");
+    await mcp("tools/call", { name: "chart" }, ids); // never reported
+    up("s", "state_update", { state: "idle", stopReason: "end_turn" });
+    await tick();
+    up("s", "state_update", { state: "running" });
+    report("t1", "in_progress"); // another tool
+    await until(() => root.querySelector("[data-tool=t1]"));
+    await tick();
+    expect(frames(root)).toEqual([]);
+    chat.destroy();
+  });
+
+  test("a tool that is for pages only from now on is not there for the agent", async () => {
+    const { chat, mcp } = await chatWith({ tools: [chart()] });
+    await mcp("tools/list", {});
+    chat.addTool(chart({ ui: { visibility: ["app"] } }));
+    expect((await mcp("tools/call", { name: "chart" }, ids)).result.error.code).toBe(-32602);
+    chat.destroy();
+  });
+
   test("without ids there is no page, and an unknown session is refused", async () => {
     let calls = 0;
     const handler = () => `call ${++calls}`;
@@ -415,6 +437,16 @@ describe("the page of a tool (MCP Apps)", () => {
       expect(await saves[1]).toMatchObject({ isError: true });
       expect(ran.slice(1)).toEqual([["save", { n: 1 }]]);
 
+      // The tool gets what the question shows, and no more.
+      const hidden = Object.assign([], { n: 3 });
+      expect((await page.ask("tools/call", { name: "save", arguments: hidden })).error.code).toBe(-32602);
+      const within = page.ask("tools/call", { name: "save", arguments: { list: new Map([["n", 3]]) } });
+      await until(() => permission(root));
+      expect(permission(root)!.querySelector("pre")!.textContent).toBe('{\n  "list": {}\n}');
+      permission(root)!.querySelector<HTMLButtonElement>("button.allow")!.click();
+      await within;
+      expect(ran.pop()).toEqual(["save", { list: {} }]);
+
       // The question goes with its page.
       void page.say({ id: "late", method: "tools/call", params: { name: "save" } });
       await until(() => permission(root));
@@ -445,11 +477,19 @@ describe("the page of a tool (MCP Apps)", () => {
       const activation = { isActive: true };
       Object.defineProperty(navigator, "userActivation", { value: activation, configurable: true });
       const { chat, page } = await shown();
-      const link = (url: unknown) => page.ask("ui/open-link", { url });
+      let clicks = 0;
+      const link = async (url: unknown, clicked = true) => {
+        const id = `link-${++clicks}`;
+        page.say({ id, method: "ui/open-link", params: { url }, clicked });
+        await until(() => page.got.some((m) => m.id === id));
+        return page.got.find((m) => m.id === id)!;
+      };
       expect((await link("https://example.com/a?b")).result).toEqual({});
       expect(open.mock.calls).toEqual([["https://example.com/a?b", "_blank", "noopener,noreferrer"]]);
       for (const url of ["javascript:alert(1)", "data:text/html,x", "/relative", "file:///etc/passwd", 7])
         expect((await link(url)).error).toBeDefined();
+      // A click in the chat, not in the page.
+      expect((await link("https://example.com/", false)).error).toBeDefined();
       activation.isActive = false;
       expect((await link("https://example.com/")).error).toBeDefined();
       expect(open).toHaveBeenCalledTimes(1);

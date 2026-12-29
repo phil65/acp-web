@@ -82,7 +82,8 @@ tool calls going through the agent. `AppCall.server` is the place for it.
 - *The sandbox without a domain of its own.* A hostile page was tried in Chrome 159 and Firefox 161, some 50 ways out. In
   one `srcdoc` frame with the CSP in a `<meta>`, the page can navigate its own frame to any address and take data along.
   In two nested ones it can't: the outer has only our code, and its `frame-src` governs where the inner one goes. What is
-  left is WebRTC (Chrome) and a bare preconnect (Firefox).
+  left is WebRTC (Chrome) and a bare preconnect (Firefox). An origin in `frameDomains` is open to the page's own
+  frame as well: the page's CSP is the outer one's, so it can't allow the one without the other.
 - *The site's own CSP* is inherited. If it forbids inline scripts, the frame's script does not report and the card
   stays a normal one. A page served by the site could be used instead of `srcdoc` (an option for its address);
   nobody needs it yet.

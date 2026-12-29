@@ -48,6 +48,8 @@ interface RpcMessage {
   id?: unknown;
   method?: unknown;
   params?: Record<string, unknown> | null;
+  /** From the frame's own script, with `ui/open-link`. */
+  clicked?: unknown;
 }
 
 const refusal = (code: number, message: string) => Object.assign(new Error(message), { code });
@@ -91,7 +93,10 @@ function policy({ connectDomains, resourceDomains, frameDomains, baseUriDomains 
   ].join("; ");
 }
 
-/** The outer frame's script: the spec's sandbox proxy, which has the page already. */
+/**
+ * The outer frame's script: the spec's sandbox proxy, which has the page already. It says whether the
+ * user clicked in the page: here a click counts from the page, but not from the chat or its site.
+ */
 const PROXY = `(() => {
   const app = document.querySelector("iframe");
   addEventListener("message", ({ source, data }) => {
@@ -99,8 +104,10 @@ const PROXY = `(() => {
       const theme = data?.method === "ui/notifications/host-context-changed" && data.params?.theme;
       if (theme) document.documentElement.style.colorScheme = theme;
       app.contentWindow.postMessage(data, "*");
-    } else if (source === app.contentWindow && !String(data?.method).startsWith("ui/notifications/sandbox-"))
-      parent.postMessage(data, "*");
+    } else if (source === app.contentWindow && !String(data?.method).startsWith("ui/notifications/sandbox-")) {
+      const clicked = navigator.userActivation?.isActive === true;
+      parent.postMessage(data?.method === "ui/open-link" ? { ...data, clicked } : data, "*");
+    }
   });
   parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/sandbox-proxy-ready", params: {} }, "*");
 })()`;
@@ -245,7 +252,11 @@ export function showMcpApp({ element, call, chat, confirm, propose }: McpAppFram
     if (ready && call.outcome) notify(call.outcome.method, call.outcome.params);
   };
 
-  async function callTool({ name, arguments: input = {} }: Record<string, unknown>): Promise<unknown> {
+  async function callTool({ name, arguments: args = {} }: Record<string, unknown>): Promise<unknown> {
+    if (!args || typeof args !== "object" || Array.isArray(args))
+      throw refusal(-32602, "The arguments of a tool are an object");
+    // As JSON: `postMessage` also brings a `Map` and the like, of which the question would show nothing.
+    const input: unknown = JSON.parse(JSON.stringify(args));
     const wanted = typeof name === "string" ? await server.appTool(name) : null;
     if (!wanted) throw refusal(-32602, `This page can't call a tool ${String(name)}`);
     if (wanted.annotations?.readOnlyHint !== true) {
@@ -258,12 +269,12 @@ export function showMcpApp({ element, call, chat, confirm, propose }: McpAppFram
     return server.request("tools/call", { name, arguments: input });
   }
 
-  function openLink(url: unknown): void {
+  function openLink(url: unknown, clicked: boolean): void {
     const target = typeof url === "string" && URL.canParse(url) ? new URL(url) : null;
     if (target?.protocol !== "https:" && target?.protocol !== "http:")
       throw refusal(-32000, "Only http and https links can be opened");
-    // A click in the page counts for the pages around it too.
-    if (navigator.userActivation && !navigator.userActivation.isActive)
+    // The second: one click opens one link.
+    if (!clicked || navigator.userActivation?.isActive === false)
       throw refusal(-32000, "A link opens only when the user clicks something");
     window.open(target.href, "_blank", "noopener,noreferrer");
   }
@@ -279,7 +290,7 @@ export function showMcpApp({ element, call, chat, confirm, propose }: McpAppFram
     propose(text.slice(0, MAX_MESSAGE_CHARS));
   }
 
-  async function answer(method: string, params: Record<string, unknown>): Promise<unknown> {
+  async function answer(method: string, params: Record<string, unknown>, clicked: boolean): Promise<unknown> {
     switch (method) {
       case "ui/initialize":
         told = {};
@@ -294,7 +305,7 @@ export function showMcpApp({ element, call, chat, confirm, propose }: McpAppFram
       case "tools/call":
         return callTool(params);
       case "ui/open-link":
-        openLink(params.url);
+        openLink(params.url, clicked);
         return {};
       case "ui/message":
         say(params);
@@ -330,7 +341,7 @@ export function showMcpApp({ element, call, chat, confirm, propose }: McpAppFram
       const { id, method } = data;
       const params = data.params && typeof data.params === "object" ? data.params : {};
       if (typeof id !== "string" && typeof id !== "number") return heard(method, params);
-      answer(method, params).then(
+      answer(method, params, data.clicked === true).then(
         (result) => post({ id, result }),
         (err: unknown) => {
           const { code, message } = err as { code?: unknown; message?: string };
