@@ -34,7 +34,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **ACP v2-first `AcpClient`** — speaks `PROTOCOL_VERSION = 2` (`initialize` with `info`/`capabilities`, `session/new`, `session/resume`, `session/prompt`, `session/cancel`, `session/list`, `session/close`, `session/options`, `session/set_config_option`), tracks `client.agentCapabilities`, streams v2 `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call_update`, `tool_call_content_chunk`, `state_update`, `plan_update`, `usage_update` (a patch: `applyUsageUpdate`), `token_usage`, `session_info_update`, `config_option_update`), and resolves `prompt()` on the turn's `idle` `state_update` (rejecting with `AcpError` on `stopReason: "error"`). The turn's `usage` is its `token_usage` updates added up, or the idle state's `usage` from an agent that does not send those. `onNotification(method, params)` sees every agent notification (e.g. `auth/status_update` or `_`-extensions).
 - **Quota status (unstable ACP RFD)** — `client.quotaStatus()` (`quota/status`, gated on the agent's `capabilities.quota`), `client.quota` (the snapshot held: the last result or `quota/status_update`, in arrival order) and `onQuotaStatus(listener)`; `AcpSessionStore` fetches it after `initialize` and keeps it current as `quota`. The BYOK agent reports OpenRouter's credits, key limit, budgets and free-model requests, and turns OpenRouter's spent-limit errors into `QUOTA_EXCEEDED` (-32003).
 - **Transparent ACP v1 compatibility layer** — applied automatically inside `AcpClient` for every transport (`wrapV1CompatTransport`). Real v2 agents pass straight through untouched; v1 agents (`protocolVersion: 1`, or v1-shaped servers echoing `2` with `agentInfo`/`agentCapabilities` and no `info`) are translated in place (config options, models/modes, prompt lifecycle, `tool_call` → `tool_call_update`, v1 diffs, `plan` → `plan_update`, `session/request_permission` `toolCall` → `title` + `subject`, capability flags including `quota` and `auth.status`). Since the agent's version is unknown until it answers, `initialize` also carries v1's `clientCapabilities` and `clientInfo`, mapped from v2's `capabilities` and `info` (`toV1ClientCapabilities`: elicitation, prompt suggestions, `auth.terminal`, and `session.tokenUsage`, without which a v1 agent sends no `token_usage`; `fs` and `terminal` are `false`), so a v1 agent such as Antigravity asks its questions through `elicitation/create`; a v2 agent ignores them (as the spec requires), and one that rejects them as invalid params gets `initialize` again without them. A v1 `usage_update` (always `used` + `size`) is a full v2 patch and passes through.
-- **Spec MCP over ACP (`mcpServers` / `mcp/message`)** — pass client-side `McpHandlerLike` servers to `new AcpClient(transport, { mcpServers })`. Each gets a unique `serverId` and is automatically declared as `{ type: "acp", name, serverId }` on `session/new` and `session/resume` whenever the agent advertises `capabilities.session.mcp.acp` (or v1 `mcpCapabilities.acp`). Incoming `mcp/message` requests return `{ result }` or `{ error }` per `MessageMcpResponse`; incoming notifications are forwarded without replying.
+- **Spec MCP over ACP (`mcpServers` / `mcp/message`)** — pass client-side `McpHandlerLike` servers to `new AcpClient(transport, { mcpServers })`. Each gets a unique `serverId` and is automatically declared as `{ type: "acp", name, serverId }` on `session/new` and `session/resume` whenever the agent advertises `capabilities.session.mcp.acp` (or v1 `mcpCapabilities.acp`). Incoming `mcp/message` requests return `{ result }` or `{ error }` per `MessageMcpResponse`; incoming notifications are forwarded without replying. A handler gets the `sessionId` and `toolCallId` that the agent names as its second argument (`McpRequestContext`).
 - **Session options before a session exists** — `client.sessionOptions({ cwd })` (`session/options`, gated on the agent's `capabilities.session.options`; `client.supportsSessionOptions`) returns the config options and commands a session would start with, for a model or mode picker shown before the first prompt. Pass `configOptions` to `newSession()` / `resumeSession()` to start with chosen values: they go with the setup request when the agent advertises the capability, and become one `session/set_config_option` each otherwise (v1 agents' `models` / `modes` included). An entry the agent does not know or accept is ignored either way, so read the values the session has from the response's `configOptions`. The BYOK agent supports both.
   For an agent without `session/options` (Antigravity) use `client.probeSessionOptions({ cwd })`: it asks the same where it can, and otherwise starts a session without MCP servers, never prompts it and deletes or closes it again. It needs no `initialize()` before, has a time limit (`timeoutMs`, `signal`), and passes the agent's "Authentication required" error (`-32000`) on. With `perModel: true` it also selects each model in that session once and returns the options (e.g. thought levels) each one has as `byModel`; an agent that answers `session/options` is not walked through, so `byModel` then has its default model only.
 
@@ -532,7 +532,7 @@ chat.open();
 | Option | |
 | --- | --- |
 | `systemPrompt` | string or function; sent as ACP `systemPrompt` (BYOK included) |
-| `tools`, `chat.addTool(tool)` | page tools (MCP tools): `{ name, description?, inputSchema?, handler(args) }` |
+| `tools`, `chat.addTool(tool)` | page tools (MCP tools): `{ name, description?, inputSchema?, annotations?, ui?, handler(args) }` (`ui`: see *A page for a tool* below) |
 | `mcpServers` | full MCP servers by name, or a function giving them before each connect |
 | `prompts`, `chat.addPrompt(prompt)` | prompt templates (MCP prompts) in the `/` menu: `{ name, title?, description?, arguments?, template }` |
 | `resources`, `chat.addResource(resource)` | resources (MCP resources) for the `@` picker: `{ uri, name, title?, description?, mimeType?, read() }` |
@@ -622,6 +622,59 @@ A `template` is a string with `{arg}` placeholders or a function `(args) => stri
 Page prompts and resources are text in the chat: names, descriptions and values are never
 interpreted as HTML.
 
+**A page for a tool (MCP Apps).** A tool may bring an HTML page that the chat shows in the tool's card, e.g. a
+chart, a form or a 3D viewer ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps)):
+
+```ts
+mountAcpChat(el, {
+  tools: [
+    {
+      name: "show_sales",
+      description: "Shows the user a chart of a month's sales",
+      inputSchema: { type: "object", properties: { month: { type: "string" } } },
+      handler: ({ month }) => ({ rows: sales(month) }), // the agent reads it as JSON, the page as `structuredContent`
+      ui: chartHtml, // or { html, csp, visibility }
+    },
+    // Only for pages: the agent doesn't see it. Read-only, so the user isn't asked.
+    { name: "refresh", handler: () => ({ rows: sales() }), annotations: { readOnlyHint: true }, ui: { visibility: ["app"] } },
+  ],
+});
+```
+
+`chartHtml` is a whole document. It speaks the MCP Apps protocol, most easily with the `App` class of
+`@modelcontextprotocol/ext-apps`, bundled into the page:
+
+```ts
+const app = new App({ name: "sales", version: "1.0.0" });
+app.ontoolinput = ({ arguments: input }) => setTitle(input.month);
+app.ontoolresult = ({ structuredContent }) => draw(structuredContent.rows);
+await app.connect(); // then app.getHostContext(): theme, colors, fonts
+refreshButton.onclick = async () => draw((await app.callServerTool({ name: "refresh" })).structuredContent.rows);
+```
+
+Servers in `mcpServers` do the same with `_meta.ui.resourceUri` on the tool and `resources/read`; they hear of
+the extension in the client's capabilities. Servers that the agent connects to itself can't show pages yet.
+
+- The page may call tools of its own server, but not those with `visibility: ["model"]`. Unless a tool has
+  `readOnlyHint: true`, the chat asks the user first (always in the chat, also with `onPermissionRequest`).
+- Links open in a new tab, `http(s)` only and only after a click. What the page wants to say
+  (`app.sendMessage`) goes into the input; the user sends it.
+- The page belongs to the call that the agent names (`sessionId` and `toolCallId` of `mcp/message`; the BYOK agent
+  and the Claude and Codex adapters send them). Without them the card stays a normal one. So it does after a
+  reload or `resume()`, since the agent's replay does not have the page's result, and when the page can't be shown (a
+  `console.warn` says why).
+
+*What the sandbox guarantees.* The page runs in a frame with an origin of its own that is nobody's: it can't reach
+the site's DOM, cookies or storage, nor navigate it, open windows or send forms. It loads from and connects to
+only the origins in `ui.csp` (`connectDomains`, `resourceDomains`, `frameDomains`, `baseUriDomains`), by default
+none, and can't leave for another address itself.
+
+*What it doesn't.* Browsers have no working rule against WebRTC, and Firefox opens a bare connection for
+`<link rel="preconnect">`, so a hostile page could still send out what it was given: the tool's input and result, not
+the site's data. It can use the CPU, and show anything in its card. It has no camera, microphone, storage or
+`eval`. The site's own CSP applies to the page as well: one that forbids inline scripts leaves the normal card, and one that
+limits `connect-src` or `img-src` limits the page too.
+
 **Voice calls.** With an agent that offers them the composer has a "Talk" button: the user speaks
 with the agent, sees what was said above the input, and what they ask for runs as turns of the
 session, permission prompts included. [agentpool](https://github.com/phil65/agentpool)'s Codex agent does
@@ -703,7 +756,7 @@ a drawer (`closable`), or a section of the page. It renders in a shadow root, so
 leak in; restyle it with CSS custom properties on the element (`--acp-chat-bg`, `-surface`,
 `-field`, `-border`, `-text`, `-muted`, `-accent`, `-accent-text`, `-link`, `-ok`, `-warn`,
 `-danger`, `-code-bg`, `-user-bg`, `-font`, `-mono`, `-font-size`, `-radius`), with `::part()`
-(`header`, `messages`, `composer`, `settings`, `tool-call`, `markdown`, `notice`, `agent-notice`,
+(`header`, `messages`, `composer`, `settings`, `tool-call`, `tool-app`, `markdown`, `notice`, `agent-notice`,
 `compaction`, `subagent`, `session-message`, …) or the `styles` option.
 Unset properties follow `prefers-color-scheme` (or `theme`). Slots take your own elements:
 `header`, `empty`, `composer`, `footer` (`<button slot="header">`).

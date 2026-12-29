@@ -61,7 +61,7 @@ RFD. Today that is the only way in for bridge agents.
 
 ## MCP Apps: a tool's page in the chat
 
-Status: planned, not started (2026-12-29). Step 1 begins on the owner's word.
+Status: step 1 is built (2026-12-29; README, "A page for a tool"). Step 2 waits for the adapters.
 
 **What:** a tool may name a page (`_meta.ui.resourceUri`, a `ui://` resource with the MIME type
 `text/html;profile=mcp-app`) that the host shows with its result in a sandboxed iframe, e.g. a chart, a
@@ -72,24 +72,32 @@ can call tools of its server through the host.
 
 | The MCP server runs | Possible | Why |
 | --- | --- | --- |
-| in the page (page tools, MCP over ACP) | now, with any agent that takes them | acp-web is the server's side of `mcp/message`: it has the tool's metadata, the page and the full result. The MCP-over-ACP RFD says that the Claude and Codex adapters send `sessionId` and `toolCallId` with `tools/call`, which ties a result to its tool call; `AcpClient` does not read them yet. |
+| in the page (page tools, MCP over ACP) | yes, with any agent that takes them | acp-web is the server's side of `mcp/message`: it has the tool's metadata, the page and the full result. The Claude and Codex adapters send `sessionId` and `toolCallId` with `tools/call`, which ties a result to its tool call. |
 | at the agent (stdio, HTTP) | not yet | The agent holds the connection and ACP has no standard for it. Open pull requests share one contract: `_meta.mcpApps` in the capabilities, `_meta.mcpApp` (`server`, `tool`, `resourceUri`, `toolResult`) on the tool call, `_session/mcp/resources/read` and `_session/mcp/tools/call` (`checkPermissions`): claude-agent-acp [#1718](https://github.com/agentclientprotocol/claude-agent-acp/pull/1718) and [#1938](https://github.com/agentclientprotocol/claude-agent-acp/pull/1938) (a smaller one with the same contract), codex-acp [#813](https://github.com/agentclientprotocol/codex-acp/pull/813). |
 
-**Steps:**
-1. Servers in the page: page tools and `McpHandlerLike` servers may name a `ui://` page; the chat shows
-   it in the tool's card, also in a subagent's. The host part is a chunk of its own that loads on first use.
-2. Servers at the agent, once one of the pull requests is merged: the same view, with the page and its
-   tool calls going through the agent.
+**Step 2:** servers at the agent, once one of the pull requests is merged: the same view, with the page and its
+tool calls going through the agent. `AppCall.server` is the place for it.
 
-**Model:** contexter has a complete host (`src/components/tool-invocation/mcp-app-frame.tsx`,
-`src/lib/ai/mcp/mcp-apps.ts`, its `docs/mcp.md`, "MCP Apps"): the official `AppBridge` of
-`@modelcontextprotocol/ext-apps`, tool calls of a page ask the user unless they are read-only, links
-only http(s) in a new tab, and what a page wants to say goes into the input box, never out by itself.
+**Answered:**
+- *The sandbox without a domain of its own.* A hostile page was tried in Chrome 159 and Firefox 161, some 50 ways out. In
+  one `srcdoc` frame with the CSP in a `<meta>`, the page can navigate its own frame to any address and take data along.
+  In two nested ones it can't: the outer has only our code, and its `frame-src` governs where the inner one goes. What is
+  left is WebRTC (Chrome) and a bare preconnect (Firefox).
+- *The site's own CSP* is inherited. If it forbids inline scripts, the frame's script does not report and the card
+  stays a normal one. A page served by the site could be used instead of `srcdoc` (an option for its address);
+  nobody needs it yet.
+- *`AppBridge` or our own:* our own, about 7 KB minified in a chunk that loads with the first page. The tests run the official
+  `App` class against it.
 
-**Open questions:**
-- The sandbox. contexter serves it from a domain of its own; acp-web is a library and has none. To
-  find out: whether an `<iframe sandbox="allow-scripts">` with `srcdoc` (an opaque origin) and the
-  page's CSP in a `<meta>` is enough, and what the embedding page's own CSP does to it.
-- `AppBridge` or a small implementation of our own: ext-apps 2 has `@modelcontextprotocol/client` and
-  `zod` as peers, while acp-web has no runtime dependency outside `acp-web/ui`.
-- The first user. None was found among our own MCP servers; a 3D viewer in formcad is the likely one.
+**Where we differ from the spec** (2026-01-26):
+- The spec wants the sandbox on another origin with `allow-same-origin`. Ours has an opaque origin, so pages have no
+  storage, and `'self'` is in no directive.
+- `data:` and `blob:` sources and WebAssembly are allowed in addition to the default CSP: they are the page's own content.
+- `ui/resource-teardown` is sent, but the chat doesn't wait for the answer.
+- Theme colors are the current ones, sent again when they change, not `light-dark()` pairs.
+
+**Left out, all optional:** other display modes, `resources/read` and logging for pages, `ui/update-model-context`,
+partial tool input, permissions (camera, microphone, …), `domain`, `prefersBorder`, the deprecated
+`_meta["ui/resourceUri"]`.
+
+**Open:** the first user. None was found among our own MCP servers; a 3D viewer in formcad is the likely one.

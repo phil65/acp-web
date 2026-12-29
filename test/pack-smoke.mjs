@@ -160,6 +160,16 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
   console.log(`PASS: ghost text is a lazy chunk (${ghostChunk})`);
   // Voice calls are loaded with the first call.
   assert.equal(uiEntry.includes("oai-events"), false, "the default UI bundle must not include the voice calls");
+  // The frame for the pages of tools (MCP Apps) is loaded with the first page.
+  assert.equal(
+    uiEntry.includes("sandbox-proxy-ready"),
+    false,
+    "the default UI bundle must not include the MCP Apps frame",
+  );
+  const appChunk = uiFiles.find((f) =>
+    readFileSync(join(consumerDir, "ui-out", f), "utf8").includes("sandbox-proxy-ready"),
+  );
+  assert.ok(appChunk?.startsWith("mcp-app-frame-"), "the MCP Apps frame should be its own chunk");
   // The view of the raw messages is loaded with the `debug` option, when it shows.
   const logChunk = uiFiles.find((f) => readFileSync(join(consumerDir, "ui-out", f), "utf8").includes("log-list"));
   assert.ok(logChunk?.startsWith("log-"), "the message log's view should be its own chunk");

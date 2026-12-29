@@ -26,6 +26,7 @@ import {
   type ListSessionsRequest,
   type ListSessionsResponse,
   type McpHandlerLike,
+  type McpRequestContext,
   type McpServer,
   type McpServerAcp,
   type MessageMcpResponse,
@@ -736,12 +737,21 @@ export class AcpClient {
         params.params && typeof params.params === "object" && !Array.isArray(params.params)
           ? (params.params as Record<string, unknown>)
           : undefined;
-      const resp = await entry.handler.handleRequest({
-        jsonrpc: "2.0",
-        id: requestId,
-        method,
-        ...(innerParams !== undefined ? { params: innerParams } : {}),
-      });
+      const { sessionId, toolCallId } = params;
+      const context: McpRequestContext = {};
+      if (sessionId && typeof sessionId === "string") {
+        context.sessionId = sessionId;
+        if (toolCallId && typeof toolCallId === "string") context.toolCallId = toolCallId;
+      }
+      const resp = await entry.handler.handleRequest(
+        {
+          jsonrpc: "2.0",
+          id: requestId,
+          method,
+          ...(innerParams !== undefined ? { params: innerParams } : {}),
+        },
+        context,
+      );
       if (!resp) {
         throw new AcpError(-32603, `Client MCP server "${entry.name}" returned no response for request "${method}"`);
       }

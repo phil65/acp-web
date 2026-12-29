@@ -250,6 +250,8 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
   margin: 0; max-height: 200px; overflow: auto; padding: 6px 8px; border-radius: 6px;
   font: 11.5px/1.45 var(--_mono); background: var(--_code-bg); white-space: pre-wrap; word-break: break-word;
 }
+/* The page of a tool (MCP Apps), which sets its height itself. */
+.tool-app { display: block; width: 100%; height: 150px; border: 0; border-top: 1px solid var(--_border); background: var(--_bg); }
 .gallery { display: flex; flex-wrap: wrap; gap: 6px; }
 .gallery:empty, .tool-custom:empty { display: none; }
 

@@ -76,13 +76,16 @@ export async function toolsFromMcpHandler(
           t.inputSchema && typeof t.inputSchema === "object"
             ? (t.inputSchema as Record<string, unknown>)
             : { type: "object", properties: {} },
-        async execute(args) {
-          const callResp = await handler.handleRequest({
-            jsonrpc: "2.0",
-            id: `acp-web-call-${callCounter++}`,
-            method: "tools/call",
-            params: { name: rawName, arguments: args },
-          });
+        async execute(args, { sessionId, toolCallId }) {
+          const callResp = await handler.handleRequest(
+            {
+              jsonrpc: "2.0",
+              id: `acp-web-call-${callCounter++}`,
+              method: "tools/call",
+              params: { name: rawName, arguments: args },
+            },
+            { sessionId, toolCallId },
+          );
           if (!callResp) {
             return { content: [{ type: "text", text: "Empty response from MCP handler" }], isError: true };
           }

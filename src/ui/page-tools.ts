@@ -1,16 +1,30 @@
-import type { ContentBlock, EmbeddedResourceContents, McpHandlerLike } from "../protocol.js";
+import type { ContentBlock, EmbeddedResourceContents, McpHandlerLike, Meta } from "../protocol.js";
+import { APP_MIME_TYPE, type McpAppCsp, type McpToolAnnotations } from "./mcp-apps.js";
+
+/** An MCP `CallToolResult`. The agent reads `content`; the tool's page (`ui`) gets all of it. */
+interface CallResult {
+  content: ContentBlock[];
+  isError?: boolean;
+  structuredContent?: Record<string, unknown>;
+  _meta?: Meta;
+}
 
 /** What a page tool's handler may return. */
 export type PageToolResult =
-  | string
-  | ContentBlock[]
-  | { content: ContentBlock[]; isError?: boolean }
-  | Record<string, unknown>
-  | number
-  | boolean
-  | null
-  | undefined
-  | void;
+  string | ContentBlock[] | CallResult | Record<string, unknown> | number | boolean | null | undefined | void;
+
+/** The page of a page tool, and who may call the tool (MCP Apps, `_meta.ui`). */
+export interface PageToolUi {
+  /**
+   * The HTML document that the chat shows in the tool's card, in a sandboxed frame. It talks to the
+   * chat as an MCP App, e.g. with the `App` class of `@modelcontextprotocol/ext-apps`.
+   */
+  html?: string | (() => string | Promise<string>);
+  /** Where the page may load from and connect to. Default: nowhere, all has to be in `html`. */
+  csp?: McpAppCsp;
+  /** Default both. `["app"]`: only the server's pages may call the tool, the agent doesn't see it. */
+  visibility?: ("model" | "app")[];
+}
 
 /** A page function the agent may call. */
 export interface PageTool {
@@ -21,9 +35,14 @@ export interface PageTool {
   /**
    * Runs the tool. A string is the answer as text, a plain object or number is sent as JSON,
    * `ContentBlock[]` (text, images) or `{ content, isError }` as they are. A thrown error is
-   * reported to the agent as a failed call.
+   * reported to the agent as a failed call. With `ui`, a plain object is also the result's
+   * `structuredContent`, which pages read.
    */
   handler(args: Record<string, unknown>): PageToolResult | Promise<PageToolResult>;
+  /** MCP hints about the tool, e.g. `{ readOnlyHint: true }`: a page may call it without asking. */
+  annotations?: McpToolAnnotations;
+  /** Shows a page with the tool's result (MCP Apps): its HTML, or more settings. */
+  ui?: string | PageToolUi;
 }
 
 type McpResponse = Awaited<ReturnType<McpHandlerLike["handleRequest"]>>;
@@ -35,14 +54,18 @@ function isContentBlocks(value: unknown): value is ContentBlock[] {
   );
 }
 
-function toCallResult(value: PageToolResult): { content: ContentBlock[]; isError?: boolean } {
+function toCallResult(value: PageToolResult, structured: boolean): CallResult {
   if (typeof value === "string") return { content: [{ type: "text", text: value }] };
   if (isContentBlocks(value)) return { content: value };
   if (value && typeof value === "object" && isContentBlocks((value as { content?: unknown }).content)) {
-    return value as { content: ContentBlock[]; isError?: boolean };
+    return value as CallResult;
   }
   if (value === undefined) return { content: [{ type: "text", text: "Done." }] };
-  return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
+  const plain = structured && value !== null && typeof value === "object" && !Array.isArray(value);
+  return {
+    content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
+    ...(plain ? { structuredContent: value as Record<string, unknown> } : {}),
+  };
 }
 
 /** An argument of a page prompt (MCP `PromptArgument`). */
@@ -150,6 +173,20 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
     id: id ?? null,
     result,
   });
+  const uiOf = ({ ui }: PageTool): PageToolUi | undefined => (typeof ui === "string" ? { html: ui } : ui);
+  const pageUri = (tool: PageTool) => `ui://${encodeURIComponent(name)}/${encodeURIComponent(tool.name)}`;
+  const pageOf = (uri: string) => {
+    const tool = [...tools.values()].find((t) => pageUri(t) === uri);
+    return tool && uiOf(tool);
+  };
+  const toolMeta = (tool: PageTool) => {
+    const ui = uiOf(tool);
+    if (!ui) return {};
+    const { html, visibility } = ui;
+    return {
+      _meta: { ui: { ...(html ? { resourceUri: pageUri(tool) } : {}), ...(visibility ? { visibility } : {}) } },
+    };
+  };
   const fail = (id: string | number, code: number, message: string): McpResponse => ({
     jsonrpc: "2.0",
     id,
@@ -187,6 +224,8 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
               name: t.name,
               ...(t.description ? { description: t.description } : {}),
               inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+              ...(t.annotations ? { annotations: t.annotations } : {}),
+              ...toolMeta(t),
             })),
           });
         case "tools/call": {
@@ -195,7 +234,7 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
           if (!tool) return fail(req.id, -32602, `Unknown tool: ${toolName}`);
           const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
           try {
-            return reply(req.id, toCallResult(await tool.handler(args)));
+            return reply(req.id, toCallResult(await tool.handler(args), Boolean(tool.ui)));
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             return reply(req.id, { content: [{ type: "text", text: message }], isError: true });
@@ -251,10 +290,15 @@ export function createPageToolServer(name = "page"): McpHandlerLike & {
         case "resources/read": {
           const uri = String(req.params?.uri ?? "");
           const resource = resources.get(uri);
+          // The page of a tool; `resources/list` leaves these out, as MCP Apps allows.
+          const ui = resource ? undefined : pageOf(uri);
           // MCP's "resource not found" error code.
-          if (!resource) return fail(req.id, -32002, `Resource not found: ${uri}`);
+          if (!resource && !ui?.html) return fail(req.id, -32002, `Resource not found: ${uri}`);
           try {
-            return reply(req.id, { contents: [await readPageResource(resource)] });
+            if (resource) return reply(req.id, { contents: [await readPageResource(resource)] });
+            const text = typeof ui!.html === "function" ? await ui!.html() : ui!.html;
+            const _meta = ui!.csp ? { _meta: { ui: { csp: ui!.csp } } } : {};
+            return reply(req.id, { contents: [{ uri, mimeType: APP_MIME_TYPE, text, ..._meta }] });
           } catch (err) {
             return fail(req.id, -32603, err instanceof Error ? err.message : String(err));
           }

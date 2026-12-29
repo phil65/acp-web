@@ -1253,14 +1253,28 @@ export interface AcpToolDefinition {
   ): Promise<string | ContentBlock[] | { content: ContentBlock[]; isError?: boolean }>;
 }
 
+/**
+ * The ACP work an MCP request belongs to, as far as the agent said (`mcp/message`; the BYOK agent
+ * always does). A statement of the agent, not a credential.
+ */
+export interface McpRequestContext {
+  /** The session, or the subagent's. */
+  sessionId?: string;
+  /** The tool call in that session; never without `sessionId`. */
+  toolCallId?: string;
+}
+
 /** Minimal MCP JSON-RPC handler interface (compatible with `formcad/mcp`'s `createMcpHandler()`). */
 export interface McpHandlerLike {
-  handleRequest(req: {
-    jsonrpc: "2.0";
-    id?: string | number | null;
-    method: string;
-    params?: Record<string, unknown>;
-  }): Promise<{
+  handleRequest(
+    req: {
+      jsonrpc: "2.0";
+      id?: string | number | null;
+      method: string;
+      params?: Record<string, unknown>;
+    },
+    context?: McpRequestContext,
+  ): Promise<{
     jsonrpc: "2.0";
     id: string | number | null;
     result?: unknown;
