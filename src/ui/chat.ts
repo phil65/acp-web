@@ -1,20 +1,21 @@
 import { createByokTransport, type ByokAcpAgentOptions } from "../byok-agent.js";
 import type { AcpClient, AgentRequestContext, CollectedToolCall } from "../client.js";
 import { MessageLog } from "../message-log.js";
-import type {
-  AcpTransport,
-  AgentCapabilities,
-  AvailableCommand,
-  ContentBlock,
-  EmbeddedResourceContents,
-  FetchLike,
-  Implementation,
-  McpHandlerLike,
-  Meta,
-  RequestPermissionRequest,
-  RequestPermissionResponse,
-  SessionConfigOption,
-  ToolCallUpdate,
+import {
+  AcpError,
+  type AcpTransport,
+  type AgentCapabilities,
+  type AvailableCommand,
+  type ContentBlock,
+  type EmbeddedResourceContents,
+  type FetchLike,
+  type Implementation,
+  type McpHandlerLike,
+  type Meta,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionConfigOption,
+  type ToolCallUpdate,
 } from "../protocol.js";
 import {
   AcpSessionStore,
@@ -40,6 +41,8 @@ import {
   type PageResource,
   type PageTool,
 } from "./page-tools.js";
+import type { McpAppFrame } from "./mcp-app-frame.js";
+import { AppServer, settleApp, type AppCall, type AppTool } from "./mcp-apps.js";
 import { renderDiffView, type DiffRenderer } from "./diff.js";
 import { followEnd, h } from "./dom.js";
 import { createLazyHighlighter, type HighlightOptions } from "./highlight.js";
@@ -390,6 +393,9 @@ interface ToolView {
   status: HTMLElement;
   name: HTMLElement;
   body: HTMLElement;
+  /** The page of the call, if its tool has one (MCP Apps). */
+  app: { call: AppCall; frame: McpAppFrame | null; dropped: boolean } | null;
+  appEl: HTMLElement;
   custom: HTMLElement;
   gallery: HTMLElement;
   /** The images in `gallery`. */
@@ -602,6 +608,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let shownNotices: readonly AcpUiNotice[] | undefined;
   const pendingPermissions = new Set<{ el: HTMLElement; resolve: (r: RequestPermissionResponse) => void }>();
   const seenTools = new Map<string, string>();
+  /** The tool calls by `toolKey`, the last one where an agent used an id again. */
+  const toolCards = new Map<string, ToolView>();
+  /** Calls to a tool with a page that the agent has not reported yet, by `toolKey`. */
+  const unseenApps = new Map<string, AppCall>();
   const endedTurns = new Set<string>();
   const announced = new Set<string>();
   /** A resumed session's past is being replayed: it is shown, but it doesn't happen again. */
@@ -1149,17 +1159,23 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           : "/";
       if (destroyed || gen !== generation) throw new ConnectionReset();
       const prompt = resolveSystemPrompt();
+      const served = Object.fromEntries(
+        Object.entries(servers).map(([name, server]) => [
+          name,
+          new AppServer(server, (call, sessionId, toolCallId) => onAppCall(next, call, sessionId, toolCallId)),
+        ]),
+      );
       let inProcess = false;
       const meta = options.sessionMeta?.(s.mode);
       const next = new AcpSessionStore({
         createTransport: () => {
-          const made = makeTransport(s, servers);
+          const made = makeTransport(s, served);
           inProcess = made.inProcess;
           return log ? log.tap(made.transport) : made.transport;
         },
         clientOptions: {
           clientInfo: options.clientInfo ?? { name: "acp-web-chat", title, version: VERSION },
-          mcpServers: servers,
+          mcpServers: served,
           onPermissionRequest: options.onPermissionRequest ?? askPermission,
         },
         sessionParams: { cwd, ...(prompt ? { systemPrompt: prompt } : {}), ...(meta ? { _meta: meta } : {}) },
@@ -1171,6 +1187,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         const before = snapshot;
         snapshot = next.getSnapshot();
         if (before?.sessionId && snapshot.sessionId && before.sessionId !== snapshot.sessionId) {
+          unseenApps.clear();
           onConnected(toolServers, Boolean(prompt), inProcess);
           notices.unshift(`${agentName()} could not go on with the session: it doesn't know the messages before.`);
         }
@@ -1349,6 +1366,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     permissionsEl.replaceChildren();
     clearLog(mainLog);
     seenTools.clear();
+    unseenApps.clear();
     endedTurns.clear();
     announced.clear();
     replaying = false;
@@ -1378,13 +1396,16 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   function askPermission(
     params: RequestPermissionRequest,
     { signal }: AgentRequestContext,
+    /** Who asks, if not the agent. */
+    asker = "",
   ): Promise<RequestPermissionResponse> {
     return new Promise((resolve) => {
       const subject = params.subject;
       const what = params.title || (subject?.type === "tool_call" ? subject.toolCall?.title : "") || "an action";
       const title = h("div", { class: "permission-title" });
       const asking = subagentOf(params.sessionId);
-      if (!asking) title.append("The agent wants to: ");
+      if (asker) title.append(visibleText(asker), " wants to: ");
+      else if (!asking) title.append("The agent wants to: ");
       else if (!asking.title) title.append("A subagent wants to: ");
       else title.append("The subagent “", visibleText(asking.title), "” wants to: ");
       title.append(visibleText(what));
@@ -1421,9 +1442,13 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       body.addEventListener("scroll", updateMore);
       body.addEventListener("toggle", updateMore, true); // a file of a diff was folded
 
+      const resized = typeof ResizeObserver === "function" ? new ResizeObserver(updateMore) : null;
+      const aborted = () => finish({ outcome: { outcome: "cancelled" } });
       const entry = { el: h("div"), resolve: (r: RequestPermissionResponse) => resolve(r) };
       const finish = (r: RequestPermissionResponse, click?: MouseEvent) => {
         if (!pendingPermissions.delete(entry)) return;
+        signal.removeEventListener("abort", aborted);
+        resized?.disconnect();
         // Not after a click or tap (`detail`): focusing the input would open a phone's keyboard.
         const focused = !click?.detail && entry.el.contains(root.activeElement);
         entry.el.remove();
@@ -1464,10 +1489,10 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         h("div", { class: "row" }, ...buttons),
       );
       pendingPermissions.add(entry);
-      signal.addEventListener("abort", () => finish({ outcome: { outcome: "cancelled" } }));
+      signal.addEventListener("abort", aborted);
       permissionsEl.append(entry.el);
       // Also runs when the chat is opened or its width changes.
-      if (typeof ResizeObserver === "function") new ResizeObserver(updateMore).observe(body);
+      resized?.observe(body);
       render();
       list.toEnd();
     });
@@ -1667,8 +1692,79 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     return [h("pre", { text: text.slice(0, half) }), middle, rest];
   }
 
+  /** The key of a tool call in the page: its id is unique in its session only. */
+  const toolKey = (owner: string | null, toolCallId: string) => JSON.stringify([owner, toolCallId]);
+  const isOver = ({ status }: CollectedToolCall) =>
+    status === "completed" || status === "failed" || status === "cancelled";
+
+  /**
+   * The agent calls a tool with a page. Returns the call that gets the result. Several requests may
+   * belong to one tool call: the first one has its page, and later ones only bring what is missing.
+   */
+  function onAppCall(from: AcpSessionStore, call: AppCall, sessionId: string, toolCallId: string): AppCall {
+    const { sessionId: main, subagents } = from.getSnapshot();
+    // MCP over ACP: whoever shows a call by its session has to know that session, or refuse the call.
+    if (sessionId !== main && !subagents.some((s) => s.sessionId === sessionId))
+      throw new AcpError(-32602, `Unknown session "${sessionId}"`);
+    if (from !== store) return call;
+    const key = toolKey(sessionId === main ? null : sessionId, toolCallId);
+    const same = (known: AppCall | undefined) => known && !known.outcome && known.uri === call.uri;
+    const card = toolCards.get(key);
+    const known = card?.app?.call ?? unseenApps.get(key);
+    if (same(known)) return known!;
+    // A finished card is an earlier call with the same id: the agent has yet to report this one.
+    if (!card?.last || isOver(card.last)) unseenApps.set(key, call);
+    else if (!card.app) showApp(card, call);
+    return call;
+  }
+
+  function showApp(tv: ToolView, call: AppCall): void {
+    dropApp(tv);
+    const app: NonNullable<ToolView["app"]> = { call, frame: null, dropped: false };
+    tv.app = app;
+    import("./mcp-app-frame.js")
+      .then(({ showMcpApp }) => {
+        if (app.dropped) return;
+        app.frame = showMcpApp({
+          element: tv.appEl,
+          call,
+          chat: host,
+          confirm: (tool, input, signal) => confirmAppCall(call, tool, input, signal),
+          propose: putBack,
+        });
+      })
+      .catch((err) => console.warn("acp-web: the pages of tools could not load", err));
+  }
+
+  function dropApp(tv: ToolView): void {
+    if (!tv.app) return;
+    tv.app.dropped = true;
+    tv.app.frame?.dispose();
+    tv.app = null;
+  }
+
+  /** The page of `call` wants to call a tool of its server that may change something. */
+  async function confirmAppCall(call: AppCall, tool: AppTool, input: unknown, signal: AbortSignal): Promise<boolean> {
+    const { outcome } = await askPermission(
+      {
+        sessionId: snapshot?.sessionId ?? "",
+        title: `run ${tool.name}`,
+        subject: { type: "tool_call", toolCall: { toolCallId: "", title: `run ${tool.name}`, rawInput: input } },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "reject", name: "Reject", kind: "reject_once" },
+        ],
+      },
+      { signal },
+      `The page of ${call.tool.name}`,
+    );
+    return outcome.outcome === "selected" && outcome.optionId === "allow";
+  }
+
   function updateTool(view: MessageView, tc: CollectedToolCall): void {
+    const key = toolKey(view.owner, tc.toolCallId);
     let tv = view.toolViews!.get(tc.toolCallId);
+    const isNew = !tv;
     if (!tv) {
       const status = h("span", { class: "status" });
       const name = h("span", { class: "tool-name" });
@@ -1678,10 +1774,18 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       const custom = h("div", { class: "tool-custom" });
       const diffs = h("div", { class: "tool-diffs" });
       const gallery = h("div", { class: "gallery" });
-      const el = h("div", { class: "tool", part: "tool-call" }, details, diffs, custom, gallery);
-      tv = { el, about, diffs, diffSrc: undefined, status, name, body, custom, gallery, images: [], last: null };
+      const appEl = h("div");
+      const el = h("div", { class: "tool", part: "tool-call" }, details, appEl, diffs, custom, gallery);
+      const shown = { diffSrc: undefined, images: [], last: null, app: null };
+      tv = { el, about, diffs, status, name, body, appEl, custom, gallery, ...shown };
       view.toolViews!.set(tc.toolCallId, tv);
       view.tools!.append(el);
+      toolCards.set(key, tv);
+    }
+    const unseen = unseenApps.get(key);
+    if (unseen && toolCards.get(key) === tv && (isNew || !isOver(tc))) {
+      unseenApps.delete(key);
+      showApp(tv, unseen);
     }
     if (tv.last === tc) return;
     tv.last = tc;
@@ -1690,6 +1794,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     tv.status.textContent = STATUS_ICON[tc.status] ?? "";
     tv.status.title = tc.status;
     tv.name.textContent = tc.title || tc.name || tc.toolCallId;
+    // Without a result from the server: the turn was stopped, or the connection is gone.
+    if (tv.app && (tc.status === "cancelled" || tc.status === "failed"))
+      settleApp(tv.app.call, { cancelled: tc.status });
     tv.about.textContent = (tc.sessions ?? []).map((id) => `→ ${sessionName(id)}`).join(" ");
     const parts: HTMLElement[] = [];
     if (tc.rawInput !== undefined && tc.rawInput !== null) {
@@ -1721,7 +1828,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       }
     }
     const detail = { toolCall: tc, ...(view.owner !== null ? { subagent: view.owner } : {}) };
-    const key = JSON.stringify([view.owner, tc.toolCallId]);
     const before = seenTools.get(key);
     if (before === undefined && !replaying) emit("acp-tool-call", detail);
     if (!replaying && before !== tc.status && (tc.status === "completed" || tc.status === "failed"))
@@ -1752,6 +1858,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     view.meta!.hidden = !m.usage;
     if (ended && view.owner === null && !endedTurns.has(m.id)) {
       endedTurns.add(m.id);
+      // What the agent did not report in its turn must not come up in a later call with the same id.
+      for (const key of unseenApps.keys()) if (JSON.parse(key)[0] === null) unseenApps.delete(key);
       if (replaying) return;
       emit("acp-message", { message: m });
       emit("acp-turn-end", { message: m, stopReason: m.stopReason });
@@ -1866,6 +1974,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
 
   function dropView(view: MessageView): void {
     view.md?.dispose();
+    for (const [toolCallId, tv] of view.toolViews ?? []) {
+      dropApp(tv);
+      const key = toolKey(view.owner, toolCallId);
+      if (toolCards.get(key) === tv) toolCards.delete(key);
+    }
     list.unobserve(view.el);
     view.el.remove();
   }
@@ -1932,10 +2045,31 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       (s) => (owner === null ? !subagentOf(s.parentSessionId) : s.parentSessionId === owner) && worthACard(s),
     );
     const known = new Set(messages.map((m) => m.id));
+    // First, so that what stays behind them has its place already.
+    for (const [id, view] of log.views) {
+      if (known.has(id)) continue;
+      dropView(view);
+      log.views.delete(id);
+    }
+    for (const [id, view] of log.compactions) {
+      if (compactions.some((compaction) => compaction.id === id)) continue;
+      dropCompaction(view);
+      log.compactions.delete(id);
+    }
+    for (const [id, view] of log.subagents) {
+      if (subagents.some((subagent) => subagent.sessionId === id)) continue;
+      dropSubagent(view);
+      log.subagents.delete(id);
+    }
     let at = 0;
     const place = (el: HTMLElement) => {
-      if (log.el.children[at] !== el) log.el.insertBefore(el, log.el.children[at] ?? null);
+      const there = log.el.children[at] ?? null;
       at++;
+      if (there === el) return;
+      // The page of a tool loads anew when its frame is moved the old way.
+      const { moveBefore } = log.el as { moveBefore?: (el: Node, before: Node | null) => void };
+      if (moveBefore && el.parentNode === log.el) moveBefore.call(log.el, el, there);
+      else log.el.insertBefore(el, there);
     };
     // Before the first message, or its message is not there: at the top.
     const follows = (item: { after: string | null }, id: string | null) =>
@@ -1995,21 +2129,6 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       place(view.el);
       placeFollowers(m.id);
     });
-    for (const [id, view] of log.views) {
-      if (known.has(id)) continue;
-      dropView(view);
-      log.views.delete(id);
-    }
-    for (const [id, view] of log.compactions) {
-      if (compactions.some((compaction) => compaction.id === id)) continue;
-      dropCompaction(view);
-      log.compactions.delete(id);
-    }
-    for (const [id, view] of log.subagents) {
-      if (subagents.some((subagent) => subagent.sessionId === id)) continue;
-      dropSubagent(view);
-      log.subagents.delete(id);
-    }
   }
 
   function render(): void {

@@ -38,7 +38,9 @@ export {
   type PageResource,
   type PageTool,
   type PageToolResult,
+  type PageToolUi,
 } from "./page-tools.js";
+export type { McpAppCsp, McpToolAnnotations } from "./mcp-apps.js";
 export {
   canUseWasm,
   createMarkdownView,

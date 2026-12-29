@@ -21,19 +21,20 @@ bun test test/ui.test.ts # one file
 - `src/transports.ts` (browser), `src/stdio.ts`, `src/bridge.ts`, `src/cli.ts` (Node only).
 - `src/session-store.ts`: UI state without a framework; `src/transcript.ts` folds the updates of one session (its own or a subagent's) into messages; `src/react.ts` is a thin hook over it.
 - `src/message-log.ts`: `MessageLog`, the raw messages of a transport; `src/ui/log.ts` shows it (the chat's `debug` option).
-- `src/ui/`: the drop-in chat (`acp-web/ui`).
+- `src/ui/`: the drop-in chat (`acp-web/ui`). MCP Apps: `mcp-apps.ts` stands between the agent and the servers in the page (which calls have a page), `mcp-app-frame.ts` shows it (sandbox, CSP, the host's side of the protocol).
 
 ## Rules
 
 - The root entry and `acp-web/byok` run in browsers and workers: no `node:*` imports, no runtime
   dependencies. Only `acp-web/ui` may import `@pierre/words`, and it loads on first use. Ghost text
-  stays a lazy chunk. `test/pack-smoke.mjs` checks the browser bundles.
+  stays a lazy chunk, and so does the frame of MCP Apps. `test/pack-smoke.mjs` checks the browser bundles.
 - Relative imports end in `.js`. Bun builds `dist/` (`bun build --dts`): one file per entry of `exports` plus shared chunks, so
   a new entry also goes into the `build` script. What needs `node:*` stays in the chunks of `bridge`, `stdio` and `cli`.
 - New protocol features are v2 first and gated on the capability the agent advertises. What a v1
   agent needs goes into `v1-compat.ts`, not into the client.
 - Agent output is untrusted: no raw HTML, safe link schemes only, no remote images by default
-  (`src/ui/markdown.ts`).
+  (`src/ui/markdown.ts`). The HTML of a tool's page runs only in the two nested frames of `src/ui/mcp-app-frame.ts`,
+  never with `allow-same-origin`; one frame is not enough (it could navigate itself anywhere).
 - The UI stays a small helper chat built on ACP and MCP standards; bigger client features belong in
   the apps that use it (formcad's playground, repodeck, contexter).
 - A new subpath needs its `exports` entry in `package.json` and a line in the README's table.
@@ -53,4 +54,5 @@ publishes to npm through Trusted Publishing.
 | Claude Agent ACP adapter | https://github.com/agentclientprotocol/claude-agent-acp | the version in `.repodeck.toml`: what it sends as notices (hook messages, "Stop says: …") and for a compaction, and its `_meta.claudeCode` options | `src/session-store.ts`, `src/ui/chat.ts` | its releases |
 | ACP Streamable HTTP transport (RFD) | https://agentclientprotocol.com/rfds/streamable-http-websocket-transport | the commit in `.repodeck.toml` (connection + session `GET` streams, 202 POSTs, `DELETE`; no `Last-Event-ID` yet), as that `@agentclientprotocol/sdk`'s `AcpServer` speaks it; WebSocket upgrade not implemented | `src/transports.ts` (`createHttpSseTransport`) | the RFD's revision history; the SDK's `experimental/http-client` |
 | agentpool voice calls (ACP extension) | https://phil65.github.io/agentpool/advanced/acp-integration/ ("Voice Calls") | `_agentpool/realtime/*` with the `webrtc` transport | `src/ui/voice.ts` | agentpool's `docs/advanced/acp-integration.md` |
+| MCP Apps (SEP-1865) | https://github.com/modelcontextprotocol/ext-apps/tree/main/specification | the stable version in `PROTOCOL_VERSION` of `mcp-app-frame.ts`, servers in the page only. Left out and where we differ: `docs/roadmap.md` | `src/ui/mcp-apps.ts`, `src/ui/mcp-app-frame.ts`, `src/ui/page-tools.ts` | the versions in its README |
 | ACP prompt delivery (unstable RFD) | https://github.com/agentclientprotocol/agent-client-protocol/pull/1261 | steer / queue, `$/cancel_request` | `src/client.ts`, `src/session-store.ts`, `src/byok-agent.ts` | the pull request |
