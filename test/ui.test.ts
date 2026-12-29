@@ -3185,6 +3185,14 @@ describe("subagents", () => {
     const line = root.querySelector<HTMLDetailsElement>(".msg-list > .msg-session:not([hidden])")!;
     expect([line.open, line.querySelector("summary")!.textContent]).toEqual([false, "From Investigator"]);
 
+    // One that says nothing itself has a card as soon as one below it has something to show.
+    up("s", "subagent_update", { sessionId: "c3", title: "Coordinator" });
+    up("c3", "subagent_update", { sessionId: "c4", title: "Worker" });
+    say("c4", "m1", "Working.");
+    const names = () => Array.from(root.querySelectorAll(".subagent-name"), (el) => el.textContent);
+    await until(() => names().includes("Worker"));
+    expect(names()).toEqual(["Investigator", "Helper", "Coordinator", "Worker"]);
+
     chat.newSession();
     expect(root.querySelector(".msg-list")!.children).toHaveLength(0);
     chat.destroy();

@@ -49,6 +49,8 @@ interface SessionState {
   activePromptId: RequestId | null;
   /** The client has cancelled the running turn. */
   isCancelled: boolean;
+  /** Of a subagent, which has no prompt: its parent said that it works. */
+  isWorking: boolean;
   turnSeq: number;
   /** Counts the messages of an agent that sends no message ids; see `speaker`. */
   messageSeq: number;
@@ -643,7 +645,15 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
   const getSession = (sessionId: string): SessionState => {
     let state = sessions.get(sessionId);
     if (!state) {
-      state = { configOptions: [], activePromptId: null, isCancelled: false, turnSeq: 0, messageSeq: 0, speaker: null };
+      state = {
+        configOptions: [],
+        activePromptId: null,
+        isCancelled: false,
+        isWorking: false,
+        turnSeq: 0,
+        messageSeq: 0,
+        speaker: null,
+      };
       sessions.set(sessionId, state);
     }
     return state;
@@ -824,6 +834,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         // What a v2 agent sends after a replay: its end, for the subagents too, and that no turn is running.
         for (const child of parents.keys()) {
           if (!lineage(child).includes(req.sessionId)) continue;
+          Object.assign(getSession(child), { speaker: null, isWorking: false });
           const params = { sessionId: child, update: { sessionUpdate: "replay_complete" } };
           enqueueToClient({ jsonrpc: "2.0", method: "session/update", params });
         }
@@ -918,18 +929,27 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
         const past = lineage(sessionId).some((id) => loadingSilently.has(id));
         if (past && (HISTORY_UPDATES.has(kind) || (kind === "config_option_update" && parents.has(sessionId)))) return;
 
-        if (kind === "session_message") session.speaker = null;
+        if (kind === "session_message" || kind === "session_message_chunk") session.speaker = null;
 
         if (kind === "subagent_update" && typeof update.sessionId === "string") {
           const child = update.sessionId;
-          if (!parents.has(child) && child !== sessionId) parents.set(child, sessionId);
+          if (!parents.has(child) && child !== sessionId) {
+            parents.set(child, sessionId);
+            session.speaker = null; // what the parent says next comes behind it
+          }
           // Of the past, only that there is this subagent.
           const { capabilities: _, state: __, ...known } = update;
           enqueueToClient(past ? { ...msg, params: { ...msg.params, update: known } } : msg);
           // A v2 agent withdraws by itself what the cancelled work had asked.
           const { state } = update;
-          if (!past && isRecord(state) && state.state === "idle" && state.stopReason === "cancelled")
-            withdrawQuestions(questionsOf(child));
+          if (!past && isRecord(state)) {
+            const work = getSession(child);
+            work.isWorking = state.state === "running" || state.state === "requires_action";
+            if (state.state === "idle") {
+              work.isCancelled = false;
+              if (state.stopReason === "cancelled") withdrawQuestions(questionsOf(child));
+            }
+          }
           return;
         }
 
@@ -1055,7 +1075,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       if ((isPermission || msg.method === "elicitation/create") && isRecord(msg.params)) {
         const { sessionId } = msg.params;
         const session = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
-        if (session?.isCancelled && session.activePromptId !== null) {
+        if (session?.isCancelled && (session.activePromptId !== null || session.isWorking)) {
           // Asked before the agent has heard of the cancel: nobody needs to see it any more.
           const result = isPermission ? { outcome: { outcome: "cancelled" } } : { action: "cancel" };
           Promise.resolve(inner.send({ jsonrpc: "2.0", id: msg.id!, result } as unknown as JsonRpcMessage)).catch(
@@ -1143,7 +1163,7 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       if (method === "session/cancel" && !hasId) {
         const sessionId = isRecord(msg.params) ? msg.params.sessionId : undefined;
         const session = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
-        if (session && session.activePromptId !== null) session.isCancelled = true;
+        if (session && (session.activePromptId !== null || session.isWorking)) session.isCancelled = true;
         // Not those of the next turn, which can have begun before this is sent.
         const questions = questionsOf(sessionId);
         await inner.send(rawMessage);

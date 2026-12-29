@@ -324,7 +324,7 @@ export class AcpSessionStore {
       } catch (err) {
         // After `reset()` / `dispose()` the failure belongs to a client that is already gone.
         if (generation !== this.#generation) throw err;
-        this.#teardownClient();
+        this.#teardownClient(); // the subagents stay: the next attempt may go on with their session
         const message = err instanceof Error ? err.message : String(err);
         this.#setState({ status: "error", error: message, pending: [] }); // `send()` says that they were not sent
         throw err;
@@ -383,6 +383,7 @@ export class AcpSessionStore {
 
     this.#teardownClient();
     this.#transcript.reset();
+    this.#subagents.clear();
     this.#setState({
       status: "connecting",
       sessionId: null,
@@ -453,6 +454,7 @@ export class AcpSessionStore {
         const message = err instanceof Error ? err.message : String(err);
         // What was replayed belongs to a session that the next message does not go to.
         this.#transcript.reset();
+        this.#subagents.clear();
         this.#setState({
           status: "error",
           error: message,
@@ -664,7 +666,10 @@ export class AcpSessionStore {
     if (update.sessionUpdate === "subagent_update") this.#onSubagent(sessionId, update, own);
     if (sessionId === own) this.#onSessionUpdate(update);
     else this.#onSubagentUpdate(sessionId, subagent!, update);
-    if (update.sessionUpdate === "replay_complete") this.#replaying.delete(sessionId);
+    if (update.sessionUpdate === "replay_complete") {
+      this.#replaying.delete(sessionId);
+      subagent?.breakMessage(); // what it says from here on is new
+    }
   }
 
   #patchSubagent(sessionId: string, patch: Partial<AcpUiSubagent>): void {
@@ -819,6 +824,7 @@ export class AcpSessionStore {
   reset(): void {
     this.#teardownClient();
     this.#transcript.reset();
+    this.#subagents.clear();
     this.#setState({
       status: "idle",
       sessionId: null,
@@ -845,7 +851,6 @@ export class AcpSessionStore {
     this.#connectAttempt = null;
     this.#sends.clear(); // closing the connection drops them on the agent too
     this.#transcript.endSession();
-    this.#subagents.clear();
     this.#replaying.clear();
     this.#outstanding = 0;
     this.#error = null;

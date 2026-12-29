@@ -585,6 +585,18 @@ export class Transcript {
     this.#showParts(stream, true);
   }
 
+  /** Adds a piece of content to a tool call, which may come before the call itself. */
+  #addToCall(toolCallId: string, add: (call: CollectedToolCall) => CollectedToolCall): void {
+    const stream = this.#streamForTool(toolCallId);
+    this.#patchAssistant((m) => {
+      const known = m.toolCalls.some((t) => t.toolCallId === toolCallId);
+      const toolCalls = known
+        ? m.toolCalls.map((t) => (t.toolCallId === toolCallId ? add(t) : t))
+        : [...m.toolCalls, add({ toolCallId, title: toolCallId, status: "in_progress", content: [] })];
+      return { ...m, toolCalls, images: [...stream.messages.images, ...collectToolImages(toolCalls)] };
+    }, stream);
+  }
+
   #currentStream(): AssistantStream {
     return this.#stream ?? this.#startAssistantMessage();
   }
@@ -669,62 +681,15 @@ export class Transcript {
         }, stream);
         break;
       }
-      case "tool_call_content_chunk":
-        if (u.content.type === "diff") {
-          const diff = u.content;
-          this.#patchAssistant((m) => {
-            const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
-            const updatedTools = [...m.toolCalls];
-            if (idx >= 0) {
-              const prev = updatedTools[idx]!;
-              updatedTools[idx] = { ...prev, diffs: [...(prev.diffs ?? []), diff] };
-            } else {
-              updatedTools.push({
-                toolCallId: u.toolCallId,
-                title: u.toolCallId,
-                status: "in_progress",
-                content: [],
-                diffs: [diff],
-              });
-            }
-            return { ...m, toolCalls: updatedTools };
-          }, this.#streamForTool(u.toolCallId));
-        } else if (u.content.type === "content") {
-          const stream = this.#streamForTool(u.toolCallId);
-          const block = u.content.content;
-          this.#patchAssistant((m) => {
-            const idx = m.toolCalls.findIndex((t) => t.toolCallId === u.toolCallId);
-            const updatedTools = [...m.toolCalls];
-            if (idx >= 0) {
-              const prev = updatedTools[idx]!;
-              updatedTools[idx] = { ...prev, content: [...prev.content, block] };
-            } else {
-              updatedTools.push({
-                toolCallId: u.toolCallId,
-                title: u.toolCallId,
-                status: "in_progress",
-                content: [block],
-              });
-            }
-            return {
-              ...m,
-              toolCalls: updatedTools,
-              images: [...stream.messages.images, ...collectToolImages(updatedTools)],
-            };
-          }, stream);
-        } else if (u.content.type === "session") {
-          const { sessionId } = u.content;
-          this.#patchAssistant(
-            (m) => ({
-              ...m,
-              toolCalls: m.toolCalls.map((t) =>
-                t.toolCallId === u.toolCallId ? { ...t, sessions: [...(t.sessions ?? []), sessionId] } : t,
-              ),
-            }),
-            this.#streamForTool(u.toolCallId),
-          );
-        }
+      case "tool_call_content_chunk": {
+        const item = u.content;
+        if (item.type === "diff") this.#addToCall(u.toolCallId, (t) => ({ ...t, diffs: [...(t.diffs ?? []), item] }));
+        else if (item.type === "content")
+          this.#addToCall(u.toolCallId, (t) => ({ ...t, content: [...t.content, item.content] }));
+        else if (item.type === "session")
+          this.#addToCall(u.toolCallId, (t) => ({ ...t, sessions: [...(t.sessions ?? []), item.sessionId] }));
         break;
+      }
       case "compaction_update":
         this.#patchCompaction(u.compactionId, (c) => ({
           ...c,

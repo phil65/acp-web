@@ -168,6 +168,41 @@ describe("subagents of a v2 agent", () => {
     store.dispose();
   });
 
+  test("they go on after a reconnect, also when the first attempt failed", async () => {
+    const a = agent();
+    let down = false;
+    const createTransport = () => {
+      if (down) throw new Error("down");
+      return a.createTransport();
+    };
+    const store = new AcpSessionStore({ createTransport });
+    await store.connect();
+    a.up("root", "subagent_update", { sessionId: "c1", title: "A" });
+    a.up("c1", "agent_message", { messageId: "m", content: [text("before")] });
+    await tick();
+    a.close();
+    await tick();
+    down = true;
+    await expect(store.connect()).rejects.toThrow("down");
+    down = false;
+    await store.connect();
+    a.up("root", "subagent_update", { sessionId: "c1", state: { state: "running" } });
+    a.up("c1", "agent_message", { messageId: "n", content: [text("after")] });
+    await tick();
+    expect(child(store)).toMatchObject({ title: "A", state: { state: "running" } });
+    expect(texts(child(store).messages)).toEqual(["assistant: before", "assistant: after"]);
+    store.dispose();
+  });
+
+  test("a tool call may name its session before the call itself comes", async () => {
+    const { store, up } = await connected();
+    up("root", "tool_call_content_chunk", { toolCallId: "x", content: { type: "session", sessionId: "c1" } });
+    up("root", "tool_call_update", { toolCallId: "x", title: "Ask" });
+    await tick();
+    expect(store.getSnapshot().messages[0]!.toolCalls).toMatchObject([{ title: "Ask", sessions: ["c1"] }]);
+    store.dispose();
+  });
+
   test("a replay says what was, not what is", async () => {
     const { createTransport } = agent({
       onResume: (up) => {
@@ -222,6 +257,60 @@ describe("subagents of a v1 agent", () => {
     store.dispose();
   });
 
+  test("what the parent says after the announcement comes behind it", async () => {
+    const { createTransport, up } = agent({ version: 1 });
+    const store = new AcpSessionStore({ createTransport });
+    await store.connect();
+    up("root", "agent_message_chunk", { content: text("I'll ask someone.") });
+    up("root", "subagent_update", { sessionId: "c1", title: "A" });
+    up("root", "agent_message_chunk", { content: text("Mean") });
+    up("root", "subagent_update", { sessionId: "c1", title: "B" });
+    up("root", "agent_message_chunk", { content: text("while.") });
+    await tick();
+    const { messages } = store.getSnapshot();
+    expect(texts(messages)).toEqual(["assistant: I'll ask someone.", "assistant: Meanwhile."]);
+    expect(child(store).after).toBe(messages[0]!.id);
+    store.dispose();
+  });
+
+  test("a question that crosses its cancel is not shown; one of its next work is", async () => {
+    const { createTransport, received, up, send } = agent({ version: 1 });
+    const asked: string[] = [];
+    const store = new AcpSessionStore({
+      createTransport,
+      clientOptions: {
+        onPermissionRequest: async ({ title }) => {
+          asked.push(title);
+          return { outcome: { outcome: "selected", optionId: "y" } };
+        },
+      },
+    });
+    await store.connect();
+    const options = [{ optionId: "y", name: "Yes", kind: "allow_once" }];
+    const ask = (id: number, title: string) =>
+      send({
+        id,
+        method: "session/request_permission",
+        params: { sessionId: "c1", toolCall: { toolCallId: title, title }, options },
+      });
+    const state = (state: object) => up("root", "subagent_update", { sessionId: "c1", state });
+    up("root", "subagent_update", { sessionId: "c1", capabilities: { cancel: {} }, state: { state: "running" } });
+    await tick();
+    await store.cancelSubagent("c1");
+    ask(1, "late");
+    await tick();
+    expect(received.find((m) => m.id === 1 && !m.method)!.result).toEqual({ outcome: { outcome: "cancelled" } });
+    state({ state: "idle", stopReason: "cancelled" });
+    // A cancel that finds nothing to cancel says nothing about what comes later.
+    await tick();
+    await store.cancelSubagent("c1");
+    state({ state: "running" });
+    ask(2, "next");
+    await tick();
+    expect(asked).toEqual(["next"]);
+    store.dispose();
+  });
+
   const past = (up: Up) => {
     const known = { sessionId: "c1", title: "A", capabilities: { cancel: {} }, state: { state: "running" } };
     up("root", "subagent_update", known);
@@ -238,6 +327,9 @@ describe("subagents of a v1 agent", () => {
     up("root", "subagent_update", { sessionId: "c1", capabilities: { cancel: {} }, state: { state: "running" } });
     await tick();
     expect(child(store)).toMatchObject({ state: { state: "running" }, cancellable: true });
+    up("c1", "agent_message_chunk", { content: text("More") });
+    await tick();
+    expect(texts(child(store).messages)).toEqual(["session: Do it", "assistant: Did it", "assistant: More"]);
     store.dispose();
   });
 

@@ -1920,13 +1920,16 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     { messages, compactions }: Pick<AcpUiSubagent, "messages" | "compactions">,
     working: boolean,
   ): void {
-    // One that has shown nothing and whose state nobody knows is not worth a card. Those of an
-    // earlier session (its agent could not go on with it) stay in the chat's own log.
+    // One that has shown nothing, has none below it that did and whose state nobody knows is not
+    // worth a card. Those of an earlier session (its agent could not go on with it) stay in the
+    // chat's own log.
     const all = snapshot?.subagents ?? [];
+    const worthACard = (s: AcpUiSubagent): boolean =>
+      s.state !== null ||
+      s.messages.length > 0 ||
+      all.some((below) => below.parentSessionId === s.sessionId && worthACard(below));
     const subagents = all.filter(
-      (s) =>
-        (s.state || s.messages.length > 0) &&
-        (owner === null ? !subagentOf(s.parentSessionId) : s.parentSessionId === owner),
+      (s) => (owner === null ? !subagentOf(s.parentSessionId) : s.parentSessionId === owner) && worthACard(s),
     );
     const known = new Set(messages.map((m) => m.id));
     let at = 0;
