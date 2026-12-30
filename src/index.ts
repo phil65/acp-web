@@ -11,6 +11,7 @@
 export * from "./protocol.js";
 export * from "./v1-compat.js";
 export * from "./client.js";
+export * from "./decisions.js";
 export * from "./transports.js";
 export * from "./byok-agent.js";
 export * from "./message-log.js";

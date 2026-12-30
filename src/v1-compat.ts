@@ -1145,15 +1145,17 @@ export function wrapV1CompatTransport(inner: AcpTransport): AcpTransport {
       const hasId = msg.id !== undefined;
       const method = typeof msg.method === "string" ? msg.method : null;
 
+      // Also a second time, of an agent known to speak v1
+      if (hasId && method === "initialize") {
+        inFlight.set(msg.id!, { kind: "initialize", withoutV1Fields: rawMessage });
+        await inner.send({
+          ...msg,
+          params: withV1InitializeParams(isRecord(msg.params) ? msg.params : {}),
+        } as unknown as JsonRpcMessage);
+        return;
+      }
+
       if (mode === "pending") {
-        if (hasId && method === "initialize") {
-          inFlight.set(msg.id!, { kind: "initialize", withoutV1Fields: rawMessage });
-          await inner.send({
-            ...msg,
-            params: withV1InitializeParams(isRecord(msg.params) ? msg.params : {}),
-          } as unknown as JsonRpcMessage);
-          return;
-        }
         await inner.send(rawMessage);
         return;
       }

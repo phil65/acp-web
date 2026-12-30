@@ -54,6 +54,15 @@ import {
   type Usage,
 } from "./protocol.js";
 import { callSafely } from "./callbacks.js";
+import {
+  DECISIONS_CAPABILITY,
+  DECISIONS_METHOD,
+  DECISION_MODELS_METHOD,
+  type DecisionModelInfo,
+  type DecisionQuestions,
+  type DecisionRequest,
+  type DecisionResponse,
+} from "./decisions.js";
 import { isV1ModelOrModeConfigId, wrapV1CompatTransport } from "./v1-compat.js";
 import { VERSION } from "./version.js";
 
@@ -486,6 +495,12 @@ export class AcpClient {
    */
   get supportsQuota(): boolean {
     return this.#initializeResponse?.capabilities?.quota != null;
+  }
+
+  /** Whether the agent answers `decide()` (an extension, see `decisions.ts`). `false` before `initialize()`. */
+  get supportsDecisions(): boolean {
+    const offered = this.#initializeResponse?.capabilities?._meta?.[DECISIONS_CAPABILITY];
+    return offered != null && offered !== false;
   }
 
   /**
@@ -1164,6 +1179,67 @@ export class AcpClient {
         },
       ).catch(reject);
     });
+  }
+
+  /**
+   * Asks a decision model typed questions about a state (an extension of ACP, see `decisions.ts`; no
+   * session needed, and nothing of it is in a conversation). The answers have the names and types of
+   * the questions; each can also be a `refusal`. Rejects locally with `AcpError` `-32601` when the
+   * agent does not offer it (`supportsDecisions`), and with `-32800` as soon as `signal` aborts.
+   */
+  decide<const Q extends DecisionQuestions>(
+    request: DecisionRequest<Q>,
+    { signal }: { signal?: AbortSignal } = {},
+  ): Promise<DecisionResponse<Q>> {
+    if (!this.supportsDecisions) {
+      return Promise.reject(new AcpError(-32601, "The agent does not offer decision models"));
+    }
+    const withdrawn = () => new AcpError(REQUEST_CANCELLED, "Request withdrawn");
+    if (signal?.aborted) return Promise.reject(withdrawn());
+    return new Promise<DecisionResponse<Q>>((resolve, reject) => {
+      let requestId: number | undefined;
+      let settled = false;
+      const withdraw = () => {
+        reject(withdrawn());
+        // Not answered yet, and by some agents never
+        if (requestId === undefined || !this.#pending.delete(requestId)) return;
+        void this.notify("$/cancel_request", { requestId }).catch(() => {});
+      };
+      signal?.addEventListener("abort", withdraw, { once: true });
+      const done = () => {
+        settled = true;
+        signal?.removeEventListener("abort", withdraw);
+      };
+      const fail = (err: Error) => {
+        done();
+        reject(err);
+      };
+      const answered = (result: unknown) => {
+        done();
+        const answers = (result as { answers?: unknown } | null)?.answers;
+        if (typeof answers === "object" && answers !== null) resolve(result as DecisionResponse<Q>);
+        else reject(new AcpError(-32603, "Invalid result: a decision needs answers"));
+      };
+      this.#startRequest(DECISIONS_METHOD, request, { resolve: answered, reject: fail }, signal).then((id) => {
+        requestId = id;
+        // Aborted between sending and learning the id
+        if (signal?.aborted && !settled) withdraw();
+      }, fail);
+    });
+  }
+
+  /**
+   * The models that `decide()` can ask, with the kinds of questions each answers. Rejects with `AcpError`
+   * `-32601` when the agent doesn't tell them.
+   */
+  async decisionModels(): Promise<DecisionModelInfo[]> {
+    const offered = this.#initializeResponse?.capabilities?._meta?.[DECISIONS_CAPABILITY];
+    if (!(offered as { models?: unknown } | null | undefined)?.models) {
+      throw new AcpError(-32601, "The agent does not list decision models");
+    }
+    const result = await this.request<{ models?: DecisionModelInfo[] } | null>(DECISION_MODELS_METHOD, {});
+    if (!Array.isArray(result?.models)) throw new AcpError(-32603, "Invalid result: models must be an array");
+    return result.models;
   }
 
   /** Lists sessions known to the agent. */

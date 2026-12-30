@@ -49,6 +49,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Model lists without provider upkeep** — the BYOK agent's Model option fills itself from the provider's `GET /models` (OpenAI's shape; OpenRouter's fields, plus the other spellings of Vercel AI Gateway, Anthropic and Gemini), with context size and prices where the list has them. `fetchModelList` / `parseModelList` / `isChatModel` are exported for your own pickers.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
+- **Decision models (an extension of ACP)** — `client.decide({ state, questions })` asks a small, fast model typed questions and gets probabilities, options, levels, extracted values and estimates back instead of prose, with every question type of OpenRouter's Decisions API; `client.decisionModels()` lists the models; through the BYOK agent (OpenRouter), through `acp-web bridge --decisions` with any local agent, or from an agent that answers them itself. See [Decisions](#8-decisions-typed-questions-to-a-decision-model).
 - **Notices and compaction (ACP session notices, session compaction)** — `notice`, `compaction_update` and `compaction_summary_chunk` updates are typed, a v1 agent is told that the client takes them (`session.notices`, `session.compaction`; v2 needs no capability), `AcpSessionStore` keeps them (`notices` with `dismissNotice(id)`, `compactions` with their place in the conversation), and the chat shows them: what a hook says as a line to close, a compaction as a line between the messages with its summary to open.
 - **Subagents (ACP subagent sessions)** — `subagent_update`, `session_message` and `session_message_chunk` updates are typed, a v1 agent is told that the client takes them (`subagents`; v2 needs no capability), `AcpSessionStore` keeps each subagent with its own conversation (`subagents`, `cancelSubagent(id)`), and the chat shows it as a card: what it does now, its task, tool calls and answer to open, a Stop button when the agent allows it, and its name on what it asks permission for.
 - **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), optional code highlighting (`@pierre/highlights`), tool calls with diffs, permission prompts, model options and usage; page functions as MCP tools in a few lines.
@@ -277,6 +278,9 @@ npx acp-web bridge --agent gemini --arg --experimental-acp --port 4174
 The agent inherits the bridge's environment. `--unset-env NAME` (repeatable) removes a variable first:
 Claude Code bills `ANTHROPIC_API_KEY` when it is set instead of using your Claude subscription
 login, so the bridge warns when a Claude agent would receive it.
+
+`--decisions` lets the bridge answer the page's [decisions](#8-decisions-typed-questions-to-a-decision-model)
+with `OPENROUTER_API_KEY` from its environment, whatever the agent.
 
 The agent runs in the bridge's working directory (the folder you start it in, or `--cwd <dir>`).
 `GET /health` reports it as `cwd`, so a web page, which can't know paths on your machine, can use it
@@ -826,11 +830,66 @@ export function Chat() {
 }
 ```
 
+### 8. Decisions: Typed Questions to a Decision Model
+
+A [decision model](https://openrouter.ai/docs/guides/features/decisions) answers questions about a text or data with
+probabilities, in about half a second and for a few millionths of a dollar. `decide()` asks one, over the same
+connection as the chat but outside of any session: nothing of it is in a conversation.
+
+```ts
+if (client.supportsDecisions) {
+  const { answers } = await client.decide({
+    state: "A gold rush town in a desert, abandoned for ten years",
+    questions: {
+      empty: { type: "noul", instructions: "Nobody lives in these houses." },
+      style: {
+        type: "choice",
+        instructions: "The building style",
+        criteria: { frontier: "wooden false fronts", harbour: "brick at the water" },
+      },
+      wear: { type: "score", instructions: "How worn is it?", criteria: ["new", "used", "falling apart"] },
+    },
+  });
+  if (answers.empty.type === "noul") answers.empty.noul; // 0.98: how probable it is
+  if (answers.style.type === "choice") answers.style.choice; // "frontier" | "harbour"
+}
+```
+
+The answers have the names and types of the questions. Each can also be `{ type: "refusal" }`, which is not a "no".
+`decide(request, { signal })` withdraws the request when `signal` aborts. In the chat the client is `chat.store?.client`.
+
+| Connection | Who answers |
+| --- | --- |
+| BYOK agent | OpenRouter, with the user's key (`decisions: true` for a proxy of its API at another `baseUrl`; `decisionModel` sets the default model) |
+| `acp-web bridge --decisions` | the bridge, with `OPENROUTER_API_KEY` from its environment: the agent (Claude Code, Codex, …) needs to know nothing of it, and the page never sees the key. Every page that may connect can spend from it. `--decision-model <id>` sets the default model, `startAcpBridge({ decisions })` takes the same |
+| an agent that offers it | the agent itself, also behind such a bridge |
+
+Everything OpenRouter's endpoint does is there, and typed:
+
+| Questions | `type` |
+| --- | --- |
+| Judgments | `noul` (or `predicate`), `choice`, `multi_choice`, `score`, `box` (where in the image) |
+| Values from the state | `extract_text`, `extract_number`, `extract_date`, `extract_time`, `extract_datetime`, `extract_duration`; lists with `multi_extract_text`, `multi_extract_number`, `multi_extract_date` |
+| Distributions | `extract_estimate` (a number or date the state doesn't tell), `extract_forecast` (one for each step) |
+
+`assets` has images and PDFs, `reference_date` the day that dates are read by, `provider` the routing. Which of these work
+depends on the model: `client.decisionModels()` lists them all with the kinds of questions each `answers` (`"judgments"`,
+`"values"`), prices and `inputModalities`. The default (`DEFAULT_DECISION_MODEL`) answers both kinds, but not in one request;
+`liquid/d1.2` does. A type that a model doesn't take is an error (`-32400`) with those it does in
+`data.accepted_question_types`.
+
+**For agents.** ACP has no decisions, so this is an extension by its rules. An agent that answers them has
+`"io.github.phil65/decisions": {}` in `capabilities._meta` (v1: `agentCapabilities._meta`) and takes the request
+`_io.github.phil65/decisions/create`. Parameters and result are the body and the response of OpenRouter's `POST /decisions`
+(`{ model?, state, questions, … }`, `{ model, answers, usage?, … }`), passed on as they are, except that `model` may be
+missing. There is no `sessionId`. `$/cancel_request` withdraws it (`-32800`). An agent that can list its models has
+`{ "models": {} }` there instead and answers `_io.github.phil65/decisions/models` (`{}`) with `{ models }`.
+
 ## Subpath Exports
 
 | Import | Environment | Contents |
 | --- | --- | --- |
-| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toV1ClientCapabilities`, `MessageLog`, `redactSecrets`, `toolsFromMcpHandler`, `applyUsageUpdate`, `addUsage`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `quotaPoolUrl`, `openRouterQuotaError`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
+| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toV1ClientCapabilities`, `MessageLog`, `redactSecrets`, `toolsFromMcpHandler`, `applyUsageUpdate`, `addUsage`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `quotaPoolUrl`, `openRouterQuotaError`, `requestDecisions`, `fetchDecisionModels`, `DEFAULT_DECISION_MODEL`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |

@@ -18,6 +18,7 @@ bun test test/ui.test.ts # one file
 - `src/protocol.ts`: hand-written ACP v2 wire types. `src/client.ts`: `AcpClient`.
 - `src/v1-compat.ts`: translates v1 agents to v2 at the transport, so the rest only knows v2.
 - `src/byok-agent.ts`, `src/models.ts`, `src/quota.ts`: the in-browser agent.
+- `src/decisions.ts`: questions to decision models, an extension of ACP of our own (`client.decide`); the BYOK agent and the bridge (`--decisions`) answer them.
 - `src/transports.ts` (browser), `src/stdio.ts`, `src/bridge.ts`, `src/cli.ts` (Node only).
 - `src/session-store.ts`: UI state without a framework; `src/transcript.ts` folds the updates of one session (its own or a subagent's) into messages; `src/react.ts` is a thin hook over it.
 - `src/message-log.ts`: `MessageLog`, the raw messages of a transport; `src/ui/log.ts` shows it (the chat's `debug` option).
@@ -54,5 +55,6 @@ publishes to npm through Trusted Publishing.
 | Claude Agent ACP adapter | https://github.com/agentclientprotocol/claude-agent-acp | the version in `.repodeck.toml`: what it sends as notices (hook messages, "Stop says: …") and for a compaction, and its `_meta.claudeCode` options | `src/session-store.ts`, `src/ui/chat.ts` | its releases |
 | ACP Streamable HTTP transport (RFD) | https://agentclientprotocol.com/rfds/streamable-http-websocket-transport | the commit in `.repodeck.toml` (connection + session `GET` streams, 202 POSTs, `DELETE`; no `Last-Event-ID` yet), as that `@agentclientprotocol/sdk`'s `AcpServer` speaks it; WebSocket upgrade not implemented | `src/transports.ts` (`createHttpSseTransport`) | the RFD's revision history; the SDK's `experimental/http-client` |
 | agentpool voice calls (ACP extension) | https://phil65.github.io/agentpool/advanced/acp-integration/ ("Voice Calls") | `_agentpool/realtime/*` with the `webrtc` transport | `src/ui/voice.ts` | agentpool's `docs/advanced/acp-integration.md` |
+| Decisions (ACP extension of our own; OpenRouter's API is the payload) | https://openrouter.ai/docs/guides/features/decisions | `_io.github.phil65/decisions/create` = `POST /decisions`, passed on unchecked, so new question types only need their types here; `…/models` = its two model lists | `src/decisions.ts` | https://openrouter.ai/docs/api/api-reference/decisions/submit-a-decisions-request.md |
 | MCP Apps (SEP-1865) | https://github.com/modelcontextprotocol/ext-apps/tree/main/specification | the stable version in `PROTOCOL_VERSION` of `mcp-app-frame.ts`, servers in the page only. Left out and where we differ: `docs/roadmap.md` | `src/ui/mcp-apps.ts`, `src/ui/mcp-app-frame.ts`, `src/ui/page-tools.ts` | the versions in its README |
 | ACP prompt delivery (unstable RFD) | https://github.com/agentclientprotocol/agent-client-protocol/pull/1261 | steer / queue, `$/cancel_request` | `src/client.ts`, `src/session-store.ts`, `src/byok-agent.ts` | the pull request |

@@ -36,8 +36,10 @@ import {
   type SystemPrompt,
   type Usage,
 } from "./protocol.js";
+import { apiError, statusError } from "./api-error.js";
 import { describeModel, fetchModelList, isChatModel, isOpenAiUrl, type ModelInfo, type ModelSource } from "./models.js";
-import { fetchOpenRouterQuota, isOpenRouterUrl, openRouterQuotaError, type QuotaSource } from "./quota.js";
+import { fetchOpenRouterQuota, isOpenRouterUrl, type QuotaSource } from "./quota.js";
+import { DECISIONS_CAPABILITY, DECISIONS_METHOD, DECISION_MODELS_METHOD, answerDecisionsMethod } from "./decisions.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
 
@@ -237,6 +239,14 @@ export interface ByokAcpAgentOptions {
    * after every turn and sends `quota/status_update` when it changed.
    */
   quota?: boolean | QuotaSource;
+  /**
+   * Whether the agent answers `client.decide()` and `client.decisionModels()`, with `${baseUrl}/decisions`,
+   * `${baseUrl}/models` and the same key.
+   * Default: `true` for OpenRouter's API, `false` for others; `true` is for a proxy of it.
+   */
+  decisions?: boolean;
+  /** The decision model for requests that name none. Default `DEFAULT_DECISION_MODEL`. */
+  decisionModel?: string;
   /** Custom `fetch` implementation (useful for unit tests or proxies). */
   fetch?: FetchLike;
 }
@@ -327,6 +337,10 @@ export class ByokAcpAgent {
   readonly #storageKey: string;
   readonly #fetch: FetchLike;
   readonly #quotaSource: QuotaSource | null;
+  readonly #decisions: boolean;
+  readonly #decisionModel?: string;
+  /** The requests for decisions that are under way, by request id. */
+  readonly #deciding = new Map<JsonRpcId, AbortController>();
   /** The newest quota snapshot read; answers `quota/status` and feeds `quota/status_update`. */
   #quota: QuotaStatusResponse | null = null;
   /** Reads started / the newest one applied: an older read finishing late never replaces a newer one. */
@@ -383,6 +397,8 @@ export class ByokAcpAgent {
     this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
     const quota = options.quota ?? (this.#provider === "openai" && isOpenRouterUrl(this.#baseUrl));
     this.#quotaSource = typeof quota === "function" ? quota : quota ? (o) => fetchOpenRouterQuota(o) : null;
+    this.#decisions = options.decisions ?? (this.#provider === "openai" && isOpenRouterUrl(this.#baseUrl));
+    this.#decisionModel = options.decisionModel;
 
     this.#restoreSessions();
   }
@@ -428,14 +444,15 @@ export class ByokAcpAgent {
   attach(transport: AcpTransport): () => void {
     this.#unsubMessage?.();
     this.#unsubClose?.();
+    this.#dropDecisions();
     this.#transport = transport;
     // A new connection starts without a snapshot.
     this.#quotaWanted = false;
     this.#quotaSent = null;
     this.#unsubMessage = transport.onMessage((msg) => {
-      void this.#handleMessage(msg);
+      void this.#handleMessage(msg, transport);
     });
-    this.#unsubClose = transport.onClose?.(() => this.#dropPendingPrompts());
+    this.#unsubClose = transport.onClose?.(() => this.#dropPendingRequests());
     return () => {
       this.#unsubMessage?.();
       this.#unsubMessage = undefined;
@@ -443,12 +460,18 @@ export class ByokAcpAgent {
       this.#unsubClose = undefined;
       this.#transport = null;
       this.#openSessions.clear();
-      this.#dropPendingPrompts();
+      this.#dropPendingRequests();
     };
   }
 
-  /** Prompts of a closed connection are dropped, never inserted (RFD #1261). */
-  #dropPendingPrompts(): void {
+  #dropDecisions(): void {
+    for (const controller of this.#deciding.values()) controller.abort();
+    this.#deciding.clear(); // the next connection counts its ids anew
+  }
+
+  /** Prompts of a closed connection are dropped, never inserted (RFD #1261); nobody waits for its decisions. */
+  #dropPendingRequests(): void {
+    this.#dropDecisions();
     for (const session of this.#sessions.values()) {
       session.steers.length = 0;
       session.queued.length = 0;
@@ -828,7 +851,7 @@ export class ByokAcpAgent {
     }
   }
 
-  async #handleMessage(msg: JsonRpcMessage): Promise<void> {
+  async #handleMessage(msg: JsonRpcMessage, transport: AcpTransport): Promise<void> {
     // Notifications
     if ("method" in msg && !("id" in msg)) {
       if (msg.method === "session/cancel") {
@@ -839,7 +862,10 @@ export class ByokAcpAgent {
         }
       } else if (msg.method === "$/cancel_request") {
         const requestId = (msg.params as { requestId?: JsonRpcId } | undefined)?.requestId;
-        if (requestId !== undefined) this.#withdrawPrompt(requestId);
+        if (requestId !== undefined) {
+          this.#deciding.get(requestId)?.abort();
+          this.#withdrawPrompt(requestId);
+        }
       }
       return;
     }
@@ -847,6 +873,10 @@ export class ByokAcpAgent {
     // Requests
     if ("method" in msg && "id" in msg) {
       const req = msg as JsonRpcRequest;
+      // Its id means nothing to another client that was attached meanwhile
+      const answer = (response: JsonRpcMessage) => {
+        if (this.#transport === transport) this.#send(response);
+      };
       try {
         let result = await this.#dispatchRequest(req);
         if (req.method === "quota/status") {
@@ -854,12 +884,12 @@ export class ByokAcpAgent {
           result = this.#quota ?? result;
           this.#quotaSent = JSON.stringify(result);
         }
-        this.#send({ jsonrpc: "2.0", id: req.id, result });
+        answer({ jsonrpc: "2.0", id: req.id, result });
       } catch (err) {
         const code = typeof (err as { code?: unknown })?.code === "number" ? (err as { code: number }).code : -32603;
         const data = (err as { data?: unknown })?.data;
         const message = err instanceof Error ? err.message : String(err);
-        this.#send({
+        answer({
           jsonrpc: "2.0",
           id: req.id,
           error: { code, message, ...(data !== undefined ? { data } : {}) },
@@ -895,6 +925,7 @@ export class ByokAcpAgent {
               options: {},
             },
             ...(this.#quotaSource ? { quota: {} } : {}),
+            ...(this.#decisions ? { _meta: { [DECISIONS_CAPABILITY]: { models: {} } } } : {}),
           },
         };
         return res;
@@ -1118,6 +1149,27 @@ export class ByokAcpAgent {
 
       case "session/prompt": {
         return this.#startPrompt(params as unknown as PromptRequest, req.id);
+      }
+
+      case DECISIONS_METHOD:
+      case DECISION_MODELS_METHOD: {
+        if (!this.#decisions) {
+          throw Object.assign(new Error(`Method not found: ${req.method}`), { code: -32601 });
+        }
+        const controller = new AbortController();
+        this.#deciding.set(req.id, controller);
+        try {
+          const backend = {
+            apiKey: this.#apiKey,
+            baseUrl: this.#baseUrl,
+            model: this.#decisionModel,
+            headers: this.#headers,
+            fetch: this.#fetch,
+          };
+          return await answerDecisionsMethod(backend, req.method, params, controller.signal);
+        } finally {
+          if (this.#deciding.get(req.id) === controller) this.#deciding.delete(req.id);
+        }
       }
 
       default:
@@ -2237,28 +2289,6 @@ function contentBlocksToOpenAiContent(blocks: ContentBlock[]): string | ChatMess
     }
   }
   return parts;
-}
-
-/**
- * The error of a failed model request. A `402` / `403` whose body names a spent quota (OpenRouter's
- * `error.metadata.limit_source`, see `openRouterQuotaError`) is ACP's `QUOTA_EXCEEDED` (-32003)
- * with the pool in `data`; any other failure keeps the code `-32000 - status`.
- */
-async function apiError(label: string, response: Response): Promise<Error> {
-  const errBody = await response.text().catch(() => response.statusText);
-  const message = `${label} (${response.status}): ${errBody.slice(0, 600)}`;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(errBody);
-  } catch {
-    parsed = undefined;
-  }
-  return statusError(message, response.status, parsed);
-}
-
-function statusError(message: string, status: number, body: unknown): Error {
-  const data = status === 402 || status === 403 ? openRouterQuotaError(body) : undefined;
-  return Object.assign(new Error(message), data ? { code: QUOTA_EXCEEDED, data } : { code: -32000 - status });
 }
 
 /** Reads `data:` lines from an SSE response stream, cancelling the stream on early exit. */

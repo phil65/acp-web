@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { claudeApiKeyWarning, parseMcpCliSpec, startAcpBridge, type AcpBridgeMcpServer } from "./bridge.js";
+import { DEFAULT_DECISION_MODEL } from "./decisions.js";
 
 function printHelp(): void {
   console.log(`acp-web — Browser ACP client & local stdio-to-WebSocket ACP bridge
@@ -17,6 +18,9 @@ Options:
   --cwd <dir>             Working directory for the spawned agent process
   --unset-env <NAME>      Remove an environment variable before starting the agent (repeatable;
                           e.g. ANTHROPIC_API_KEY so Claude uses your subscription login)
+  --decisions             Answer the page's questions to decision models (client.decide) with OPENROUTER_API_KEY
+                          from the environment, whatever the agent; every page allowed to connect can spend from it
+  --decision-model <id>   Decision model for questions that name none (implies --decisions)
   -h, --help              Show this help message
 
 Examples:
@@ -47,6 +51,8 @@ async function main(argv: string[]): Promise<void> {
   let host = "127.0.0.1";
   let cwd: string | undefined;
   const unsetEnv: string[] = [];
+  let decisions = false;
+  let decisionModel: string | undefined;
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -70,6 +76,11 @@ async function main(argv: string[]): Promise<void> {
       cwd = argv[++i]!;
     } else if (arg === "--unset-env" && argv[i + 1]) {
       unsetEnv.push(argv[++i]!);
+    } else if (arg === "--decisions") {
+      decisions = true;
+    } else if (arg === "--decision-model" && argv[i + 1]) {
+      decisions = true;
+      decisionModel = argv[++i]!;
     } else {
       console.error(`Unknown option: ${arg}`);
       process.exitCode = 1;
@@ -80,6 +91,13 @@ async function main(argv: string[]): Promise<void> {
   if (!agentCommand) {
     console.error("Error: --agent <command> is required.\n");
     printHelp();
+    process.exitCode = 1;
+    return;
+  }
+
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (decisions && !apiKey) {
+    console.error("Error: --decisions needs OPENROUTER_API_KEY in the environment.");
     process.exitCode = 1;
     return;
   }
@@ -96,6 +114,7 @@ async function main(argv: string[]): Promise<void> {
     host,
     cwd,
     allowOrigins,
+    ...(decisions && apiKey ? { decisions: { apiKey, model: decisionModel } } : {}),
     onStderr: (chunk) => process.stderr.write(chunk),
     onLog: (msg) => console.error(`[acp-web bridge] ${msg}`),
   });
@@ -108,6 +127,11 @@ async function main(argv: string[]): Promise<void> {
   if (mcpServers.length > 0) {
     console.error(
       `[acp-web bridge] Injecting MCP server(s): ${mcpServers.map((m) => `${m.name} (${m.command} ${(m.args ?? []).join(" ")})`.trim()).join(", ")}`,
+    );
+  }
+  if (decisions) {
+    console.error(
+      `[acp-web bridge] Answering decisions with OPENROUTER_API_KEY (${decisionModel ?? DEFAULT_DECISION_MODEL})`,
     );
   }
   console.error(`[acp-web bridge] Agent working directory: ${handle.cwd}`);
