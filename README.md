@@ -49,7 +49,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Model lists without provider upkeep** — the BYOK agent's Model option fills itself from the provider's `GET /models` (OpenAI's shape; OpenRouter's fields, plus the other spellings of Vercel AI Gateway, Anthropic and Gemini), with context size and prices where the list has them. `fetchModelList` / `parseModelList` / `isChatModel` are exported for your own pickers.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
-- **Decision models (an extension of ACP)** — `client.decide({ state, questions })` asks a small, fast model typed questions and gets probabilities, options, levels, extracted values and estimates back instead of prose, with every question type of OpenRouter's Decisions API; `client.decisionModels()` lists the models; through the BYOK agent (OpenRouter), through `acp-web bridge --decisions` with any local agent, or from an agent that answers them itself. See [Decisions](#8-decisions-typed-questions-to-a-decision-model).
+- **Decision models (an extension of ACP)** — `client.decide({ state, questions })` asks a small, fast model typed questions and gets probabilities, options, levels, extracted values and estimates back instead of prose, with every question type of OpenRouter's Decisions API; `client.decisionModels()` lists the models; through the BYOK agent (OpenRouter), through `acp-web bridge` with any local agent, or from an agent that answers them itself. See [Decisions](#8-decisions-typed-questions-to-a-decision-model).
 - **Notices and compaction (ACP session notices, session compaction)** — `notice`, `compaction_update` and `compaction_summary_chunk` updates are typed, a v1 agent is told that the client takes them (`session.notices`, `session.compaction`; v2 needs no capability), `AcpSessionStore` keeps them (`notices` with `dismissNotice(id)`, `compactions` with their place in the conversation), and the chat shows them: what a hook says as a line to close, a compaction as a line between the messages with its summary to open.
 - **Subagents (ACP subagent sessions)** — `subagent_update`, `session_message` and `session_message_chunk` updates are typed, a v1 agent is told that the client takes them (`subagents`; v2 needs no capability), `AcpSessionStore` keeps each subagent with its own conversation (`subagents`, `cancelSubagent(id)`), and the chat shows it as a card: what it does now, its task, tool calls and answer to open, a Stop button when the agent allows it, and its name on what it asks permission for.
 - **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), optional code highlighting (`@pierre/highlights`), tool calls with diffs, permission prompts, model options and usage; page functions as MCP tools in a few lines.
@@ -279,8 +279,8 @@ The agent inherits the bridge's environment. `--unset-env NAME` (repeatable) rem
 Claude Code bills `ANTHROPIC_API_KEY` when it is set instead of using your Claude subscription
 login, so the bridge warns when a Claude agent would receive it.
 
-`--decisions` lets the bridge answer the page's [decisions](#8-decisions-typed-questions-to-a-decision-model)
-with `OPENROUTER_API_KEY` from its environment, whatever the agent.
+With `OPENROUTER_API_KEY` in its environment the bridge also answers the page's
+[decisions](#8-decisions-typed-questions-to-a-decision-model), whatever the agent; `--no-decisions` turns that off.
 
 The agent runs in the bridge's working directory (the folder you start it in, or `--cwd <dir>`).
 `GET /health` reports it as `cwd`, so a web page, which can't know paths on your machine, can use it
@@ -861,7 +861,7 @@ The answers have the names and types of the questions. Each can also be `{ type:
 | Connection | Who answers |
 | --- | --- |
 | BYOK agent | OpenRouter, with the user's key (`decisions: true` for a proxy of its API at another `baseUrl`; `decisionModel` sets the default model) |
-| `acp-web bridge --decisions` | the bridge, with `OPENROUTER_API_KEY` from its environment: the agent (Claude Code, Codex, …) needs to know nothing of it, and the page never sees the key. Every page that may connect can spend from it. `--decision-model <id>` sets the default model, `startAcpBridge({ decisions })` takes the same |
+| `acp-web bridge` | the bridge, if `OPENROUTER_API_KEY` is in its environment: the agent (Claude Code, Codex, …) needs to know nothing of it, and the page never sees the key. Every page that may connect can spend from it: `--no-decisions` turns it off. `--decision-model <id>` sets the default model. In code nothing is read from the environment: `startAcpBridge({ decisions: { apiKey } })` |
 | an agent that offers it | the agent itself, also behind such a bridge |
 
 Everything OpenRouter's endpoint does is there, and typed:
@@ -874,8 +874,8 @@ Everything OpenRouter's endpoint does is there, and typed:
 
 `assets` has images and PDFs, `reference_date` the day that dates are read by, `provider` the routing. Which of these work
 depends on the model: `client.decisionModels()` lists them all with the kinds of questions each `answers` (`"judgments"`,
-`"values"`), prices and `inputModalities`. The default (`DEFAULT_DECISION_MODEL`) answers both kinds, but not in one request;
-`liquid/d1.2` does. A type that a model doesn't take is an error (`-32400`) with those it does in
+`"values"`), prices and `inputModalities`. The default (`DEFAULT_DECISION_MODEL`) answers judgments, about images too; for
+values name one that takes them, such as `liquid/d1.2`, which answers both kinds in one request. A type that a model doesn't take is an error (`-32400`) with those it does in
 `data.accepted_question_types`.
 
 **For agents.** ACP has no decisions, so this is an extension by its rules. An agent that answers them has

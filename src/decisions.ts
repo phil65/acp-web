@@ -11,8 +11,8 @@
  *   `$/cancel_request` withdraws it.
  * - `_io.github.phil65/decisions/models` (`{}` → `{ models }`), if the capability has `models`: the models to ask.
  *
- * Three answer them: the BYOK agent (OpenRouter with the user's key), `acp-web bridge --decisions` for
- * any local agent, and agents that implement it themselves.
+ * Three answer them: the BYOK agent (OpenRouter with the user's key), `acp-web bridge` for any
+ * local agent (with `OPENROUTER_API_KEY` in its environment), and agents that implement it themselves.
  */
 import { apiError } from "./api-error.js";
 import { parseModelList, type ModelInfo } from "./models.js";
@@ -23,8 +23,11 @@ export const DECISIONS_CAPABILITY = "io.github.phil65/decisions";
 export const DECISIONS_METHOD = "_io.github.phil65/decisions/create";
 export const DECISION_MODELS_METHOD = "_io.github.phil65/decisions/models";
 
-/** Answers judgments and value questions, but not both in one request: `liquid/d1.2` does that. */
-export const DEFAULT_DECISION_MODEL = "~liquid/d1-latest";
+/**
+ * Answers judgments, about images too. Value questions need one that takes them, such as `liquid/d1.2`
+ * (Liquid's refuse some requests for their rate limit: 7 of 60 on 2026-12-30, this one none).
+ */
+export const DEFAULT_DECISION_MODEL = "~typesafe/jev-latest";
 
 /** A text, or guidance as JSON. */
 export type DecisionText = string | { readonly [key: string]: unknown } | readonly unknown[];
