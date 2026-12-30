@@ -106,7 +106,7 @@ describe("decisions of the BYOK agent", () => {
       expect(style).toBe("frontier");
     }
     if (answers.wear.type === "score") expect(answers.wear.score).toBe(1.8);
-    expect.assertions(9);
+    expect.assertions(10);
   });
 
   test("takes the request's model, then the agent's", async () => {
@@ -212,7 +212,7 @@ describe("decisions of the BYOK agent", () => {
         { status: 400 },
       ),
       Response.json(
-        { error: { code: 402, message: "Insufficient credits", metadata: { limit_source: "credits" } } },
+        { error: { code: 402, message: "Insufficient credits", metadata: { limit_source: "openrouter_credits" } } },
         { status: 402 },
       ),
       Response.json({ error: { message: "no answers" } }),
@@ -279,11 +279,22 @@ describe("decisions of the bridge", () => {
       expect(seen[0]!.headers.authorization).toBe("Bearer sk-bridge");
       expect(seen[0]!.body.model).toBe(DEFAULT_DECISION_MODEL);
       expect((await errorOf(client.decide({ questions: {} }))).code).toBe(-32602);
-      // The agent itself goes on as before, also when it is asked to initialize again
+      // The agent itself goes on as before
       const { sessionId } = await client.newSession();
       expect((await client.prompt(sessionId, "hi")).text).toContain("hi");
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  test("still offers them when a client initializes again", async () => {
+    const bridge = await bridgeTo("mock-stdio-agent-v2.mjs", { apiKey: "sk-bridge", fetch: api().fetch });
+    try {
+      using client = new AcpClient(createWebSocketTransport(bridge.url));
+      await client.initialize();
       await client.initialize();
       expect(client.supportsDecisions).toBe(true);
+      expect((await client.decide(REQUEST)).model).toBe("liquid/d1.2");
     } finally {
       await bridge.close();
     }
