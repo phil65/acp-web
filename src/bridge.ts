@@ -331,8 +331,9 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       } catch {
         return line; // not JSON
       }
-      if (parsed?.id !== initRequestId || !("result" in parsed)) return line;
+      if (parsed?.id !== initRequestId || !("result" in parsed || "error" in parsed)) return line;
       initRequestId = null;
+      if (!("result" in parsed)) return line;
       const { result } = parsed;
       agentProtocol = isV1InitializeResult(result) ? "v1" : "v2";
       if (!options.decisions || !isRecord(result)) return line;
@@ -354,14 +355,14 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       deciding.set(id, controller);
       let answer: { result: unknown } | { error: { code: number; message: string; data?: unknown } };
       try {
-        const backend = { ...options.decisions!, headers: { ...APP_HEADERS, ...options.decisions!.headers } };
+        const backend = { headers: APP_HEADERS, ...options.decisions! };
         answer = { result: await answerDecisionsMethod(backend, method, params, controller.signal) };
       } catch (err) {
-        const { code, data } = err as { code?: unknown; data?: unknown };
+        const { code, data } = (err ?? {}) as { code?: unknown; data?: unknown };
         const message = err instanceof Error ? err.message : String(err);
         answer = { error: { code: typeof code === "number" ? code : -32603, message, data } };
       }
-      deciding.delete(id);
+      if (deciding.get(id) === controller) deciding.delete(id);
       sendToClient(JSON.stringify({ jsonrpc: "2.0", id, ...answer }));
     };
 

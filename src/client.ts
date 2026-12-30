@@ -1198,12 +1198,18 @@ export class AcpClient {
     if (signal?.aborted) return Promise.reject(withdrawn());
     return new Promise<DecisionResponse<Q>>((resolve, reject) => {
       let requestId: number | undefined;
+      let settled = false;
       const withdraw = () => {
         reject(withdrawn());
-        if (requestId !== undefined) void this.notify("$/cancel_request", { requestId }).catch(() => {});
+        // Not answered yet, and by some agents never
+        if (requestId === undefined || !this.#pending.delete(requestId)) return;
+        void this.notify("$/cancel_request", { requestId }).catch(() => {});
       };
       signal?.addEventListener("abort", withdraw, { once: true });
-      const done = () => signal?.removeEventListener("abort", withdraw);
+      const done = () => {
+        settled = true;
+        signal?.removeEventListener("abort", withdraw);
+      };
       const fail = (err: Error) => {
         done();
         reject(err);
@@ -1217,7 +1223,7 @@ export class AcpClient {
       this.#startRequest(DECISIONS_METHOD, request, { resolve: answered, reject: fail }, signal).then((id) => {
         requestId = id;
         // Aborted between sending and learning the id
-        if (signal?.aborted) withdraw();
+        if (signal?.aborted && !settled) withdraw();
       }, fail);
     });
   }
@@ -1228,11 +1234,12 @@ export class AcpClient {
    */
   async decisionModels(): Promise<DecisionModelInfo[]> {
     const offered = this.#initializeResponse?.capabilities?._meta?.[DECISIONS_CAPABILITY];
-    if ((offered as { models?: unknown } | null | undefined)?.models == null) {
+    if (!(offered as { models?: unknown } | null | undefined)?.models) {
       throw new AcpError(-32601, "The agent does not list decision models");
     }
-    const { models } = await this.request<{ models: DecisionModelInfo[] }>(DECISION_MODELS_METHOD, {});
-    return models;
+    const result = await this.request<{ models?: DecisionModelInfo[] } | null>(DECISION_MODELS_METHOD, {});
+    if (!Array.isArray(result?.models)) throw new AcpError(-32603, "Invalid result: models must be an array");
+    return result.models;
   }
 
   /** Lists sessions known to the agent. */

@@ -4,15 +4,18 @@ import { startAcpBridge, type AcpBridgeOptions } from "../src/bridge.js";
 import {
   AcpClient,
   AcpError,
+  ByokAcpAgent,
   DECISIONS_CAPABILITY,
   DECISIONS_METHOD,
   DEFAULT_DECISION_MODEL,
   QUOTA_EXCEEDED,
   REQUEST_CANCELLED,
   createByokTransport,
+  createMemoryTransportPair,
   createWebSocketTransport,
   type DecisionRequest,
   type FetchLike,
+  type JsonRpcMessage,
 } from "../src/index.js";
 
 const ANSWER = {
@@ -258,6 +261,61 @@ describe("decisions of the BYOK agent", () => {
   });
 });
 
+test("a late answer goes to no other client of the agent", async () => {
+  const slow = silentApi();
+  const agent = new ByokAcpAgent({ apiKey: "sk-test", model: "m", discoverModels: false, fetch: slow.fetch });
+  const [page1, side1] = createMemoryTransportPair();
+  agent.attach(side1);
+  const first = new AcpClient(page1);
+  await first.initialize();
+  void first.decide(REQUEST).catch(() => {});
+  await slow.asked;
+
+  const [page2, side2] = createMemoryTransportPair();
+  const got: JsonRpcMessage[] = [];
+  page2.onMessage((msg) => void got.push(msg));
+  agent.attach(side2);
+  await slow.aborted;
+  await Bun.sleep(5);
+  expect(got).toEqual([]);
+  first.dispose();
+});
+
+test("the caller's headers replace the agent's, whatever their case", async () => {
+  const { seen, fetch } = api();
+  using client = byok({ fetch, headers: { Authorization: "Bearer proxy" } });
+  await client.initialize();
+  await client.decide(REQUEST);
+  expect(new Headers(seen[0]!.headers).get("authorization")).toBe("Bearer proxy");
+});
+
+test("aborting after the answer withdraws nothing", async () => {
+  const sent: string[] = [];
+  let receive: (msg: JsonRpcMessage) => void = () => {};
+  using client = new AcpClient({
+    // Answers before `send` returns
+    send(msg) {
+      const { id, method } = msg as { id?: number; method: string };
+      sent.push(method);
+      if (id === undefined) return;
+      const capabilities = { _meta: { [DECISIONS_CAPABILITY]: {} } };
+      const init = { protocolVersion: 2, info: { name: "a", version: "1" }, capabilities };
+      receive({ jsonrpc: "2.0", id, result: method === "initialize" ? init : ANSWER });
+    },
+    onMessage(handler) {
+      receive = handler;
+      return () => {};
+    },
+    close() {},
+  });
+  await client.initialize();
+  const controller = new AbortController();
+  await client.decide(REQUEST, { signal: controller.signal });
+  controller.abort();
+  await Bun.sleep(1);
+  expect(sent).toEqual(["initialize", DECISIONS_METHOD]);
+});
+
 describe("decisions of the bridge", () => {
   const bridgeTo = (fixture: string, decisions?: AcpBridgeOptions["decisions"]) =>
     startAcpBridge({
@@ -287,18 +345,21 @@ describe("decisions of the bridge", () => {
     }
   });
 
-  test("still offers them when a client initializes again", async () => {
-    const bridge = await bridgeTo("mock-stdio-agent-v2.mjs", { apiKey: "sk-bridge", fetch: api().fetch });
-    try {
-      using client = new AcpClient(createWebSocketTransport(bridge.url));
-      await client.initialize();
-      await client.initialize();
-      expect(client.supportsDecisions).toBe(true);
-      expect((await client.decide(REQUEST)).model).toBe("liquid/d1.2");
-    } finally {
-      await bridge.close();
-    }
-  });
+  test.each(["mock-stdio-agent.mjs", "mock-stdio-agent-v2.mjs"])(
+    "still offers them when a client of %s initializes again",
+    async (fixture) => {
+      const bridge = await bridgeTo(fixture, { apiKey: "sk-bridge", fetch: api().fetch });
+      try {
+        using client = new AcpClient(createWebSocketTransport(bridge.url));
+        await client.initialize();
+        await client.initialize();
+        expect(client.supportsDecisions).toBe(true);
+        expect((await client.decide(REQUEST)).model).toBe("liquid/d1.2");
+      } finally {
+        await bridge.close();
+      }
+    },
+  );
 
   test("offers nothing unless told to", async () => {
     const bridge = await bridgeTo("mock-stdio-agent-v2.mjs");

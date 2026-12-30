@@ -277,7 +277,7 @@ export interface RefusalAnswer {
   type: "refusal";
 }
 
-type OptionOf<Q> = Q extends { criteria: infer C } ? Extract<keyof C, string> : string;
+type OptionOf<Q> = Q extends { criteria: infer C } ? `${Exclude<keyof C, symbol>}` : string;
 
 /** What a question may be answered with; for one whose type is only known at runtime, any answer. */
 export type DecisionAnswerTo<Q extends DecisionQuestion> =
@@ -370,6 +370,7 @@ export interface DecisionBackend {
   baseUrl?: string;
   /** For requests that name no model. Default {@link DEFAULT_DECISION_MODEL}. */
   model?: string;
+  /** Default of the bridge: those that name acp-web in OpenRouter's activity list. */
   headers?: Record<string, string>;
   fetch?: FetchLike;
 }
@@ -387,15 +388,14 @@ function failure(code: number, message: string): Error {
 async function ask(backend: DecisionBackend, path: string, init: RequestInit): Promise<unknown> {
   const send = backend.fetch ?? ((input, options) => globalThis.fetch(input, options));
   const baseUrl = (backend.baseUrl ?? "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+  const headers: Record<string, string> = {
+    ...(init.body ? { "content-type": "application/json" } : {}),
+    ...(backend.apiKey ? { authorization: `Bearer ${backend.apiKey}` } : {}),
+  };
+  // The caller's headers win, whatever their case ("Authorization" replaces "authorization")
+  for (const name of Object.keys(backend.headers ?? {})) delete headers[name.toLowerCase()];
   try {
-    const response = await send(`${baseUrl}${path}`, {
-      ...init,
-      headers: {
-        ...(init.body ? { "content-type": "application/json" } : {}),
-        ...(backend.apiKey ? { authorization: `Bearer ${backend.apiKey}` } : {}),
-        ...backend.headers,
-      },
-    });
+    const response = await send(`${baseUrl}${path}`, { ...init, headers: { ...headers, ...backend.headers } });
     if (response.ok) return await response.json();
     const body: unknown = await response
       .clone()

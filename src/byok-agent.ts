@@ -444,12 +444,13 @@ export class ByokAcpAgent {
   attach(transport: AcpTransport): () => void {
     this.#unsubMessage?.();
     this.#unsubClose?.();
+    this.#dropDecisions();
     this.#transport = transport;
     // A new connection starts without a snapshot.
     this.#quotaWanted = false;
     this.#quotaSent = null;
     this.#unsubMessage = transport.onMessage((msg) => {
-      void this.#handleMessage(msg);
+      void this.#handleMessage(msg, transport);
     });
     this.#unsubClose = transport.onClose?.(() => this.#dropPendingRequests());
     return () => {
@@ -463,9 +464,14 @@ export class ByokAcpAgent {
     };
   }
 
+  #dropDecisions(): void {
+    for (const controller of this.#deciding.values()) controller.abort();
+    this.#deciding.clear(); // the next connection counts its ids anew
+  }
+
   /** Prompts of a closed connection are dropped, never inserted (RFD #1261); nobody waits for its decisions. */
   #dropPendingRequests(): void {
-    for (const controller of this.#deciding.values()) controller.abort();
+    this.#dropDecisions();
     for (const session of this.#sessions.values()) {
       session.steers.length = 0;
       session.queued.length = 0;
@@ -845,7 +851,7 @@ export class ByokAcpAgent {
     }
   }
 
-  async #handleMessage(msg: JsonRpcMessage): Promise<void> {
+  async #handleMessage(msg: JsonRpcMessage, transport: AcpTransport): Promise<void> {
     // Notifications
     if ("method" in msg && !("id" in msg)) {
       if (msg.method === "session/cancel") {
@@ -867,6 +873,10 @@ export class ByokAcpAgent {
     // Requests
     if ("method" in msg && "id" in msg) {
       const req = msg as JsonRpcRequest;
+      // Its id means nothing to another client that was attached meanwhile
+      const answer = (response: JsonRpcMessage) => {
+        if (this.#transport === transport) this.#send(response);
+      };
       try {
         let result = await this.#dispatchRequest(req);
         if (req.method === "quota/status") {
@@ -874,12 +884,12 @@ export class ByokAcpAgent {
           result = this.#quota ?? result;
           this.#quotaSent = JSON.stringify(result);
         }
-        this.#send({ jsonrpc: "2.0", id: req.id, result });
+        answer({ jsonrpc: "2.0", id: req.id, result });
       } catch (err) {
         const code = typeof (err as { code?: unknown })?.code === "number" ? (err as { code: number }).code : -32603;
         const data = (err as { data?: unknown })?.data;
         const message = err instanceof Error ? err.message : String(err);
-        this.#send({
+        answer({
           jsonrpc: "2.0",
           id: req.id,
           error: { code, message, ...(data !== undefined ? { data } : {}) },
@@ -1158,7 +1168,7 @@ export class ByokAcpAgent {
           };
           return await answerDecisionsMethod(backend, req.method, params, controller.signal);
         } finally {
-          this.#deciding.delete(req.id);
+          if (this.#deciding.get(req.id) === controller) this.#deciding.delete(req.id);
         }
       }
 
