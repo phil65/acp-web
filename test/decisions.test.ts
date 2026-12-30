@@ -427,3 +427,40 @@ describe("decisions of the bridge", () => {
     }
   });
 });
+
+describe("decisions of the command", () => {
+  /** What `acp-web bridge` says once it listens, or before it gives up. */
+  async function start(args: string[], key?: string): Promise<string> {
+    const { OPENROUTER_API_KEY: _, ...env } = process.env;
+    const cli = resolve(import.meta.dir, "../src/cli.ts");
+    const child = Bun.spawn([process.execPath, cli, "bridge", "--agent", "none", "--port", "0", ...args], {
+      env: key ? { ...env, OPENROUTER_API_KEY: key } : env,
+      stderr: "pipe",
+    });
+    let said = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of child.stderr) {
+      said += decoder.decode(chunk, { stream: true });
+      if (said.includes("Allowed origins")) break;
+    }
+    child.kill();
+    await child.exited;
+    return said;
+  }
+
+  test("are on with a key in the environment, unless told not to", async () => {
+    const [on, off, keyless, impossible] = await Promise.all([
+      start(["--decision-model", "liquid/d1.2"], "sk-test"),
+      start(["--no-decisions"], "sk-test"),
+      start([]),
+      start(["--decision-model", "liquid/d1.2"]),
+    ]);
+    expect(on).toContain("Answering decisions with OPENROUTER_API_KEY (liquid/d1.2)");
+    expect(on).not.toContain("sk-test");
+    expect(off).toContain("Listening");
+    expect(off).not.toContain("decisions");
+    expect(keyless).toContain("Listening");
+    expect(keyless).not.toContain("decisions");
+    expect(impossible).toContain("needs OPENROUTER_API_KEY");
+  });
+});
