@@ -4,7 +4,13 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { isIP } from "node:net";
 import { resolve as resolvePath } from "node:path";
 import type { Duplex } from "node:stream";
+import { DECISIONS_CAPABILITY, DECISIONS_METHOD, requestDecisions, type DecisionBackend } from "./decisions.js";
 import { isV1InitializeResult } from "./v1-compat.js";
+
+/** Names the app in OpenRouter's activity list. */
+const APP_HEADERS = { "HTTP-Referer": "https://github.com/phil65/acp-web", "X-OpenRouter-Title": "acp-web" };
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -41,6 +47,12 @@ export interface AcpBridgeOptions {
    * so `claude-agent-acp` uses the Claude subscription login instead of billing an API key).
    */
   unsetEnv?: string[];
+  /**
+   * Answers `client.decide()` for the agent, which needs to know nothing of it: the bridge asks the
+   * decision model with this key, and says so in the agent's capabilities. An agent that offers
+   * decisions itself answers them itself. Every client that may connect can spend from the key.
+   */
+  decisions?: DecisionBackend;
   /** Bind host. Defaults to `"127.0.0.1"` (loopback only for safety). */
   host?: string;
   /** TCP port (`0` picks an ephemeral port). Defaults to `4174`. */
@@ -301,23 +313,63 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
     let stdoutBuf = "";
     let initRequestId: string | number | null = null;
     let agentProtocol: "unknown" | "v1" | "v2" = "unknown";
+    /** The bridge answers decisions: it was told how, and the agent doesn't offer them. */
+    let decides = false;
+    const deciding = new Map<unknown, AbortController>();
 
-    const observeAgentLine = (line: string) => {
-      if (agentProtocol !== "unknown" || initRequestId === null) return;
+    const sendToClient = (line: string) => {
+      if (!socket.destroyed && !closed) socket.write(encodeWsFrame(0x1, Buffer.from(line, "utf8")));
+    };
+
+    /** Passes on what the agent says; its answer to `initialize` also gets what the bridge offers. */
+    const forwardAgentLine = (line: string) => sendToClient(initRequestId === null ? line : initialized(line));
+
+    const initialized = (line: string): string => {
+      let parsed: { id?: unknown; result?: unknown };
       try {
-        const parsed = JSON.parse(line) as { id?: unknown; result?: unknown };
-        if (parsed && parsed.id === initRequestId && "result" in parsed) {
-          agentProtocol = isV1InitializeResult(parsed.result) ? "v1" : "v2";
-        }
+        parsed = JSON.parse(line) as typeof parsed;
       } catch {
-        // Ignore non-JSON lines
+        return line; // not JSON
       }
+      if (parsed?.id !== initRequestId || !("result" in parsed)) return line;
+      initRequestId = null;
+      const { result } = parsed;
+      agentProtocol = isV1InitializeResult(result) ? "v1" : "v2";
+      if (!options.decisions || !isRecord(result)) return line;
+      const field =
+        agentProtocol === "v1" && (isRecord(result.agentCapabilities) || !isRecord(result.capabilities))
+          ? "agentCapabilities"
+          : "capabilities";
+      const capabilities = isRecord(result[field]) ? result[field] : {};
+      const meta = isRecord(capabilities._meta) ? capabilities._meta : {};
+      decides = false;
+      if (meta[DECISIONS_CAPABILITY]) return line;
+      decides = true; // before the client can ask
+      result[field] = { ...capabilities, _meta: { ...meta, [DECISIONS_CAPABILITY]: {} } };
+      return JSON.stringify(parsed);
+    };
+
+    const decide = async (id: unknown, params: unknown) => {
+      const controller = new AbortController();
+      deciding.set(id, controller);
+      let answer: { result: unknown } | { error: { code: number; message: string; data?: unknown } };
+      try {
+        const backend = { ...options.decisions!, headers: { ...APP_HEADERS, ...options.decisions!.headers } };
+        answer = { result: await requestDecisions(backend, params, controller.signal) };
+      } catch (err) {
+        const { code, data } = err as { code?: unknown; data?: unknown };
+        const message = err instanceof Error ? err.message : String(err);
+        answer = { error: { code: typeof code === "number" ? code : -32603, message, data } };
+      }
+      deciding.delete(id);
+      sendToClient(JSON.stringify({ jsonrpc: "2.0", id, ...answer }));
     };
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
       activeSockets.delete(socket);
+      for (const controller of deciding.values()) controller.abort();
       void endAgent(child);
       if (!socket.destroyed) {
         socket.end();
@@ -340,10 +392,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
         const line = stdoutBuf.slice(0, nlIdx).trim();
         stdoutBuf = stdoutBuf.slice(nlIdx + 1);
         if (!line) continue;
-        observeAgentLine(line);
-        if (!socket.destroyed && !closed) {
-          socket.write(encodeWsFrame(0x1, Buffer.from(line, "utf8")));
-        }
+        forwardAgentLine(line);
       }
     });
 
@@ -351,10 +400,7 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       // Forward a final message that was not newline-terminated.
       const line = stdoutBuf.trim();
       stdoutBuf = "";
-      if (line && !socket.destroyed && !closed) {
-        observeAgentLine(line);
-        socket.write(encodeWsFrame(0x1, Buffer.from(line, "utf8")));
-      }
+      if (line) forwardAgentLine(line);
     });
 
     child.stderr?.on("data", (chunk: string) => {
@@ -397,6 +443,12 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
           ) {
             initRequestId = parsed.id;
           }
+          if (decides && parsed?.method === DECISIONS_METHOD && parsed.id !== undefined) {
+            void decide(parsed.id, parsed.params);
+            return;
+          }
+          const withdrawn = parsed?.method === "$/cancel_request" ? deciding.get(parsed.params?.requestId) : undefined;
+          if (withdrawn) return withdrawn.abort();
           if (
             injectedMcpServers.length > 0 &&
             parsed &&
