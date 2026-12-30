@@ -39,7 +39,7 @@ import {
 import { apiError, statusError } from "./api-error.js";
 import { describeModel, fetchModelList, isChatModel, isOpenAiUrl, type ModelInfo, type ModelSource } from "./models.js";
 import { fetchOpenRouterQuota, isOpenRouterUrl, type QuotaSource } from "./quota.js";
-import { DECISIONS_CAPABILITY, DECISIONS_METHOD, requestDecisions } from "./decisions.js";
+import { DECISIONS_CAPABILITY, DECISIONS_METHOD, DECISION_MODELS_METHOD, answerDecisionsMethod } from "./decisions.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
 
@@ -240,7 +240,8 @@ export interface ByokAcpAgentOptions {
    */
   quota?: boolean | QuotaSource;
   /**
-   * Whether the agent answers `client.decide()`, with `POST ${baseUrl}/decisions` and the same key.
+   * Whether the agent answers `client.decide()` and `client.decisionModels()`, with `${baseUrl}/decisions`,
+   * `${baseUrl}/models` and the same key.
    * Default: `true` for OpenRouter's API, `false` for others; `true` is for a proxy of it.
    */
   decisions?: boolean;
@@ -914,7 +915,7 @@ export class ByokAcpAgent {
               options: {},
             },
             ...(this.#quotaSource ? { quota: {} } : {}),
-            ...(this.#decisions ? { _meta: { [DECISIONS_CAPABILITY]: {} } } : {}),
+            ...(this.#decisions ? { _meta: { [DECISIONS_CAPABILITY]: { models: {} } } } : {}),
           },
         };
         return res;
@@ -1140,7 +1141,8 @@ export class ByokAcpAgent {
         return this.#startPrompt(params as unknown as PromptRequest, req.id);
       }
 
-      case DECISIONS_METHOD: {
+      case DECISIONS_METHOD:
+      case DECISION_MODELS_METHOD: {
         if (!this.#decisions) {
           throw Object.assign(new Error(`Method not found: ${req.method}`), { code: -32601 });
         }
@@ -1154,7 +1156,7 @@ export class ByokAcpAgent {
             headers: this.#headers,
             fetch: this.#fetch,
           };
-          return await requestDecisions(backend, params, controller.signal);
+          return await answerDecisionsMethod(backend, req.method, params, controller.signal);
         } finally {
           this.#deciding.delete(req.id);
         }

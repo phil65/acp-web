@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { isIP } from "node:net";
 import { resolve as resolvePath } from "node:path";
 import type { Duplex } from "node:stream";
-import { DECISIONS_CAPABILITY, DECISIONS_METHOD, requestDecisions, type DecisionBackend } from "./decisions.js";
+import { DECISIONS_CAPABILITY, answerDecisionsMethod, isDecisionsMethod, type DecisionBackend } from "./decisions.js";
 import { isV1InitializeResult } from "./v1-compat.js";
 
 /** Names the app in OpenRouter's activity list. */
@@ -345,17 +345,17 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       decides = false;
       if (meta[DECISIONS_CAPABILITY]) return line;
       decides = true; // before the client can ask
-      result[field] = { ...capabilities, _meta: { ...meta, [DECISIONS_CAPABILITY]: {} } };
+      result[field] = { ...capabilities, _meta: { ...meta, [DECISIONS_CAPABILITY]: { models: {} } } };
       return JSON.stringify(parsed);
     };
 
-    const decide = async (id: unknown, params: unknown) => {
+    const decide = async (id: unknown, method: string, params: unknown) => {
       const controller = new AbortController();
       deciding.set(id, controller);
       let answer: { result: unknown } | { error: { code: number; message: string; data?: unknown } };
       try {
         const backend = { ...options.decisions!, headers: { ...APP_HEADERS, ...options.decisions!.headers } };
-        answer = { result: await requestDecisions(backend, params, controller.signal) };
+        answer = { result: await answerDecisionsMethod(backend, method, params, controller.signal) };
       } catch (err) {
         const { code, data } = err as { code?: unknown; data?: unknown };
         const message = err instanceof Error ? err.message : String(err);
@@ -443,8 +443,8 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
           ) {
             initRequestId = parsed.id;
           }
-          if (decides && parsed?.method === DECISIONS_METHOD && parsed.id !== undefined) {
-            void decide(parsed.id, parsed.params);
+          if (decides && parsed?.method && isDecisionsMethod(parsed.method) && parsed.id !== undefined) {
+            void decide(parsed.id, parsed.method, parsed.params);
             return;
           }
           const withdrawn = parsed?.method === "$/cancel_request" ? deciding.get(parsed.params?.requestId) : undefined;

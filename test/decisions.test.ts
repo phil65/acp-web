@@ -118,6 +118,78 @@ describe("decisions of the BYOK agent", () => {
     expect(seen.map((s) => s.body.model)).toEqual(["typesafe/jev-1.14", "cloudflare/clef-flash"]);
   });
 
+  test("passes on everything the API takes and answers, typed", async () => {
+    const answers = {
+      total: { type: "extract_number", value: 1080, span: [20, 25], p_null: 0.01 },
+      due: { type: "extract_date", value: "2026-10-02" },
+      people: { type: "multi_extract_text", value: ["Dana", "Priya"], spans: [[0, 4], null] },
+      paid: { type: "extract_estimate", value: 12, p10: 3, p90: 30 },
+      next: { type: "extract_forecast", value: [1, 2], steps: [{ value: 1 }, { value: 2 }] },
+      stamp: { type: "box", box: { top: 0.1, bottom: 0.2, left: 0.3, right: 0.4 } },
+      kinds: { type: "multi_choice", choices: ["bill"] },
+      odd: { type: "refusal" },
+    };
+    const { seen, fetch } = api(() => Response.json({ model: "m", answers, truncated: false, state_text: "…" }));
+    using client = byok({ fetch });
+    await client.initialize();
+    const request = {
+      model: "liquid/d1.2",
+      state: "Invoice scan",
+      questions: {
+        total: { type: "extract_number", instructions: "The total", criteria: { unit: "USD", decimals: 2 } },
+        due: { type: "extract_date", instructions: "Due", criteria: { null_threshold: 0.3 } },
+        people: { type: "multi_extract_text", instructions: "Contacts" },
+        paid: { type: "extract_estimate", instructions: "Days until it is paid", criteria: { min: 0, max: 90 } },
+        next: { type: "extract_forecast", criteria: { min: 0, max: 9, horizon: 2, interval: "month" } },
+        stamp: { type: "box", instructions: "The stamp in scan" },
+        kinds: { type: "multi_choice", criteria: { bill: "a bill", spam: null } },
+        odd: { type: "predicate", instructions: "It is odd", criteria: { true: "odd", false: "even" } },
+      },
+      assets: { scan: { type: "image", format: "png", data_base64: "AAAA" } },
+      reference_date: "2026-09-02",
+      provider: { order: ["Liquid"] },
+      user: "u1",
+    } as const satisfies DecisionRequest;
+    const response = await client.decide(request);
+    expect(seen[0]!.body).toEqual(request);
+    expect(response.answers as unknown).toEqual(answers);
+    expect(response.state_text).toBe("…");
+    const { total, people, next, kinds } = response.answers;
+    const sum: number | null = total.type === "extract_number" ? total.value : null;
+    const names: string[] | null = people.type === "multi_extract_text" ? people.value : null;
+    const steps = next.type === "extract_forecast" ? next.steps : undefined;
+    const kind: "bill" | "spam" | undefined = kinds.type === "multi_choice" ? kinds.choices[0] : undefined;
+    expect([sum, names?.length, steps?.length, kind]).toEqual([1080, 2, 2, "bill"]);
+  });
+
+  test("lists the models with the kinds of questions they answer", async () => {
+    const [judgments, values] = ["/api/v1/decisions", "/api/alpha/extractions"] as const;
+    const urls: string[] = [];
+    const fetch: FetchLike = async (url) => {
+      urls.push(String(url));
+      const both = { id: "liquid/d1.2", endpoints: [judgments, values], architecture: { input_modalities: ["image"] } };
+      return Response.json({
+        data: String(url).includes("output_modalities")
+          ? [{ id: "typesafe/jev-1.14", endpoints: [judgments] }, both]
+          : [both, { id: "scaledown/extract", endpoints: ["/api/v1/chat/completions", values] }],
+      });
+    };
+    using client = byok({ fetch });
+    expect((await errorOf(client.decisionModels())).code).toBe(-32601);
+    await client.initialize();
+    const models = await client.decisionModels();
+    expect(models.map((m) => [m.id, m.answers])).toEqual([
+      ["typesafe/jev-1.14", ["judgments"]],
+      ["liquid/d1.2", ["judgments", "values"]],
+      ["scaledown/extract", ["values"]],
+    ]);
+    expect(models[1]!.inputModalities).toEqual(["image"]);
+    expect(urls.sort()).toEqual([
+      "https://openrouter.ai/api/v1/models?endpoints=/api/alpha/extractions",
+      "https://openrouter.ai/api/v1/models?output_modalities=decisions",
+    ]);
+  });
+
   test("is offered for OpenRouter only, and for a proxy of it when told so", async () => {
     const { seen, fetch } = api();
     using other = byok({ fetch, baseUrl: "https://api.openai.com/v1" });
@@ -135,7 +207,10 @@ describe("decisions of the BYOK agent", () => {
 
   test("errors keep their code", async () => {
     const answers = [
-      Response.json({ error: { code: 400, message: "box is not served" } }, { status: 400 }),
+      Response.json(
+        { error: { code: 400, message: "box is not served", metadata: { accepted_question_types: ["noul"] } } },
+        { status: 400 },
+      ),
       Response.json(
         { error: { code: 402, message: "Insufficient credits", metadata: { limit_source: "credits" } } },
         { status: 402 },
@@ -149,6 +224,7 @@ describe("decisions of the BYOK agent", () => {
     expect(refused).toBeInstanceOf(AcpError);
     expect(refused.code).toBe(-32400);
     expect(refused.message).toContain("box is not served");
+    expect(refused.data).toEqual({ accepted_question_types: ["noul"] });
     expect((await errorOf(client.decide(REQUEST))).code).toBe(QUOTA_EXCEEDED);
     expect((await errorOf(client.decide(REQUEST))).code).toBe(-32603);
     expect((await errorOf(client.decide({ state: "x", questions: {} }))).code).toBe(-32602);

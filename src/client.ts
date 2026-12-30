@@ -57,6 +57,8 @@ import { callSafely } from "./callbacks.js";
 import {
   DECISIONS_CAPABILITY,
   DECISIONS_METHOD,
+  DECISION_MODELS_METHOD,
+  type DecisionModelInfo,
   type DecisionQuestions,
   type DecisionRequest,
   type DecisionResponse,
@@ -1218,6 +1220,19 @@ export class AcpClient {
         if (signal?.aborted) withdraw();
       }, fail);
     });
+  }
+
+  /**
+   * The models that `decide()` can ask, with the kinds of questions each answers. Rejects with `AcpError`
+   * `-32601` when the agent doesn't tell them.
+   */
+  async decisionModels(): Promise<DecisionModelInfo[]> {
+    const offered = this.#initializeResponse?.capabilities?._meta?.[DECISIONS_CAPABILITY];
+    if ((offered as { models?: unknown } | null | undefined)?.models == null) {
+      throw new AcpError(-32601, "The agent does not list decision models");
+    }
+    const { models } = await this.request<{ models: DecisionModelInfo[] }>(DECISION_MODELS_METHOD, {});
+    return models;
   }
 
   /** Lists sessions known to the agent. */
