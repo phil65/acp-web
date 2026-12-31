@@ -39,7 +39,14 @@ import {
 import { apiError, statusError } from "./api-error.js";
 import { describeModel, fetchModelList, isChatModel, isOpenAiUrl, type ModelInfo, type ModelSource } from "./models.js";
 import { fetchOpenRouterQuota, isOpenRouterUrl, type QuotaSource } from "./quota.js";
-import { DECISIONS_CAPABILITY, DECISIONS_METHOD, DECISION_MODELS_METHOD, answerDecisionsMethod } from "./decisions.js";
+import {
+  DECISIONS_CAPABILITY,
+  DECISIONS_METHOD,
+  DECISION_MODELS_METHOD,
+  answerDecisionsMethod,
+  isDecisionProvider,
+  type DecisionSource,
+} from "./decisions.js";
 import { createMemoryTransportPair } from "./transports.js";
 import { VERSION } from "./version.js";
 
@@ -240,11 +247,13 @@ export interface ByokAcpAgentOptions {
    */
   quota?: boolean | QuotaSource;
   /**
-   * Whether the agent answers `client.decide()` and `client.decisionModels()`, with `${baseUrl}/decisions`,
-   * `${baseUrl}/models` and the same key.
-   * Default: `true` for OpenRouter's API, `false` for others; `true` is for a proxy of it.
+   * Whether (or how) the agent answers `client.decide()` and `client.decisionModels()`.
+   * - `true`: `${baseUrl}/decisions` and `${baseUrl}/models` with the agent's key (default for OpenRouter's API).
+   * - `false`: off (default for other chat providers).
+   * - A `DecisionProvider` (e.g. from `acp-web/decisions/local`) or `DecisionBackend`: answers
+   *   decisions with that backend independently of the chat provider.
    */
-  decisions?: boolean;
+  decisions?: boolean | DecisionSource;
   /** The decision model for requests that name none. Default `DEFAULT_DECISION_MODEL`. */
   decisionModel?: string;
   /** Custom `fetch` implementation (useful for unit tests or proxies). */
@@ -337,7 +346,7 @@ export class ByokAcpAgent {
   readonly #storageKey: string;
   readonly #fetch: FetchLike;
   readonly #quotaSource: QuotaSource | null;
-  readonly #decisions: boolean;
+  readonly #decisions: boolean | DecisionSource;
   readonly #decisionModel?: string;
   /** The requests for decisions that are under way, by request id. */
   readonly #deciding = new Map<JsonRpcId, AbortController>();
@@ -925,7 +934,14 @@ export class ByokAcpAgent {
               options: {},
             },
             ...(this.#quotaSource ? { quota: {} } : {}),
-            ...(this.#decisions ? { _meta: { [DECISIONS_CAPABILITY]: { models: {} } } } : {}),
+            ...(this.#decisions
+              ? {
+                  _meta: {
+                    [DECISIONS_CAPABILITY]:
+                      isDecisionProvider(this.#decisions) && !this.#decisions.models ? {} : { models: {} },
+                  },
+                }
+              : {}),
           },
         };
         return res;
@@ -1159,13 +1175,32 @@ export class ByokAcpAgent {
         const controller = new AbortController();
         this.#deciding.set(req.id, controller);
         try {
-          const backend = {
-            apiKey: this.#apiKey,
-            baseUrl: this.#baseUrl,
-            model: this.#decisionModel,
-            headers: this.#headers,
-            fetch: this.#fetch,
-          };
+          if (isDecisionProvider(this.#decisions)) {
+            const routedParams =
+              req.method === DECISIONS_METHOD &&
+              this.#decisionModel &&
+              typeof params === "object" &&
+              params !== null &&
+              !Array.isArray(params) &&
+              !("model" in params && (params as { model?: unknown }).model)
+                ? { ...params, model: this.#decisionModel }
+                : params;
+            return await answerDecisionsMethod(this.#decisions, req.method, routedParams, controller.signal);
+          }
+          const backend =
+            this.#decisions === true
+              ? {
+                  apiKey: this.#apiKey,
+                  baseUrl: this.#baseUrl,
+                  model: this.#decisionModel,
+                  headers: this.#headers,
+                  fetch: this.#fetch,
+                }
+              : {
+                  model: this.#decisionModel,
+                  fetch: this.#fetch,
+                  ...this.#decisions,
+                };
           return await answerDecisionsMethod(backend, req.method, params, controller.signal);
         } finally {
           if (this.#deciding.get(req.id) === controller) this.#deciding.delete(req.id);

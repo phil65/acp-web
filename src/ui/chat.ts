@@ -1,5 +1,6 @@
 import { createByokTransport, type ByokAcpAgentOptions } from "../byok-agent.js";
 import type { AcpClient, AgentRequestContext, CollectedToolCall } from "../client.js";
+import type { DecisionSource } from "../decisions.js";
 import { MessageLog } from "../message-log.js";
 import {
   AcpError,
@@ -147,6 +148,11 @@ export interface AcpChatOptions {
   clientInfo?: Implementation;
   /** More `createByokTransport` options (e.g. `maxSteps`, `temperature`). */
   byokOptions?: Partial<Omit<ByokAcpAgentOptions, "apiKey" | "model" | "baseUrl" | "provider" | "fetch">>;
+  /**
+   * Independent decision backend for `chat.store.client.decide()` (e.g. a local WebGPU provider from
+   * `acp-web/decisions/local` or an OpenRouter `DecisionBackend`), separate from the chat's agent.
+   */
+  decisions?: DecisionSource;
   /** `_meta` of `session/new` (agent-specific options), by mode. */
   sessionMeta?: (mode: AcpChatMode) => Meta | undefined;
   /** The bridge command shown in the settings. */
@@ -1177,6 +1183,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           clientInfo: options.clientInfo ?? { name: "acp-web-chat", title, version: VERSION },
           mcpServers: served,
           onPermissionRequest: options.onPermissionRequest ?? askPermission,
+          ...(options.decisions ? { decisions: options.decisions } : {}),
         },
         sessionParams: { cwd, ...(prompt ? { systemPrompt: prompt } : {}), ...(meta ? { _meta: meta } : {}) },
       });

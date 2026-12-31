@@ -4,7 +4,13 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { isIP } from "node:net";
 import { resolve as resolvePath } from "node:path";
 import type { Duplex } from "node:stream";
-import { DECISIONS_CAPABILITY, answerDecisionsMethod, isDecisionsMethod, type DecisionBackend } from "./decisions.js";
+import {
+  DECISIONS_CAPABILITY,
+  answerDecisionsMethod,
+  isDecisionProvider,
+  isDecisionsMethod,
+  type DecisionSource,
+} from "./decisions.js";
 import { isV1InitializeResult } from "./v1-compat.js";
 
 /** Names the app in OpenRouter's activity list. */
@@ -49,10 +55,10 @@ export interface AcpBridgeOptions {
   unsetEnv?: string[];
   /**
    * Answers `client.decide()` for the agent, which needs to know nothing of it: the bridge asks the
-   * decision model with this key, and says so in the agent's capabilities. An agent that offers
-   * decisions itself answers them itself. Every client that may connect can spend from the key.
+   * decision model with this backend or provider, and says so in the agent's capabilities. An agent
+   * that offers decisions itself answers them itself. Every client that may connect can use it.
    */
-  decisions?: DecisionBackend;
+  decisions?: DecisionSource;
   /** Bind host. Defaults to `"127.0.0.1"` (loopback only for safety). */
   host?: string;
   /** TCP port (`0` picks an ephemeral port). Defaults to `4174`. */
@@ -346,7 +352,8 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       decides = false;
       if (meta[DECISIONS_CAPABILITY]) return line;
       decides = true; // before the client can ask
-      result[field] = { ...capabilities, _meta: { ...meta, [DECISIONS_CAPABILITY]: { models: {} } } };
+      const cap = isDecisionProvider(options.decisions) && !options.decisions.models ? {} : { models: {} };
+      result[field] = { ...capabilities, _meta: { ...meta, [DECISIONS_CAPABILITY]: cap } };
       return JSON.stringify(parsed);
     };
 
@@ -355,8 +362,10 @@ export async function startAcpBridge(options: AcpBridgeOptions): Promise<AcpBrid
       deciding.set(id, controller);
       let answer: { result: unknown } | { error: { code: number; message: string; data?: unknown } };
       try {
-        const backend = { headers: APP_HEADERS, ...options.decisions! };
-        answer = { result: await answerDecisionsMethod(backend, method, params, controller.signal) };
+        const source = isDecisionProvider(options.decisions!)
+          ? options.decisions!
+          : { headers: APP_HEADERS, ...options.decisions! };
+        answer = { result: await answerDecisionsMethod(source, method, params, controller.signal) };
       } catch (err) {
         const { code, data } = (err ?? {}) as { code?: unknown; data?: unknown };
         const message = err instanceof Error ? err.message : String(err);

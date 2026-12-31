@@ -12,7 +12,9 @@ import {
   REQUEST_CANCELLED,
   createByokTransport,
   createMemoryTransportPair,
+  createOpenRouterDecisionProvider,
   createWebSocketTransport,
+  type DecisionProvider,
   type DecisionRequest,
   type FetchLike,
   type JsonRpcMessage,
@@ -462,5 +464,140 @@ describe("decisions of the command", () => {
     expect(keyless).toContain("Listening");
     expect(keyless).not.toContain("decisions");
     expect(impossible).toContain("needs OPENROUTER_API_KEY");
+  });
+});
+
+describe("mix-and-match DecisionProvider", () => {
+  test("AcpClient routes to its own DecisionProvider independently of the agent transport", async () => {
+    const { seen, fetch } = api();
+    let disposed = false;
+    const custom: DecisionProvider = {
+      async decide(request) {
+        return {
+          model: request.model ?? "custom-local",
+          answers: Object.fromEntries(
+            Object.keys(request.questions).map((k) => [k, { type: "noul", noul: 0.77 }]),
+          ) as never,
+        };
+      },
+      async models() {
+        return [{ id: "custom-local", name: "Custom Local", answers: ["judgments"] }];
+      },
+      dispose() {
+        disposed = true;
+      },
+    };
+
+    // Even when the BYOK agent itself offers OpenRouter decisions, the client's explicit choice wins.
+    using client = new AcpClient(createByokTransport({ apiKey: "sk-test", model: "m", discoverModels: false, fetch }), {
+      decisions: custom,
+    });
+    await client.initialize();
+    expect(client.supportsDecisions).toBe(true);
+    const res = await client.decide({ state: "hi", questions: { ok: { type: "noul", instructions: "ok?" } } });
+    expect(res.model).toBe("custom-local");
+    expect(seen).toHaveLength(0);
+    expect((await client.decisionModels()).map((m) => m.id)).toEqual(["custom-local"]);
+
+    // Switching to OpenRouter DecisionProvider or back to the agent works without reconnecting
+    client.setDecisions(createOpenRouterDecisionProvider({ apiKey: "sk-or", fetch }));
+    await client.decide(REQUEST);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.headers.authorization).toBe("Bearer sk-or");
+
+    client.setDecisions(null);
+    await client.decide(REQUEST);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]!.headers.authorization).toBe("Bearer sk-test");
+
+    client.dispose();
+    expect(disposed).toBe(false);
+  });
+
+  test("cancelling a provider that ignores signal still fails with REQUEST_CANCELLED, and dispose cancels decisionModels", async () => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let modelsAborted = false;
+    const stubborn: DecisionProvider = {
+      async decide() {
+        started.resolve();
+        await finish.promise;
+        return { model: "stubborn", answers: { q: { type: "noul", noul: 1 } } as never };
+      },
+      async models({ signal } = {}) {
+        return await new Promise((_, reject) => {
+          signal?.addEventListener("abort", () => {
+            modelsAborted = true;
+            reject(new Error("aborted"));
+          });
+        });
+      },
+    };
+
+    // Over BYOK ACP: $/cancel_request aborts the signal; even when the provider resolves anyway, it must not succeed
+    using byokClient = new AcpClient(
+      createByokTransport({ apiKey: "k", model: "m", discoverModels: false, decisions: stubborn }),
+    );
+    await byokClient.initialize();
+    const ac = new AbortController();
+    const pending = errorOf(
+      byokClient.decide({ state: "x", questions: { q: { type: "noul" } } }, { signal: ac.signal }),
+    );
+    await started.promise;
+    ac.abort();
+    finish.resolve();
+    expect((await pending).code).toBe(REQUEST_CANCELLED);
+
+    // On AcpClient directly: dispose() cancels an in-flight provider decisionModels() call
+    const direct = new AcpClient(createByokTransport({ apiKey: "k", model: "m", discoverModels: false }), {
+      decisions: stubborn,
+    });
+    const modelsPromise = errorOf(direct.decisionModels());
+    direct.dispose();
+    expect((await modelsPromise).code).toBe(-32000);
+    expect(modelsAborted).toBe(true);
+  });
+
+  test("ByokAcpAgent and bridge can serve a custom DecisionProvider over ACP", async () => {
+    const custom: DecisionProvider = {
+      async decide(request) {
+        return {
+          model: request.model ?? "local-d1",
+          answers: { q: { type: "noul", noul: 0.91 } } as never,
+        };
+      },
+    };
+
+    // Non-OpenRouter BYOK agent advertising a custom DecisionProvider (without models())
+    using byokClient = new AcpClient(
+      createByokTransport({
+        provider: "anthropic",
+        apiKey: "sk-ant",
+        model: "claude-sonnet-5-6",
+        discoverModels: false,
+        decisions: custom,
+      }),
+    );
+    await byokClient.initialize();
+    expect(byokClient.supportsDecisions).toBe(true);
+    expect((await byokClient.decide({ state: "x", questions: { q: { type: "noul" } } })).model).toBe("local-d1");
+    expect((await errorOf(byokClient.decisionModels())).code).toBe(-32601);
+
+    // Bridge with a custom DecisionProvider
+    const bridge = await startAcpBridge({
+      agentCommand: process.execPath,
+      agentArgs: [resolve(import.meta.dir, "fixtures", "mock-stdio-agent-v2.mjs")],
+      port: 0,
+      decisions: custom,
+    });
+    try {
+      using wsClient = new AcpClient(createWebSocketTransport(bridge.url));
+      await wsClient.initialize();
+      expect(wsClient.supportsDecisions).toBe(true);
+      expect((await wsClient.decide({ state: "x", questions: { q: { type: "noul" } } })).model).toBe("local-d1");
+      expect((await errorOf(wsClient.decisionModels())).code).toBe(-32601);
+    } finally {
+      await bridge.close();
+    }
   });
 });

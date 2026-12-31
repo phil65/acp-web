@@ -378,6 +378,48 @@ export interface DecisionBackend {
   fetch?: FetchLike;
 }
 
+/**
+ * Anything that answers {@link DecisionRequest}s: OpenRouter over HTTP
+ * ({@link createOpenRouterDecisionProvider}), an in-browser WebGPU model (`acp-web/decisions/local`),
+ * or your own backend. Can be passed independently of the agent transport to `AcpClient`,
+ * `ByokAcpAgent`, `startAcpBridge`, or `mountAcpChat`.
+ */
+export interface DecisionProvider {
+  decide<const Q extends DecisionQuestions>(
+    request: DecisionRequest<Q>,
+    options?: { signal?: AbortSignal },
+  ): Promise<DecisionResponse<Q>>;
+  models?(options?: { signal?: AbortSignal }): Promise<DecisionModelInfo[]>;
+  dispose?(): void | Promise<void>;
+}
+
+/** Either a {@link DecisionProvider} or an OpenRouter {@link DecisionBackend} config. */
+export type DecisionSource = DecisionProvider | DecisionBackend;
+
+/** Whether `value` is a {@link DecisionProvider} (has a `decide` method). */
+export const isDecisionProvider = (value: unknown): value is DecisionProvider =>
+  isRecord(value) && typeof value.decide === "function";
+
+/** Wraps an OpenRouter {@link DecisionBackend} config as a {@link DecisionProvider}. */
+export function createOpenRouterDecisionProvider(backend: DecisionBackend): DecisionProvider {
+  return {
+    decide<const Q extends DecisionQuestions>(
+      request: DecisionRequest<Q>,
+      { signal }: { signal?: AbortSignal } = {},
+    ): Promise<DecisionResponse<Q>> {
+      return requestDecisions(backend, request, signal) as Promise<DecisionResponse<Q>>;
+    },
+    models({ signal }: { signal?: AbortSignal } = {}): Promise<DecisionModelInfo[]> {
+      return fetchDecisionModels(backend, signal);
+    },
+  };
+}
+
+/** Normalizes a {@link DecisionSource} to a {@link DecisionProvider}. */
+export function toDecisionProvider(source: DecisionSource): DecisionProvider {
+  return isDecisionProvider(source) ? source : createOpenRouterDecisionProvider(source);
+}
+
 /** Where models answer value questions, in the `endpoints` of a model list. */
 const VALUES_ENDPOINT = "/api/alpha/extractions";
 
@@ -414,6 +456,17 @@ async function ask(backend: DecisionBackend, path: string, init: RequestInit): P
   }
 }
 
+/** Validates the parameters of a {@link DECISIONS_METHOD} request. Throws with JSON-RPC `-32602` on invalid input. */
+export function validateDecisionParams(params: unknown): DecisionRequest {
+  if (!isRecord(params) || !isRecord(params.questions) || Object.keys(params.questions).length === 0) {
+    throw failure(-32602, "Invalid params: `questions` must be an object with at least one question");
+  }
+  if (params.model != null && typeof params.model !== "string") {
+    throw failure(-32602, "Invalid params: `model` must be a string");
+  }
+  return params as unknown as DecisionRequest;
+}
+
 /**
  * Sends the parameters of a {@link DECISIONS_METHOD} request to the backend. Errors have the JSON-RPC
  * `code` to answer with: `-32602` for parameters without questions, `-32800` when `signal` aborted it,
@@ -426,14 +479,9 @@ export async function requestDecisions(
   params: unknown,
   signal?: AbortSignal,
 ): Promise<DecisionResponse> {
-  if (!isRecord(params) || !isRecord(params.questions) || Object.keys(params.questions).length === 0) {
-    throw failure(-32602, "Invalid params: `questions` must be an object with at least one question");
-  }
-  if (params.model != null && typeof params.model !== "string") {
-    throw failure(-32602, "Invalid params: `model` must be a string");
-  }
+  const valid = validateDecisionParams(params);
   if (!backend.apiKey) throw failure(-32000, "Authentication required: no API key for decision models.");
-  const { _meta, model, ...body } = params;
+  const { _meta, model, ...body } = valid;
   const request = { ...body, model: model || backend.model || DEFAULT_DECISION_MODEL };
   const result = await ask(backend, "/decisions", { method: "POST", body: JSON.stringify(request), signal });
   if (!isRecord(result) || !isRecord(result.answers)) {
@@ -466,11 +514,37 @@ export const isDecisionsMethod = (method: unknown): boolean =>
 
 /** The result of a request whose method {@link isDecisionsMethod}. */
 export async function answerDecisionsMethod(
-  backend: DecisionBackend,
+  source: DecisionSource,
   method: string,
   params: unknown,
   signal?: AbortSignal,
 ): Promise<DecisionResponse | { models: DecisionModelInfo[] }> {
-  if (method === DECISION_MODELS_METHOD) return { models: await fetchDecisionModels(backend, signal) };
-  return requestDecisions(backend, params, signal);
+  if (isDecisionProvider(source)) {
+    if (signal?.aborted) throw failure(REQUEST_CANCELLED, "Request withdrawn");
+    if (method === DECISION_MODELS_METHOD) {
+      if (!source.models) throw failure(-32601, "The decision provider does not list models");
+      try {
+        const models = await source.models({ signal });
+        if (signal?.aborted) throw failure(REQUEST_CANCELLED, "Request withdrawn");
+        return { models };
+      } catch (err) {
+        if (signal?.aborted) throw failure(REQUEST_CANCELLED, "Request withdrawn");
+        throw err;
+      }
+    }
+    const valid = validateDecisionParams(params);
+    try {
+      const result = await source.decide(valid, { signal });
+      if (signal?.aborted) throw failure(REQUEST_CANCELLED, "Request withdrawn");
+      if (!isRecord(result) || !isRecord(result.answers)) {
+        throw failure(-32603, "Decisions API error: the response has no answers");
+      }
+      return result;
+    } catch (err) {
+      if (signal?.aborted) throw failure(REQUEST_CANCELLED, "Request withdrawn");
+      throw err;
+    }
+  }
+  if (method === DECISION_MODELS_METHOD) return { models: await fetchDecisionModels(source, signal) };
+  return requestDecisions(source, params, signal);
 }

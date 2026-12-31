@@ -58,10 +58,14 @@ import {
   DECISIONS_CAPABILITY,
   DECISIONS_METHOD,
   DECISION_MODELS_METHOD,
+  answerDecisionsMethod,
+  toDecisionProvider,
   type DecisionModelInfo,
+  type DecisionProvider,
   type DecisionQuestions,
   type DecisionRequest,
   type DecisionResponse,
+  type DecisionSource,
 } from "./decisions.js";
 import { isV1ModelOrModeConfigId, wrapV1CompatTransport } from "./v1-compat.js";
 import { VERSION } from "./version.js";
@@ -108,6 +112,14 @@ export interface AcpClientOptions {
    * `session/new` and `session/resume` when the agent advertises `capabilities.session.mcp.acp`.
    */
   mcpServers?: Record<string, McpHandlerLike>;
+  /**
+   * Independent backend for `client.decide()` and `client.decisionModels()`, separate from the
+   * agent's transport: an OpenRouter `DecisionBackend`, a local in-browser provider
+   * (`acp-web/decisions/local`), or any `DecisionProvider`. When set, `decide()` and
+   * `decisionModels()` route to it regardless of what the connected agent supports.
+   * The client does not dispose this provider on `client.dispose()`.
+   */
+  decisions?: DecisionSource;
 }
 
 export interface NewSessionOptions {
@@ -391,6 +403,8 @@ export class AcpClient {
   readonly #closeListeners = new Set<(error: AcpError) => void>();
   readonly #quotaListeners = new Set<(snapshot: QuotaStatusResponse) => void>();
   readonly #elicitationCompleteListeners = new Set<(notification: CompleteElicitationNotification) => void>();
+  #decisions: DecisionProvider | null = null;
+  readonly #openDecisions = new Set<{ abort: () => void; reject: (err: Error) => void }>();
   #quota: QuotaStatusResponse | null = null;
   readonly #unsubMessage: () => void;
   readonly #unsubClose?: () => void;
@@ -406,6 +420,7 @@ export class AcpClient {
     this.#protocolVersion = options.protocolVersion ?? PROTOCOL_VERSION;
     this.#onPermissionRequest = options.onPermissionRequest;
     this.#onElicitationRequest = options.onElicitationRequest;
+    this.#decisions = options.decisions ? toDecisionProvider(options.decisions) : null;
 
     const clientSeq = ++clientInstanceCounter;
     let serverIdx = 0;
@@ -497,10 +512,23 @@ export class AcpClient {
     return this.#initializeResponse?.capabilities?.quota != null;
   }
 
-  /** Whether the agent answers `decide()` (an extension, see `decisions.ts`). `false` before `initialize()`. */
+  /**
+   * Whether `decide()` is available: either because an independent decision backend was configured
+   * on the client (`options.decisions` / `setDecisions()`), or because the agent advertised
+   * `io.github.phil65/decisions` (see `decisions.ts`). `false` before `initialize()` without one.
+   */
   get supportsDecisions(): boolean {
+    if (this.#decisions) return true;
     const offered = this.#initializeResponse?.capabilities?._meta?.[DECISIONS_CAPABILITY];
     return offered != null && offered !== false;
+  }
+
+  /**
+   * Sets or clears the client's independent decision backend at runtime (`null` falls back to the
+   * connected agent's decisions capability). Does not dispose the previous provider.
+   */
+  setDecisions(decisions: DecisionSource | null): void {
+    this.#decisions = decisions ? toDecisionProvider(decisions) : null;
   }
 
   /**
@@ -513,6 +541,11 @@ export class AcpClient {
 
   #rejectAllPending(err: Error): void {
     for (const question of this.#openQuestions.values()) question.abort();
+    for (const open of this.#openDecisions) {
+      open.abort();
+      open.reject(err);
+    }
+    this.#openDecisions.clear();
     for (const { reject } of this.#pending.values()) reject(err);
     this.#pending.clear();
     for (const rejectTurn of this.#activeTurnRejecters) rejectTurn(err);
@@ -1191,6 +1224,9 @@ export class AcpClient {
     request: DecisionRequest<Q>,
     { signal }: { signal?: AbortSignal } = {},
   ): Promise<DecisionResponse<Q>> {
+    if (this.#decisions) {
+      return this.#decideWithProvider(this.#decisions, request, signal);
+    }
     if (!this.supportsDecisions) {
       return Promise.reject(new AcpError(-32601, "The agent does not offer decision models"));
     }
@@ -1228,11 +1264,76 @@ export class AcpClient {
     });
   }
 
+  #runWithDecisionProvider<T>(run: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (this.#disposed) return Promise.reject(new AcpError(-32000, "AcpClient disposed"));
+    const withdrawn = () => new AcpError(REQUEST_CANCELLED, "Request withdrawn");
+    if (signal?.aborted) return Promise.reject(withdrawn());
+    return new Promise<T>((resolve, reject) => {
+      const controller = new AbortController();
+      let settled = false;
+      const cleanup = () => {
+        settled = true;
+        this.#openDecisions.delete(entry);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const settleReject = (err: Error) => {
+        if (settled) return;
+        cleanup();
+        reject(err);
+      };
+      const onAbort = () => {
+        controller.abort();
+        settleReject(withdrawn());
+      };
+      const entry = {
+        abort: () => controller.abort(),
+        reject: settleReject,
+      };
+      this.#openDecisions.add(entry);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      run(controller.signal).then(
+        (result) => {
+          if (settled) return;
+          cleanup();
+          resolve(result);
+        },
+        (err: unknown) => {
+          if (err instanceof AcpError) return settleReject(err);
+          const { code, data } = (err ?? {}) as { code?: unknown; data?: unknown };
+          const message = err instanceof Error ? err.message : String(err);
+          settleReject(new AcpError(typeof code === "number" ? code : -32603, message, data));
+        },
+      );
+    });
+  }
+
+  #decideWithProvider<const Q extends DecisionQuestions>(
+    provider: DecisionProvider,
+    request: DecisionRequest<Q>,
+    signal?: AbortSignal,
+  ): Promise<DecisionResponse<Q>> {
+    return this.#runWithDecisionProvider(
+      async (combinedSignal) =>
+        (await answerDecisionsMethod(provider, DECISIONS_METHOD, request, combinedSignal)) as DecisionResponse<Q>,
+      signal,
+    );
+  }
+
   /**
    * The models that `decide()` can ask, with the kinds of questions each answers. Rejects with `AcpError`
-   * `-32601` when the agent doesn't tell them.
+   * `-32601` when neither the configured decision backend nor the agent lists them.
    */
   async decisionModels(): Promise<DecisionModelInfo[]> {
+    if (this.#decisions) {
+      const provider = this.#decisions;
+      return await this.#runWithDecisionProvider(async (signal) => {
+        const result = (await answerDecisionsMethod(provider, DECISION_MODELS_METHOD, {}, signal)) as {
+          models: DecisionModelInfo[];
+        };
+        if (!Array.isArray(result?.models)) throw new AcpError(-32603, "Invalid result: models must be an array");
+        return result.models;
+      });
+    }
     const offered = this.#initializeResponse?.capabilities?._meta?.[DECISIONS_CAPABILITY];
     if (!(offered as { models?: unknown } | null | undefined)?.models) {
       throw new AcpError(-32601, "The agent does not list decision models");

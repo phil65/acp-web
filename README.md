@@ -49,7 +49,7 @@ Build your web app UI once against **ACP v2** — then let users seamlessly choo
 - **Model lists without provider upkeep** — the BYOK agent's Model option fills itself from the provider's `GET /models` (OpenAI's shape; OpenRouter's fields, plus the other spellings of Vercel AI Gateway, Anthropic and Gemini), with context size and prices where the list has them. `fetchModelList` / `parseModelList` / `isChatModel` are exported for your own pickers.
 - **1-line MCP tool bridge** — `toolsFromMcpHandler(handler)` connects any standard MCP JSON-RPC handler directly into `ByokAcpAgent`.
 - **Steer and queue (ACP prompt delivery, RFD #1261)** — `prompt(..., { delivery: "steer" | "queue", signal, onInserted })` for messages sent while the agent works, gated on the agent's advertised `capabilities.session.prompt.delivery`, with withdrawal via `$/cancel_request`; supported by the BYOK agent and surfaced in `AcpSessionStore` (`pending`, `withdraw`).
-- **Decision models (an extension of ACP)** — `client.decide({ state, questions })` asks a small, fast model typed questions and gets probabilities, options, levels, extracted values and estimates back instead of prose, with every question type of OpenRouter's Decisions API; `client.decisionModels()` lists the models; through the BYOK agent (OpenRouter), through `acp-web bridge` with any local agent, or from an agent that answers them itself. See [Decisions](#8-decisions-typed-questions-to-a-decision-model).
+- **Decision models (an extension of ACP)** — `client.decide({ state, questions })` asks a small, fast model typed questions and gets probabilities, options, levels, extracted values and estimates back instead of prose, with every question type of OpenRouter's Decisions API; `client.decisionModels()` lists the models. Agent and decision backends are mix-and-match: pass a `DecisionProvider` (OpenRouter via `createOpenRouterDecisionProvider`, or an in-browser WebGPU/WASM Liquid d1 model via `acp-web/decisions/local`) to `AcpClient`, `ByokAcpAgent`, `startAcpBridge`, or `mountAcpChat`, or let the connected agent / bridge answer over ACP. See [Decisions](#8-decisions-typed-questions-to-a-decision-model).
 - **Notices and compaction (ACP session notices, session compaction)** — `notice`, `compaction_update` and `compaction_summary_chunk` updates are typed, a v1 agent is told that the client takes them (`session.notices`, `session.compaction`; v2 needs no capability), `AcpSessionStore` keeps them (`notices` with `dismissNotice(id)`, `compactions` with their place in the conversation), and the chat shows them: what a hook says as a line to close, a compaction as a line between the messages with its summary to open.
 - **Subagents (ACP subagent sessions)** — `subagent_update`, `session_message` and `session_message_chunk` updates are typed, a v1 agent is told that the client takes them (`subagents`; v2 needs no capability), `AcpSessionStore` keeps each subagent with its own conversation (`subagents`, `cancelSubagent(id)`), and the chat shows it as a card: what it does now, its task, tool calls and answer to open, a Stop button when the agent allows it, and its name on what it asks permission for.
 - **Drop-in chat UI (`acp-web/ui`)** — `mountAcpChat(el)` / `<acp-chat>`: connection settings, streamed Markdown (`@pierre/words`, untrusted-output safe), optional code highlighting (`@pierre/highlights`), tool calls with diffs, permission prompts, model options and usage; page functions as MCP tools in a few lines.
@@ -860,9 +860,44 @@ The answers have the names and types of the questions. Each can also be `{ type:
 
 | Connection | Who answers |
 | --- | --- |
-| BYOK agent | OpenRouter, with the user's key (`decisions: true` for a proxy of its API at another `baseUrl`; `decisionModel` sets the default model) |
-| `acp-web bridge` | the bridge, if `OPENROUTER_API_KEY` is in its environment: the agent (Claude Code, Codex, …) needs to know nothing of it, and the page never sees the key. Every page that may connect can spend from it: `--no-decisions` turns it off. `--decision-model <id>` sets the default model. In code nothing is read from the environment: `startAcpBridge({ decisions: { apiKey } })` |
+| Any client with `decisions` | whatever `DecisionProvider` / `DecisionBackend` you pass to `new AcpClient(transport, { decisions })` (or `client.setDecisions(provider)`, `AcpSessionStore`'s `clientOptions.decisions`, or `mountAcpChat`'s `decisions`) — mix and match any agent transport (Claude Code, Anthropic, Gemini, Ollama, remote HTTP) with either OpenRouter or local in-browser WebGPU models |
+| BYOK agent | OpenRouter with the user's key by default (`decisions: true` for a proxy at another `baseUrl`; `decisionModel` sets the default model), or any `DecisionProvider` / `DecisionBackend` passed as `decisions` |
+| `acp-web bridge` | the bridge, if `OPENROUTER_API_KEY` is in its environment: the agent (Claude Code, Codex, …) needs to know nothing of it, and the page never sees the key. Every page that may connect can spend from it: `--no-decisions` turns it off. `--decision-model <id>` sets the default model. In code nothing is read from the environment: `startAcpBridge({ decisions: { apiKey } })` (or any `DecisionProvider`) |
 | an agent that offers it | the agent itself, also behind such a bridge |
+
+#### Local in-browser decision models (`acp-web/decisions/local`)
+
+Run Liquid AI's open-weight `d1-omni-600M` (0.41 GB `q8` / 0.24 GB `q4`, + 0.19 GB vision encoder loaded on first image) or `d1-3B` (2.2 GB `q4` / 3.8 GB `q8`) locally in the browser on WebGPU (with a WASM fallback), with no API key:
+
+```ts
+import { AcpClient, createByokTransport } from "acp-web";
+import { createLocalDecisionProvider } from "acp-web/decisions/local";
+
+const decisions = createLocalDecisionProvider({
+  model: "d1-omni-600m", // or "d1-3b"
+  onProgress: ({ file, progress }) => console.log(file, Math.round(progress * 100) + "%"),
+  // In bundled apps (Vite, Bun, Webpack), pass static loaders for the optional peer deps:
+  // loadTransformers: () => import("@huggingface/transformers"),
+  // loadOnnxRuntime: () => import("onnxruntime-web/webgpu"),
+});
+
+// Mix and match with any agent transport (BYOK Anthropic, bridge Claude Code, remote HTTP, …):
+const client = new AcpClient(
+  createByokTransport({ provider: "anthropic", apiKey, model: "claude-sonnet-5-6" }),
+  { decisions },
+);
+const { answers } = await client.decide({
+  state: "I was charged twice this month, please refund one of them.",
+  questions: {
+    refund: { type: "noul", instructions: "Is the customer asking for a refund?" },
+    team: { type: "choice", instructions: "Which team?", criteria: { billing: "Charges or refunds", tech: "Bugs" } },
+  },
+});
+```
+
+Images work out of the box through `assets` (`png`, `jpg`, `webp`) or `data:image/` `image_url` parts in `state` (remote `http(s):`/`blob:` URLs require `allowRemoteImages: true`). Supported question types are `noul` (`predicate`), `choice`, and `score`; unsupported types (`multi_choice`, `box`, `extract_*`) reject with `-32400` and `data.accepted_question_types`. To run WASM fallback and image resizing off the UI thread, drop `attachLocalDecisionWorker()` into a two-line Web Worker file and connect with `createWorkerDecisionProvider(() => new Worker(new URL("./decision.worker.ts", import.meta.url), { type: "module" }))`.
+
+Install the optional peer dependencies alongside `acp-web`: `@huggingface/transformers` (for both models) and `onnxruntime-web` (for `d1-omni-600m`). Core `acp-web` and `acp-web/byok` stay zero-dependency.
 
 Everything OpenRouter's endpoint does is there, and typed:
 
@@ -889,8 +924,9 @@ missing. There is no `sessionId`. `$/cancel_request` withdraws it (`-32800`). An
 
 | Import | Environment | Contents |
 | --- | --- | --- |
-| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toV1ClientCapabilities`, `MessageLog`, `redactSecrets`, `toolsFromMcpHandler`, `applyUsageUpdate`, `addUsage`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `quotaPoolUrl`, `openRouterQuotaError`, `requestDecisions`, `fetchDecisionModels`, `DEFAULT_DECISION_MODEL`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
+| `acp-web` | Browser, Worker, Node, Bun | `AcpClient`, `AcpSessionStore`, `ByokAcpAgent`, `createByokTransport`, `createHttpSseTransport`, `createWebSocketTransport`, `createMemoryTransportPair`, `wrapV1CompatTransport`, `toV1ClientCapabilities`, `MessageLog`, `redactSecrets`, `toolsFromMcpHandler`, `applyUsageUpdate`, `addUsage`, `fetchOpenRouterQuota`, `parseOpenRouterQuota`, `quotaPoolUrl`, `openRouterQuotaError`, `requestDecisions`, `fetchDecisionModels`, `createOpenRouterDecisionProvider`, `toDecisionProvider`, `isDecisionProvider`, `DEFAULT_DECISION_MODEL`, `PROTOCOL_VERSION`, ACP v2 types (incl. unstable quota status: `QuotaPool`, `QuotaStatusResponse`, `QuotaSource`, `QUOTA_EXCEEDED`, `OVERLOADED`) & `AcpError` |
 | `acp-web/byok` | Browser, Worker, Node, Bun | `ByokAcpAgent`, `createByokTransport`, `toolsFromMcpHandler` |
+| `acp-web/decisions/local` | Browser, Worker | `createLocalDecisionProvider`, `createWorkerDecisionProvider`, `attachLocalDecisionWorker`, `DEFAULT_LOCAL_DECISION_MODEL`, `LOCAL_DECISION_MODELS`, `ACCEPTED_LOCAL_QUESTION_TYPES` (optional `@huggingface/transformers` & `onnxruntime-web` peer dependencies; Liquid `d1-omni-600m` & `d1-3b` on WebGPU/WASM, text & images) |
 | `acp-web/react` | React 18+ / Next.js | `useAcpSession` (optional `react` peer dependency) |
 | `acp-web/ui` | Browser | `mountAcpChat`, `defineAcpChatElement` (`<acp-chat>`), `createPageToolServer`, `fillPromptTemplate`, `renderPagePrompt`, `readPageResource`, `createMarkdownView`, `renderDiffView`, `createLazyHighlighter`, `canUseWasm`, `safeMarkdownUrl`, `DEFAULT_PROVIDERS` (the only entry point that imports `@pierre/words`, and `@pierre/highlights` when `highlight` is on) |
 | `acp-web/ui/highlight` | Browser | `loadHighlights`: loads `@pierre/highlights` in bundled apps, for `highlight: { load }` |

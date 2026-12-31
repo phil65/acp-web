@@ -64,8 +64,16 @@ import { parseMcpCliSpec, startAcpBridge } from "acp-web/bridge";
 import { createStdioTransport } from "acp-web/stdio";
 import { defineAcpChatElement, mountAcpChat, type AcpChatOptions, type PageTool } from "acp-web/ui";
 import { createGhostText, type GhostSource } from "acp-web/ui/ghost";
+import {
+  createLocalDecisionProvider,
+  createWorkerDecisionProvider,
+  attachLocalDecisionWorker,
+  type LocalDecisionProvider,
+} from "acp-web/decisions/local";
 
 export const ui = { mountAcpChat, defineAcpChatElement, createGhostText };
+export const localDecisions = { createLocalDecisionProvider, createWorkerDecisionProvider, attachLocalDecisionWorker };
+export type LocalProvider = LocalDecisionProvider;
 export const ghostSource: GhostSource = ({ text }) => (text.endsWith("hel") ? "lo" : null);
 export type UiOptions = AcpChatOptions;
 export type Tool = PageTool;
@@ -129,6 +137,13 @@ console.log(AcpClient, ByokAcpAgent, createByokTransport, createHttpSseTransport
   console.log(`PASS: Browser bundle clean (${(bundleText.length / 1024).toFixed(1)} KB, zero node:* imports)`);
   // Only acp-web/ui may pull in the Markdown renderer.
   assert.equal(bundleText.includes("WebAssembly"), false, "Core bundle must not include @pierre/words");
+  // Root & byok bundles must stay free of the local ONNX/Transformers.js decision engine.
+  assert.equal(bundleText.includes("onnxruntime-web"), false, "Core bundle must not include acp-web/decisions/local");
+  assert.equal(
+    bundleText.includes("@huggingface/transformers"),
+    false,
+    "Core bundle must not include acp-web/decisions/local",
+  );
 
   // 4b. The chat UI bundles for the browser, with words split into its own chunk (loaded on first use)
   writeFileSync(

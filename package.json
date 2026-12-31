@@ -53,17 +53,29 @@
     "./ui/ghost": {
       "types": "./dist/ui/ghost.d.ts",
       "import": "./dist/ui/ghost.js"
+    },
+    "./decisions/local": {
+      "types": "./dist/local-decisions.d.ts",
+      "import": "./dist/local-decisions.js"
     }
   },
   "peerDependencies": {
     "react": ">=18",
-    "@pierre/highlights": ">=0.7.0"
+    "@pierre/highlights": ">=0.7.0",
+    "@huggingface/transformers": ">=4.3.0",
+    "onnxruntime-web": ">=1.21.0"
   },
   "peerDependenciesMeta": {
     "react": {
       "optional": true
     },
     "@pierre/highlights": {
+      "optional": true
+    },
+    "@huggingface/transformers": {
+      "optional": true
+    },
+    "onnxruntime-web": {
       "optional": true
     }
   },
@@ -73,7 +85,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/byok-agent.ts src/bridge.ts src/stdio.ts src/react.ts src/cli.ts src/ui/index.ts src/ui/highlight-modules.ts src/ui/ghost.ts --outdir dist --root src --target node --format esm --splitting --packages external --dts",
+    "build": "rm -rf dist && bun build src/index.ts src/byok-agent.ts src/bridge.ts src/stdio.ts src/react.ts src/cli.ts src/ui/index.ts src/ui/highlight-modules.ts src/ui/ghost.ts src/local-decisions.ts --outdir dist --root src --target node --format esm --splitting --packages external --dts",
     "typecheck": "bun check",
     "lint": "bun lint --no-script --max-warnings=0 src test",
     "fmt": "bun fmt --no-script src test",

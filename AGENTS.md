@@ -18,7 +18,7 @@ bun test test/ui.test.ts # one file
 - `src/protocol.ts`: hand-written ACP v2 wire types. `src/client.ts`: `AcpClient`.
 - `src/v1-compat.ts`: translates v1 agents to v2 at the transport, so the rest only knows v2.
 - `src/byok-agent.ts`, `src/models.ts`, `src/quota.ts`: the in-browser agent.
-- `src/decisions.ts`: questions to decision models, an extension of ACP of our own (`client.decide`); the BYOK agent and the bridge (with `OPENROUTER_API_KEY`) answer them.
+- `src/decisions.ts`: questions to decision models, an extension of ACP of our own (`client.decide`); `DecisionProvider` lets callers mix and match OpenRouter (`createOpenRouterDecisionProvider`), local WebGPU models (`src/local-decisions.ts`, subpath `acp-web/decisions/local`), or any custom backend independently of the agent transport.
 - `src/transports.ts` (browser), `src/stdio.ts`, `src/bridge.ts`, `src/cli.ts` (Node only).
 - `src/session-store.ts`: UI state without a framework; `src/transcript.ts` folds the updates of one session (its own or a subagent's) into messages; `src/react.ts` is a thin hook over it.
 - `src/message-log.ts`: `MessageLog`, the raw messages of a transport; `src/ui/log.ts` shows it (the chat's `debug` option).
