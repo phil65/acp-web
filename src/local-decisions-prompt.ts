@@ -276,20 +276,12 @@ async function imageUrlToBlob(
   return await res.blob();
 }
 
-function isMultimodalStateArray(state: unknown): state is readonly Record<string, unknown>[] {
-  if (!Array.isArray(state) || state.length === 0) return false;
-  let hasImage = false;
-  for (const part of state) {
-    if (!isRecord(part) || typeof part.type !== "string") return false;
-    if (part.type === "image_url") hasImage = true;
-    else if (part.type !== "text") return false;
-  }
-  return hasImage;
-}
+const isImagePart = (part: unknown): part is Record<string, unknown> => isRecord(part) && part.type === "image_url";
 
 /**
  * Extracts text state and image `Blob`s from `DecisionRequest.state` and `DecisionRequest.assets`.
  * Accepts images in `assets` (`png`/`jpg`/`jpeg`/`webp`) and/or OpenAI-style `image_url` parts in `state`.
+ * Beside a picture, the other parts are text: plain strings (as OpenRouter takes them), `text` parts, or JSON.
  * Non-`data:` `image_url`s are rejected unless `allowRemoteImages` is `true`.
  */
 export async function extractRequestMedia(
@@ -305,16 +297,20 @@ export async function extractRequestMedia(
     }
   }
   let textState: DecisionText | null = request.state ?? null;
-  if (isMultimodalStateArray(request.state)) {
+  if (Array.isArray(request.state) && request.state.some(isImagePart)) {
     const texts: string[] = [];
-    for (const part of request.state) {
-      if (part.type === "text" && typeof part.text === "string") {
-        texts.push(part.text);
-      } else if (part.type === "image_url") {
+    for (const part of request.state as readonly unknown[]) {
+      if (isImagePart(part)) {
         const ref = part.image_url;
         const url = typeof ref === "string" ? ref : isRecord(ref) && typeof ref.url === "string" ? ref.url : null;
         if (!url) throw localError(-32602, "Invalid image_url part in state");
         images.push(await imageUrlToBlob(url, fetchImpl, allowRemoteImages, signal));
+      } else if (typeof part === "string") {
+        texts.push(part);
+      } else if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
+        texts.push(part.text);
+      } else {
+        texts.push(pyDumps(part));
       }
     }
     textState = texts.length > 0 ? texts.join("\n") : null;

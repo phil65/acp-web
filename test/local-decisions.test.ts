@@ -19,6 +19,7 @@ import {
 import {
   buildDecisionAnswer,
   escapeSpecial,
+  extractRequestMedia,
   normalizeLocalQuestions,
   omniEncode,
   pyDumps,
@@ -502,6 +503,15 @@ describe("createLocalDecisionProvider", () => {
     });
     expect(mock.visionFeeds).toHaveLength(2);
     expect(urlRes.usage?.image_tokens).toBe(8);
+
+    // OpenRouter takes plain strings beside a picture: it is one here too, not a long text
+    const url = `data:image/jpeg;base64,${btoa("fake-jpg")}`;
+    const media = await extractRequestMedia({
+      state: ["Check this photo", { order: 7 }, { type: "image_url", image_url: { url } }],
+      questions: {},
+    });
+    expect(media.images).toHaveLength(1);
+    expect(media.textState).toBe('Check this photo\n{"order": 7}');
 
     // Rejects PDFs and >1 image on d1-omni-600m
     expect(
