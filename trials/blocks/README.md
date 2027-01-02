@@ -22,7 +22,7 @@ Functions of their own:
 | `check(p, { state, claims, rules })` | claims that hang together (`implies`, `excludes`, `opposite`) and where the answers contradict each other  | 1                |
 | `rank(p, items, { more })`           | order by comparing two at a time                                                                           | about 4 per item |
 | `descend(p, { state, tree })`        | down a tree of options, several ways at a time                                                             | 1 per level      |
-| `name(p, { state }, words)` | any word of a dictionary, by its beginnings | about 5 |
+| `name(p, { state }, words)`          | any word of a dictionary, by its beginnings                                                                | about 5          |
 | `compare(providers, examples)`       | tries them on examples and takes the cheapest that is right often enough                                   | all × examples   |
 
 `agreementOf`, `distance`, `pooled` and `certaintyOf` are plain code without calls.
@@ -97,12 +97,12 @@ glossary, commands), not a cheap language model: it makes some 6 words a second,
 things they are). Each step offers up to 40 beginnings: every next letter, and beside it the strongest longer pieces and whole words ("c…",
 "ch…", "chair"), each with six words that begin so. The three best ways go on, and the words they end at are judged once more.
 
-| | Jev | Liquid | Google |
-| --- | --- | --- | --- |
-| the alphabet alone | 2 | 9 | 2 |
-| pieces, one way | 23 | 18 | 19 |
-| **pieces, three ways** | **24** | **23** | **22** |
-| heats: the whole dictionary in groups of 200, the best two of each again | 24 | 20 of 21 | 23 |
+|                                                                          | Jev    | Liquid   | Google |
+| ------------------------------------------------------------------------ | ------ | -------- | ------ |
+| the alphabet alone                                                       | 2      | 9        | 2      |
+| pieces, one way                                                          | 23     | 18       | 19     |
+| **pieces, three ways**                                                   | **24** | **23**   | **22** |
+| heats: the whole dictionary in groups of 200, the best two of each again | 24     | 20 of 21 | 23     |
 
 Pieces take 5 requests of half a second and $0.0002 (Liquid) to $0.0012 a photo, heats 19 to 25 requests and ten times the money. (Heats of
 Google and Liquid: with a list that still had noise in it; three of Liquid's fell to its rate limit.) What was missed was mostly a near
