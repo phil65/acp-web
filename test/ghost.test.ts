@@ -348,6 +348,122 @@ describe("ghost text: keys and IME", () => {
   });
 });
 
+/** A chat whose only network is a made-up assistant reply. */
+function conversation(reply: string): AcpChatOptions {
+  return {
+    defaultSettings: { apiKey: "test", provider: "openai" },
+    fetch: async (url) => {
+      if (!String(url).endsWith("/chat/completions")) return new NativeResponse('{"data":[]}');
+      const chunk = { choices: [{ delta: { content: reply }, finish_reason: "stop" }] };
+      return new NativeResponse(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  };
+}
+
+describe("ghost text: words", () => {
+  test("finishes words from the last reply and remembers only sent prompts under the chat's key", async () => {
+    const storage = memoryStorage();
+    const options = {
+      storage,
+      storageKey: "desk",
+      ...conversation("Try run_agent in chat.ts."),
+      getContext: () => "private context",
+    };
+    const chat = await mountGhost({ source: "words" }, options);
+    expect(chat.settings.ghostText).toBe(true);
+    await chat.send("check contexter and größe in café");
+    type(chat, "try r");
+    expect(shown(chat)).toBeNull();
+    type(chat, "try ru");
+    expect(shown(chat)).toBe("n_agent");
+    type(chat, "open ch");
+    expect(shown(chat)).toBe("at.ts");
+    type(chat, "open chat.");
+    expect(shown(chat)).toBe("ts");
+    key(chat, "Tab");
+    expect(inputOf(chat).value).toBe("open chat.ts");
+    chat.destroy();
+    expect(storage.data.get("desk:words")).toBe('["check contexter and größe in café"]');
+
+    const again = await mountGhost({ source: "words" }, { storage, storageKey: "desk" });
+    type(again, "Con");
+    key(again, "Tab");
+    expect(inputOf(again).value).toBe("Contexter");
+    type(again, "Grö");
+    expect(shown(again)).toBe("ße");
+    type(again, "ca");
+    expect(shown(again)).toBe("fé");
+    type(again, "try ru");
+    expect(shown(again)).toBeNull();
+    again.destroy();
+  });
+
+  test("the longest matching context wins; without storage the words last only on this page", async () => {
+    const options = { ...conversation("Done."), storage: null };
+    const chat = await mountGhost({ source: "words" }, options);
+    await chat.send("please add carbon then add canvas then add canvas. castle castle castle");
+    type(chat, "please add ca");
+    expect(shown(chat)).toBe("rbon");
+    type(chat, "now add ca");
+    expect(shown(chat)).toBe("nvas");
+    type(chat, "a ca");
+    expect(shown(chat)).toBe("stle");
+    chat.destroy();
+    const fresh = await mountGhost({ source: "words" }, options);
+    type(fresh, "please add ca");
+    expect(shown(fresh)).toBeNull();
+    fresh.destroy();
+  });
+
+  test("a sure word appears immediately, grows on agreement and stays put on disagreement", async () => {
+    const { source, calls } = recorder({ "edit the cha": "t.ts now", "open the ch": "at.tsx instead" });
+    const chat = await mountGhost({ source }, conversation("Okay."));
+    await chat.send("edit the chat.ts and open the chat.ts");
+    type(chat, "edit the ch");
+    expect(shown(chat)).toBeNull(); // once is not enough
+    await chat.send("edit the chat.ts and open the chat.ts");
+    const events: unknown[] = [];
+    for (const name of ["acp-ghost-suggestion", "acp-ghost-accepted"])
+      chat.element.addEventListener(name, (e) => events.push((e as CustomEvent).detail));
+    jest.useFakeTimers();
+    type(chat, "edit the ch");
+    expect(shown(chat)).toBe("at.ts");
+    type(chat, "edit the cha");
+    expect(shown(chat)).toBe("t.ts");
+    expect(calls).toHaveLength(0);
+    jest.advanceTimersByTime(350);
+    await flush();
+    expect(shown(chat)).toBe("t.ts now");
+    key(chat, "ArrowRight", { ctrlKey: true });
+    expect(shown(chat)).toBe(" now");
+    type(chat, "open the ch");
+    expect(shown(chat)).toBe("at.ts");
+    jest.advanceTimersByTime(350);
+    await flush();
+    expect(shown(chat)).toBe("at.ts");
+    type(chat, "open the x");
+    type(chat, "open the ch");
+    key(chat, "Tab");
+    expect(inputOf(chat).value).toBe("open the chat.ts");
+    expect(events).toEqual([
+      { text: "at.ts", source: "words" },
+      { text: "t.ts now", source: "custom" },
+      { text: "t.ts", source: "custom", partial: true },
+      { text: "at.ts", source: "words" },
+      { text: "at.ts", source: "words", partial: false },
+    ]);
+    type(chat, "check the ch");
+    expect(shown(chat)).toBe("at.ts");
+    key(chat, "Escape");
+    jest.advanceTimersByTime(500);
+    expect(shown(chat)).toBeNull();
+    expect(calls.map((c) => c.text)).toEqual(["edit the cha", "open the ch"]);
+    chat.destroy();
+  });
+});
+
 describe("ghost text: sources", () => {
   test("byok: a small request through the user's provider with a cheap model", async () => {
     const requests: { url: string; body: Record<string, unknown>; init: RequestInit }[] = [];
@@ -569,10 +685,11 @@ describe("ghost text: sources", () => {
     expect(cleanSuggestion("hello", null)).toBe("");
     const prompt = ghostPrompt("make it", [
       { role: "user", text: "hi" },
-      { role: "assistant", text: "x".repeat(2000) },
+      { role: "assistant", text: "x".repeat(2000) + "the end" },
     ]);
     expect(prompt).toContain("User: hi");
-    expect(prompt).toContain("…");
+    expect(prompt).toContain("Assistant: …");
+    expect(prompt).toContain("the end");
     expect(prompt.length).toBeLessThan(800);
     expect(prompt.endsWith("<typed>make it</typed>")).toBe(true);
   });

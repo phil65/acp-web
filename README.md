@@ -544,7 +544,7 @@ chat.open();
 | `attachments` | composer toggles that attach an image (a data URL) to the next message; left out, with a notice, for an agent that doesn't advertise images |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
 | `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }` (bundled apps need `load`); off by default |
-| `ghost` | ghost-text autocomplete in the composer: `{ source: "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
+| `ghost` | ghost-text autocomplete in the composer: `{ source: "words" \| "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
 | `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or your own code highlighting (returns escaped HTML) |
 | `renderDiff` | replace the view of a tool call's `diff` content |
 | `modes`, `providers`, `defaultSettings`, `storage`, `storageKey` | which connections and BYOK providers are offered, and where settings are kept |
@@ -719,12 +719,13 @@ log.subscribe(() => console.log(log.entries.at(-1)));
 ```
 
 **Ghost text.** With the `ghost` option the composer suggests how the message goes on, in grey
-after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 5 KB gzip)
+after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 6 KB gzip)
 is loaded only when the option is set; the settings get a "Suggest completions" checkbox (kept with
-the other settings). It starts on for `"builtin"` and functions, and off for `"byok"`: those are
-paid requests, so the user turns them on (a page can pass `defaultSettings: { ghostText: true }`).
+the other settings). It starts on except for `"byok"`, where the user turns on paid
+requests (a page can pass `defaultSettings: { ghostText: true }`).
 
 ```ts
+mountAcpChat(el, { ghost: { source: "words" } }); // free, on this device
 mountAcpChat(el, { ghost: { source: "byok" } }); // or "builtin", or your own function
 mountAcpChat(el, {
   ghost: {
@@ -735,15 +736,19 @@ mountAcpChat(el, {
 });
 ```
 
-- Sources: `"byok"` sends a small extra request (a short prompt: the last turns and the unfinished
-  message; `max_tokens` 24, one line) to the user's BYOK provider, in BYOK mode only. It is a paid
+- After two letters, `"words"` finishes a word from earlier prompts and the last reply, favouring
+  what followed the same one or two words. With any other source a confident word appears at
+  once. The source can extend it when it agrees. The last 200 prompts stay in the browser with
+  the settings (`storage: null` keeps them only on this page).
+- `"byok"` sends the last turns (the end of long replies) and the unfinished message to the user's
+  BYOK provider, in BYOK mode only (24 tokens, one line). It is a paid
   request like the messages, and the setting says so. The model is `ghost.model`, else the preset's
   `ghostModel`, else a small fast default per provider (`google/gemini-2.5-flash-lite` on
   OpenRouter, `gpt-6-luna` on OpenAI, `claude-haiku-5-5` on Anthropic, `gemini-3.5-flash-lite` on Gemini), else the
   chat's own model (Ollama, custom URLs). `"builtin"` uses the browser's built-in model (Chrome's
   [Prompt API](https://developer.chrome.com/docs/ai/prompt-api), Gemini Nano) on the device, only
-  when it reports `available`: it never starts the model download itself, and other browsers get no
-  suggestions. A function `({ text, cursor, messages, signal }) => string | null` covers anything
+  when it reports `available`: it never starts the model download itself, and other browsers still get
+  words. A function `({ text, cursor, messages, signal }) => string | null` covers anything
   else, rules without a model included (`null`: nothing now, not cached).
 - A request goes out after `debounceMs` without typing, with the caret at the end of at least
   `minChars` characters, outside a `/` command name or an `@` mention (the menus own those), not
@@ -753,8 +758,7 @@ mountAcpChat(el, {
   input dismiss it. Without a suggestion, Tab does what it did, and an open menu wins. Accepted text
   is only inserted, never sent.
 - A suggestion is set as text, never HTML. Network errors, rate limits (a 429 pauses `"byok"`
-  for 30 s) and a missing built-in model mean no suggestion and a `console.debug`, never an error
-  in the chat.
+  for 30 s) and a missing built-in model leave local words available. Failures go to `console.debug`.
 
 **Layout and theming.** The chat fills its element, so the page decides where it goes: a sidebar,
 a drawer (`closable`), or a section of the page. It renders in a shadow root, so page CSS doesn't
