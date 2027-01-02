@@ -3324,7 +3324,7 @@ describe("composer file attachments (paste, drag-and-drop, file picker)", () => 
     const root = chat.shadowRoot;
     const composer = root.querySelector<HTMLFormElement>("form.composer")!;
     const pdf = new File([new Uint8Array([37, 80, 68, 70])], "invoice.pdf", { type: "application/pdf" });
-    const ts = new File(["export const x = 1;\n"], "code.ts", { type: "" });
+    const ts = new File(["export const x = 1;\n"], "code.ts", { type: "video/mp2t" });
 
     const over = makeDropEvent("dragover", [pdf, ts]);
     composer.dispatchEvent(over);

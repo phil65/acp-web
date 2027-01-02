@@ -441,17 +441,15 @@ function classifyFile(file: File): { kind: "image" | "pdf" | "text"; mimeType: s
   if (RASTER_IMAGE_MIMES.has(mime)) return { kind: "image", mimeType: mime };
   if (mime === "application/pdf") return { kind: "pdf", mimeType: "application/pdf" };
   if (mime.startsWith("text/") || TEXT_FILE_MIMES.has(mime)) return { kind: "text", mimeType: mime };
-  if (!mime || mime === "application/octet-stream") {
-    const ext = fileExt(file.name);
-    if (ext === "pdf") return { kind: "pdf", mimeType: "application/pdf" };
-    if (ext === "png") return { kind: "image", mimeType: "image/png" };
-    if (ext === "jpg" || ext === "jpeg") return { kind: "image", mimeType: "image/jpeg" };
-    if (ext === "webp") return { kind: "image", mimeType: "image/webp" };
-    if (ext === "gif") return { kind: "image", mimeType: "image/gif" };
-    if (TEXT_FILE_EXTS.has(ext) || TEXT_FILE_NAMES.has(file.name.toLowerCase())) {
-      const fallback = ext === "json" ? "application/json" : ext === "svg" ? "image/svg+xml" : "text/plain";
-      return { kind: "text", mimeType: fallback };
-    }
+  // Systems name code files oddly (`.ts` is "video/mp2t", `.rs` "application/rls-services+xml"): go by the name.
+  const ext = fileExt(file.name);
+  if (ext === "pdf") return { kind: "pdf", mimeType: "application/pdf" };
+  if (ext === "png") return { kind: "image", mimeType: "image/png" };
+  if (ext === "jpg" || ext === "jpeg") return { kind: "image", mimeType: "image/jpeg" };
+  if (ext === "webp") return { kind: "image", mimeType: "image/webp" };
+  if (ext === "gif") return { kind: "image", mimeType: "image/gif" };
+  if (TEXT_FILE_EXTS.has(ext) || TEXT_FILE_NAMES.has(file.name.toLowerCase())) {
+    return { kind: "text", mimeType: ext === "json" ? "application/json" : "text/plain" };
   }
   return null;
 }
