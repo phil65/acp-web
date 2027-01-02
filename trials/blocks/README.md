@@ -114,3 +114,29 @@ word: cup and mug. The examples do it: "ch… such as chair, check" says more th
 without being told the options: tags for pictures, a search word, the kind of thing in a drawing.
 
 Not measured: `calibrated`.
+
+## Ghost text from real prompts (`ghost.ts`)
+
+5,930 prompts that one person typed to coding agents in two months, each with the reply before it (not in the
+repository). 240 places over the last quarter, 215 with a word of four letters or more in them; only what was before a
+place is known there. ±7 points are chance.
+
+**Which earlier prompt is it?** Drop it. 9 % were written before word for word, nearly all of them "yup" and its like
+(longer than 12 letters: 1 %). With nothing typed the models are right in 2 to 3 %, by frequency and age it is 3 %.
+
+**Which word is it, two letters typed?** "Letters" are the right ones it gives per place, over all places.
+
+|                                                               | shown | right | letters |                                 |
+| ------------------------------------------------------------- | ----- | ----- | ------- | ------------------------------- |
+| words of the earlier prompts and the reply, most frequent     | 100 % | 41 %  | 1.35    | 0 ms, free                      |
+| Gemini 2.5 Flash-Lite writes, as the chat's `"byok"` does now | 100 % | 33 %  | 1.22    | 320 ms                          |
+| the same with the end of the reply instead of its start       | 100 % | 35 %  | 1.39    | 320 ms                          |
+| ... and the last 60 prompts                                   | 100 % | 37 %  | 1.82    | 320 ms                          |
+| Gemini Decision picks among the words                         | 100 % | 43 %  | 1.53    | 180 ms, $0.00004                |
+| ... surer than 0.5                                            | 51 %  | 60 %  | 1.07    |                                 |
+| Gemini Decision picks among the words and what was written    | 100 % | 47 %  | 2.21    | 520 ms, $0.00008 and the writer |
+| ... surer than 0.5                                            | 52 %  | 61 %  | 1.45    |                                 |
+
+With only the last 100 prompts known: 35 % by frequency, 43 % picked, 47 % among both; with the last 20: 26, 34 and
+47 %. Jev and Liquid pick no better than the frequency does, but they too know when they are sure. With nothing of the word typed all of
+it is poor (7 to 9 %, 20 % where sure).
