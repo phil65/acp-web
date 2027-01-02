@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022", "ESNext.Disposable", "DOM"],
+    "lib": ["ES2024", "ESNext.Disposable", "DOM"],
     "types": ["node", "bun"],
     "strict": true,
     "noEmit": true,
@@ -11,5 +11,5 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "trials/**/*.ts"]
 }
