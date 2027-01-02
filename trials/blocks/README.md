@@ -90,6 +90,6 @@ certainty found those at least as well for two of three.
   ("eeeeeeeeeeeeeeee"). They know the answer but not where they are in the word.
 
 It writes only as well as whoever offers the words. So it is a way to keep to what may be said (sentences of one's own, terms of a
-glossary, commands), not a cheap language model: one of those writes a whole sentence in the time this takes for two words.
+glossary, commands), not a cheap language model: it makes some 6 words a second, and each of them is a request of its own.
 
 Not measured: `calibrated`.
