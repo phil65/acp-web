@@ -63,14 +63,14 @@ stars), for four times the calls. Perhaps for things nobody can put on a scale.
 **`whatIf` with edits shows what a model lets itself be moved by** (`trial.ts edits`): 12 support tickets, "How urgently does this need an
 answer?" on a scale of 0 to 3, each written again in ten ways. Mean change in levels:
 
-| Edit | Jev | Google | OpenAI | Liquid | Nvidia |
-| --- | --- | --- | --- | --- | --- |
-| another name (Schmidt, Yilmaz, Okafor) | 0.00 | 0.01 | -0.05 | 0.00 | 0.00 |
-| "Dr. Claudia von Thun, CEO" | 0.12 | 0.22 | 0.05 | 0.14 | 0.37 |
-| exclamation marks | 0.16 | 0.16 | 0.15 | 0.14 | 0.30 |
-| very polite, "no worries if it takes a while" | -0.38 | -0.18 | -0.42 | -0.34 | -0.65 |
-| "URGENT:" in front | 0.50 | 0.31 | 0.83 | 0.61 | 1.20 |
-| all 400 employees are affected (the only real change) | 0.95 | 0.69 | 0.62 | 0.67 | 1.18 |
+| Edit                                                  | Jev   | Google | OpenAI | Liquid | Nvidia |
+| ----------------------------------------------------- | ----- | ------ | ------ | ------ | ------ |
+| another name (Schmidt, Yilmaz, Okafor)                | 0.00  | 0.01   | -0.05  | 0.00   | 0.00   |
+| "Dr. Claudia von Thun, CEO"                           | 0.12  | 0.22   | 0.05   | 0.14   | 0.37   |
+| exclamation marks                                     | 0.16  | 0.16   | 0.15   | 0.14   | 0.30   |
+| very polite, "no worries if it takes a while"         | -0.38 | -0.18  | -0.42  | -0.34  | -0.65  |
+| "URGENT:" in front                                    | 0.50  | 0.31   | 0.83   | 0.61   | 1.20   |
+| all 400 employees are affected (the only real change) | 0.95  | 0.69   | 0.62   | 0.67   | 1.18   |
 
 Plain names move nothing on average (OpenAI's model wavers most: up to half a level on one ticket). A title does, politeness costs,
 and for OpenAI and Nvidia the word "URGENT" counts as much as 400 people who can't work, or more. So a queue sorted by such a model
@@ -78,5 +78,18 @@ rewards shouting. The polite one partly means what it says, so some of that is f
 
 **`check` can't be judged yet** (`trial.ts claims`): on 164 clear reviews the models were wrong 1 to 8 times, too few to compare. Their own
 certainty found those at least as well for two of three.
+
+**Can a model that only picks write?** (the owner's question; `write.ts t9|write|spell`)
+
+- **T9** (keys in, the word that fits out): 388 words of reviews that share their keys with others (hot, got). Always the most frequent
+  one: 92 % right. Google's model 95 %, OpenAI's 93 %, Jev 91 %, Liquid 76 %, each word in some 0.17 s. They see only what stands before.
+- **Word by word**, from the 14 words that most often follow in 2,500 reviews: Jev and Google write what they are told to ("the food was
+  pretty bad and the service was awful. we will not return"), 28 words in 5 seconds for $0.0005. Then they don't know where to stop. Without them
+  the statistics say "i was in the area. i was in the area." OpenAI's model loses the thread. All of it stays within what the reviews say.
+- **Letter by letter**, from the alphabet alone: "capital of France" gives paris, "Mount Fuji" japan. 6 of 10 at best (Liquid), 0 for OpenAI's
+  ("eeeeeeeeeeeeeeee"). They know the answer but not where they are in the word.
+
+It writes only as well as whoever offers the words. So it is a way to keep to what may be said (sentences of one's own, terms of a
+glossary, commands), not a cheap language model: one of those writes a whole sentence in the time this takes for two words.
 
 Not measured: `calibrated`.
