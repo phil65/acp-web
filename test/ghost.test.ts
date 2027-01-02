@@ -1,7 +1,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, afterEach, describe, expect, jest, mock, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import type { FetchLike } from "../src/index.js";
+import type { DecisionAnswer, DecisionProvider, DecisionRequest, FetchLike } from "../src/index.js";
 import type { GhostContext, GhostSource } from "../src/ui/ghost.js";
 import type { AcpChatOptions } from "../src/ui/index.js";
 
@@ -460,6 +460,161 @@ describe("ghost text: words", () => {
     jest.advanceTimersByTime(500);
     expect(shown(chat)).toBeNull();
     expect(calls.map((c) => c.text)).toEqual(["edit the cha", "open the ch"]);
+    chat.destroy();
+  });
+});
+
+describe("ghost text: judge", () => {
+  function decision(answer: () => DecisionAnswer | Promise<DecisionAnswer>) {
+    const calls: DecisionRequest[] = [];
+    const signals: (AbortSignal | undefined)[] = [];
+    const judge: DecisionProvider = {
+      async decide(request, options) {
+        calls.push(request);
+        signals.push(options?.signal);
+        return { model: "test", answers: { next: await answer() } as never };
+      },
+    };
+    return { judge, calls, signals };
+  }
+
+  test("one choice among whole words, with a gap and the end of the reply; the writer can win several words", async () => {
+    const { judge, calls } = decision(() => ({ type: "choice", choice: "chart", probabilities: { chart: 0.8 } }));
+    const chat = await mountGhost(
+      { source: () => "art in red", judge, debounceMs: 1 },
+      conversation("start " + "x".repeat(1500) + " Try chat.ts and chart."),
+    );
+    await chat.send("change the chassis");
+    const events: unknown[] = [];
+    chat.element.addEventListener("acp-ghost-accepted", (e) => events.push((e as CustomEvent).detail));
+    type(chat, "change the ch");
+    expect(shown(chat)).toBeNull();
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("art in red");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.questions).toEqual({
+      next: {
+        type: "choice",
+        instructions: expect.any(String),
+        criteria: { chart: null, chassis: null, "chat.ts": null, change: null },
+      },
+    });
+    expect(JSON.stringify(calls[0]!.state)).toContain("change the ___");
+    expect(JSON.stringify(calls[0]!.state)).toContain("Try chat.ts");
+    expect(JSON.stringify(calls[0]!.state)).not.toContain("start ");
+    key(chat, "Tab");
+    expect(events).toEqual([{ text: "art in red", source: "custom", partial: false }]);
+    chat.destroy();
+  });
+
+  test("without a writer, waits for the judge, abstains at the limit and cancels stale choices", async () => {
+    let finish!: (answer: DecisionAnswer) => void;
+    const { judge, calls, signals } = decision(() => new Promise<DecisionAnswer>((resolve) => (finish = resolve)));
+    const chat = await mountGhost({ judge, debounceMs: 1 }, conversation("Reply with coral or cobalt."));
+    await chat.send("choose copper");
+    type(chat, "choose co");
+    expect(shown(chat)).toBeNull();
+    await until(() => calls.length === 1);
+    finish({ type: "choice", choice: "copper", probabilities: { copper: 0.5 }, confidence: 1 });
+    await flush();
+    expect(shown(chat)).toBeNull();
+    type(chat, "also co");
+    await until(() => calls.length === 2);
+    type(chat, "new co");
+    expect(signals[1]?.aborted).toBe(true);
+    finish({ type: "choice", choice: "copper", confidence: 1 });
+    await flush();
+    expect(shown(chat)).toBeNull();
+    await until(() => calls.length === 3);
+    finish({ type: "choice", choice: "cobalt", confidence: 0.8 });
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("balt");
+    type(chat, "new cob");
+    expect(shown(chat)).toBe("alt");
+    key(chat, "Tab");
+    expect(inputOf(chat).value).toBe("new cobalt");
+    type(chat, "more co");
+    await until(() => calls.length === 4);
+    key(chat, "Escape");
+    expect(signals[3]?.aborted).toBe(true);
+    finish({ type: "choice", choice: "copper", confidence: 1 });
+    await flush();
+    expect(shown(chat)).toBeNull();
+    chat.destroy();
+  });
+
+  test("a high limit can hide even a sure word; refusal and failure fall back to ordinary suggestions", async () => {
+    let attempt = 0;
+    const { judge, calls } = decision(() => {
+      if (++attempt === 1) return { type: "choice", choice: "planet", confidence: 0.8 };
+      if (attempt === 2) return { type: "refusal" };
+      throw new Error("offline");
+    });
+    const chat = await mountGhost(
+      {
+        source: ({ text }) => (text.endsWith("br") ? "own again" : "anet again"),
+        judge,
+        judgeThreshold: 0.9,
+        debounceMs: 1,
+      },
+      conversation("plasma bread"),
+    );
+    await chat.send("draw a planar view and draw a planar view");
+    type(chat, "draw a pl");
+    expect(shown(chat)).toBeNull();
+    await until(() => calls.length === 1);
+    await flush();
+    expect(shown(chat)).toBeNull();
+    type(chat, "draw a pla");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("nar");
+    type(chat, "draw a pl");
+    expect(shown(chat)).toBeNull(); // cached abstention
+    const debug = console.debug;
+    console.debug = () => {};
+    try {
+      type(chat, "try br");
+      await until(() => shown(chat));
+      expect(shown(chat)).toBe("own again");
+    } finally {
+      console.debug = debug;
+    }
+    expect(calls).toHaveLength(3);
+    chat.destroy();
+  });
+
+  test("the paid judge starts off and uses only the chat's OpenRouter connection", async () => {
+    const requests: { url: string; init: RequestInit }[] = [];
+    const chat = await mountGhost(
+      { judge: "byok", debounceMs: 1 },
+      {
+        storage: memoryStorage({ "acp-web:chat:v1:words": '["fix messages and methods"]' }),
+        defaultSettings: { apiKey: "test-key" },
+        fetch: async (url, init) => {
+          if (!String(url).endsWith("/decisions")) return new NativeResponse('{"data":[]}');
+          requests.push({ url: String(url), init: init! });
+          return new NativeResponse(
+            JSON.stringify({ answers: { next: { type: "choice", choice: "methods", confidence: 0.9 } } }),
+          );
+        },
+      },
+    );
+    expect(chat.settings.ghostText).toBe(false);
+    expect(chat.shadowRoot.querySelector(".ghost-hint")?.textContent).toContain("paid");
+    chat.updateSettings({ ghostText: true, provider: "openai" });
+    type(chat, "fix me");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("ssages");
+    expect(requests).toHaveLength(0);
+    chat.updateSettings({ provider: "openrouter" });
+    type(chat, "fix me");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("thods");
+    expect(requests).toHaveLength(1);
+    const { url, init } = requests[0]!;
+    expect(url).toBe("https://openrouter.ai/api/v1/decisions");
+    expect(JSON.parse(String(init.body)).model).toBe("google/gemini-decision-2");
+    expect((init.headers as Record<string, string>).authorization).toBe("Bearer test-key");
     chat.destroy();
   });
 });

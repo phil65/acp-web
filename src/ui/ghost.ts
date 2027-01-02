@@ -4,13 +4,13 @@
  * Tab accepts it, Ctrl/Cmd+→ the next word; nothing is ever sent by itself.
  *
  * The chat imports this module only when its `ghost` option is set; nothing of it is in the
- * default bundle. Failures (network, rate limits, no built-in model) mean no suggestion and a
- * `console.debug`, never an error in the chat.
+ * default bundle. If a model is unavailable, local words still work.
  */
 
+import type { DecisionProvider } from "../decisions.js";
 import { isOpenAiUrl } from "../models.js";
 import type { FetchLike } from "../protocol.js";
-import { ghostWords, wordEnd } from "./ghost-words.js";
+import { ghostWords, wordEnd, type WordGuess } from "./ghost-words.js";
 import type { SettingsStorage } from "./settings.js";
 
 /** A turn of the conversation, as context for a suggestion. */
@@ -41,12 +41,16 @@ export type GhostSource = (ctx: GhostContext) => Promise<string | null | undefin
 /** The chat's `ghost` option. */
 export interface GhostOptions {
   /**
-   * `"words"`: only finish words from earlier prompts and the last reply, on this device.
+   * `"words"` (default): only finish words from earlier prompts and the last reply, on this device.
    * `"byok"`: a small extra request through the BYOK provider of the chat's settings (BYOK
    * connection only; a paid request). `"builtin"`: the browser's built-in model (Chrome's Prompt
    * API, Gemini Nano), on the device, when it is there and downloaded. Or your own function.
    */
-  source: "words" | "byok" | "builtin" | GhostSource;
+  source?: "words" | "byok" | "builtin" | GhostSource;
+  /** Choose a word after the pause. "byok" asks Gemini Decision with the chat's OpenRouter key. */
+  judge?: DecisionProvider | "byok";
+  /** Show the judge's choice only above this probability. Default 0.5. */
+  judgeThreshold?: number;
   /** Pause in typing before a suggestion is asked for, in ms. Default 350. */
   debounceMs?: number;
   /** Characters typed before asking the source. Default 3. Words start at two letters. */
@@ -362,6 +366,10 @@ function addStyles(node: Node): void {
 }
 
 const TOGGLE_HINTS: Record<string, string> = {
+  judge:
+    "Tab accepts a completion. A decision provider sees candidate words, the unfinished message and the end of the last reply.",
+  paidJudge:
+    "Tab accepts a completion. Choosing a word makes a paid request to OpenRouter with candidate words, the unfinished message and the end of the last reply.",
   words: "Tab finishes a word from earlier messages. The last 200 prompts are kept with your settings on this device.",
   byok: "Grey text continues what you type; Tab accepts it. Each suggestion is a small extra request to your BYOK provider, paid like your messages (BYOK mode only), so it starts off.",
   builtin:
@@ -478,12 +486,14 @@ interface Suggestion {
 function controller(
   params: Omit<GhostTextParams, "source"> & { source: GhostSource | "words" },
   hooks?: GhostChatHooks,
+  options?: GhostOptions,
 ) {
   const { input, source, sourceName } = params;
   const debounceMs = params.debounceMs ?? 350;
-  const minChars = params.minChars ?? 3;
+  const judge = options?.judge;
   const words = hooks && ghostWords(hooks.storage, `${hooks.storageKey}:words`);
-  const minimum = params.minChars ?? (words ? 2 : minChars);
+  const minChars = params.minChars ?? (words ? 2 : 3);
+  const requestMin = params.minChars ?? (source === "words" ? 2 : 3);
   const cache = new Map<string, Suggestion>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inflight: AbortController | null = null;
@@ -570,34 +580,49 @@ function controller(
 
   function eligible(text: string): boolean {
     return (
-      !composing && focused() && caretAtEnd() && text.trim().length >= minimum && !inMenuToken(text) && params.enabled()
+      !composing &&
+      focused() &&
+      caretAtEnd() &&
+      text.trim().length >= minChars &&
+      !inMenuToken(text) &&
+      params.enabled()
     );
   }
 
-  async function fire(text: string, local?: Suggestion): Promise<void> {
+  async function fire(text: string, local?: Suggestion, guess?: WordGuess): Promise<void> {
     timer = null;
-    if (source === "words" || input.value !== text || !eligible(text)) return;
+    if (input.value !== text || !eligible(text)) return;
     const ac = new AbortController();
     inflight = ac;
+    const { signal } = ac;
     let raw: string | null | undefined;
-    try {
-      raw = await source({ text, cursor: text.length, messages: params.messages(), signal: ac.signal });
-    } catch (err) {
-      if (!ac.signal.aborted) console.debug("acp-web ghost: no suggestion", err);
-      return;
-    } finally {
-      if (inflight === ac) inflight = null;
+    if (source !== "words") {
+      try {
+        raw = await source({ text, cursor: text.length, messages: params.messages(), signal });
+      } catch (err) {
+        if (!signal.aborted) console.debug("acp-web ghost: no suggestion", err);
+      }
     }
-    if (ac.signal.aborted || raw === null || raw === undefined) return;
+    if (signal.aborted) return;
     const next = cleanSuggestion(text, raw);
-    // Never swap a confident word under the caret. Only extend it at a word boundary.
-    if (local && (next === local.text || wordEnd(next) !== local.text)) {
-      remember(text, local);
-      return;
+    const end = wordEnd(next);
+    let picked: Suggestion | undefined;
+    if (judge && guess && hooks) {
+      try {
+        const { judgeWord } = await import("./ghost-judge.js");
+        const writer = { word: end ? guess.prefix + end : "", text: next, source: sourceName };
+        picked = await judgeWord(judge, hooks.byok, guess, text, writer, signal, options.judgeThreshold);
+      } catch (err) {
+        if (!signal.aborted) console.debug("acp-web ghost: judge unavailable", err);
+      }
     }
-    const suggestion = { text: next, source: sourceName };
-    remember(text, suggestion);
-    if (next && input.value === text && eligible(text)) show(text, suggestion, true);
+    if (inflight === ac) inflight = null;
+    if (signal.aborted || input.value !== text || !eligible(text)) return;
+    // Without a verdict, only extend a confident word at a word boundary.
+    const keep = local && (next === local.text || end !== local.text);
+    const suggestion = picked ?? (keep ? local : { text: next, source: sourceName });
+    if (picked || raw != null) remember(text, suggestion);
+    if (suggestion.text && suggestion.text !== shown?.suggestion.text) show(text, suggestion, true);
   }
 
   function typedThrough(text: string): Suggestion | undefined {
@@ -616,7 +641,7 @@ function controller(
     if (!eligible(text)) return;
     // A word we're typing through can still grow into the source's full suggestion.
     let local = typedThrough(text);
-    if (local && local.source !== "words") {
+    if (local && (judge || local.source !== "words")) {
       remember(text, local);
       show(text, local);
       return;
@@ -626,16 +651,14 @@ function controller(
       if (cached.text) show(text, cached);
       return;
     }
-    if (local) show(text, local);
-    else if (words) {
-      const guess = words.suggest(text, lastReply(params.messages()));
-      if (guess?.suffix && (source === "words" || guess.share >= 0.5)) {
-        local = { text: guess.suffix, source: "words" };
-        show(text, local, true);
-      }
+    const guess = !local ? words?.suggest(text, lastReply(params.messages())) : undefined;
+    if (guess?.suffix && (source === "words" || guess.share >= 0.5)) {
+      local = { text: guess.suffix, source: "words" };
     }
-    if (source !== "words" && text.trim().length >= minChars) {
-      timer = setTimeout(() => void fire(text, local), debounceMs);
+    const request = text.trim().length >= requestMin;
+    if (local && !(judge && request)) show(text, local, !!guess);
+    if (request && (source !== "words" || (judge && guess?.suffix))) {
+      timer = setTimeout(() => void fire(text, local, guess), debounceMs);
     }
   }
 
@@ -665,7 +688,7 @@ function controller(
   }
 
   const onCaret = () => {
-    if (shown && !caretAtEnd()) dismiss();
+    if (!caretAtEnd()) dismiss();
   };
   const onCompositionStart = () => {
     composing = true;
@@ -703,7 +726,10 @@ function controller(
     handleKey(e: KeyboardEvent) {
       if (e.isComposing || composing) return false;
       if (shown && input.value !== shown.text) hide();
-      if (!shown) return false;
+      if (!shown) {
+        if (e.key === "Escape" || NAV_KEYS.has(e.key)) dismiss();
+        return false;
+      }
       const plain = !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
       if (e.key === "Tab" && plain) {
         e.preventDefault();
@@ -777,7 +803,7 @@ export interface GhostChatText extends GhostText {
 
 /** Ghost text for the chat (`ghost` option): the source, the controller and the setting. */
 export function attachGhostText(options: GhostOptions, hooks: GhostChatHooks): GhostChatText {
-  const sourceName = typeof options.source === "function" ? "custom" : options.source;
+  const sourceName = typeof options.source === "function" ? "custom" : (options.source ?? "words");
   const source =
     options.source === "byok"
       ? byokGhostSource(() => {
@@ -790,7 +816,7 @@ export function attachGhostText(options: GhostOptions, hooks: GhostChatHooks): G
         }, options.maxTokens)
       : options.source === "builtin"
         ? builtinGhostSource()
-        : options.source;
+        : (options.source ?? "words");
   const text = controller(
     {
       input: hooks.input,
@@ -803,11 +829,13 @@ export function attachGhostText(options: GhostOptions, hooks: GhostChatHooks): G
       emit: hooks.emit,
     },
     hooks,
+    options,
   );
   const toggle = hooks.settingsSlot
     ? ghostSettingsToggle(hooks.settingsSlot, {
         checked: hooks.setting.get(),
-        sourceName,
+        sourceName:
+          options.judge === "byok" ? "paidJudge" : options.judge && sourceName !== "byok" ? "judge" : sourceName,
         onChange: (on) => {
           hooks.setting.set(on);
           if (!on) text.dismiss();

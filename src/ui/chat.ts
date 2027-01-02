@@ -543,7 +543,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const settings = loadSettings(storage, storageKey, {
     ...defaultSettings(providers, modes),
     // BYOK suggestions are paid requests: the user turns them on.
-    ...(options.ghost?.source === "byok" ? { ghostText: false } : {}),
+    ...(options.ghost?.source === "byok" || options.ghost?.judge === "byok" ? { ghostText: false } : {}),
     ...options.defaultSettings,
   });
   if (!modes.includes(settings.mode)) settings.mode = modes[0]!;

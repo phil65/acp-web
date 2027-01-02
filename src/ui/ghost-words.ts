@@ -9,7 +9,8 @@ export function wordEnd(text: string): string {
   return words("a" + text)[0]!.slice(1);
 }
 
-type Counts = Map<string, { word: string; count: number }>;
+type Entry = { word: string; count: number };
+type Counts = Map<string, Entry>;
 
 function note(counts: Counts, word: string) {
   const key = word.toLowerCase();
@@ -39,6 +40,17 @@ function index(prompts: string[]) {
 
 const LIMIT = 200;
 
+export interface WordGuess {
+  prefix: string;
+  suffix: string;
+  share: number;
+  reply: string;
+  pair: Entry[];
+  single: Entry[];
+  nearby: Entry[];
+  all: Entry[];
+}
+
 export function ghostWords(storage?: SettingsStorage | null, key = "") {
   let prompts: string[] = [];
   try {
@@ -62,7 +74,7 @@ export function ghostWords(storage?: SettingsStorage | null, key = "") {
         // Storage full or blocked: keep learning on this page.
       }
     },
-    suggest(text: string, lastReply: string) {
+    suggest(text: string, lastReply: string): WordGuess | undefined {
       const before = words(text);
       const prefix = (before.pop() ?? "") + (text.match(/[.'’-]$/)?.[0] ?? "");
       if (!text.endsWith(prefix) || !/\p{L}.*\p{L}/u.test(prefix)) return;
@@ -87,11 +99,17 @@ export function ghostWords(storage?: SettingsStorage | null, key = "") {
       const all = fits(after.get(""));
       const known = pair.length ? pair : single.length ? single : all;
       // Two unseen alternatives: a word seen just once is never a sure thing.
-      const share = (known[0]?.count ?? 0) / (2 + known.reduce((sum, entry) => sum + entry.count, 0));
+      const total = 2 + known.reduce((sum, entry) => sum + entry.count, 0);
       const nearby = fits(reply);
-      const best = pair[0] ?? single[0] ?? (share >= 0.5 ? all[0] : (nearby[0] ?? all[0]));
+      // A name in the reply beats a weak match with no preceding words in common.
+      let best = known[0];
+      let share = (best?.count ?? 0) / total;
+      if (known === all && share < 0.5 && nearby[0]) {
+        best = nearby[0];
+        share = (after.get("")?.get(best.word.toLowerCase())?.count ?? 0) / total;
+      }
       const suffix = best?.word.slice(prefix.length) ?? "";
-      return { prefix, suffix, share: best === known[0] ? share : 0 };
+      return { prefix, suffix, share, reply: lastReply, pair, single, nearby, all };
     },
   };
 }
