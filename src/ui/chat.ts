@@ -209,7 +209,7 @@ export interface AcpChatOptions {
   toolRenderers?: Record<string, ToolRenderer>;
   /**
    * Ghost-text autocomplete in the composer (grey text continuing what the user types; Tab
-   * accepts): `{ source: "byok" | "builtin" | fn, debounceMs?, minChars?, maxTokens?, model? }`.
+   * accepts). Finish words locally, optionally extended by a model or your own function.
    * Default off: `acp-web/ui/ghost` is loaded only when this is set. The user turns it on or off in
    * the settings ("Suggest completions"); with `"byok"` (paid requests) it starts off.
    */
@@ -543,7 +543,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const settings = loadSettings(storage, storageKey, {
     ...defaultSettings(providers, modes),
     // BYOK suggestions are paid requests: the user turns them on.
-    ...(options.ghost?.source === "byok" ? { ghostText: false } : {}),
+    ...(options.ghost?.source === "byok" || options.ghost?.judge === "byok" ? { ghostText: false } : {}),
     ...options.defaultSettings,
   });
   if (!modes.includes(settings.mode)) settings.mode = modes[0]!;
@@ -1359,6 +1359,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     store?.dispose();
     store = null;
     snapshot = null;
+    ghost?.reset();
     localError = null;
     notices = [];
     resourceNotices = [];
@@ -2455,7 +2456,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     const sending = s.send(blocks);
     render();
     list.toEnd();
-    return !(await sending) && gen === generation && s.getSnapshot().error !== null;
+    const sent = await sending;
+    if (sent) ghost?.learn(content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined);
+    return !sent && gen === generation && s.getSnapshot().error !== null;
   }
 
   // ----- prompts and resources -------------------------------------------------------------
@@ -3045,6 +3048,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         if (destroyed) return;
         ghost = m.attachGhostText(opts, {
           input,
+          storage,
+          storageKey,
           settingsSlot: ghostSlot,
           // Not while a turn runs (a parallel paid request, rate limits), nor with a menu open.
           idle: () =>

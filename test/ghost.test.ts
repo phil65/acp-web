@@ -1,7 +1,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, afterEach, describe, expect, jest, mock, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import type { FetchLike } from "../src/index.js";
+import type { DecisionAnswer, DecisionProvider, DecisionRequest, FetchLike } from "../src/index.js";
 import type { GhostContext, GhostSource } from "../src/ui/ghost.js";
 import type { AcpChatOptions } from "../src/ui/index.js";
 
@@ -348,6 +348,379 @@ describe("ghost text: keys and IME", () => {
   });
 });
 
+/** A chat whose only network is a made-up assistant reply. */
+function conversation(reply: string): AcpChatOptions {
+  return {
+    defaultSettings: { apiKey: "test", provider: "openai" },
+    fetch: async (url) => {
+      if (!String(url).endsWith("/chat/completions")) return new NativeResponse('{"data":[]}');
+      const chunk = { choices: [{ delta: { content: reply }, finish_reason: "stop" }] };
+      return new NativeResponse(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  };
+}
+
+function wordHistory(...prompts: string[]) {
+  return { storage: memoryStorage({ "acp-web:chat:v1:words": JSON.stringify(prompts) }) };
+}
+
+describe("ghost text: words", () => {
+  test("spelling follows the typed prefix and the most common matching form", async () => {
+    const chat = await mountGhost(
+      { source: () => "or again" },
+      wordHistory("ERROR", "ERROR", "error", "README.md", "README.md", "getUrl", "getURL", "getURL"),
+    );
+    jest.useFakeTimers();
+    const endings = ["get", "getUr", "read", "er", "ERR"].map((start) => {
+      type(chat, start);
+      return shown(chat);
+    });
+    jest.advanceTimersByTime(350);
+    await flush();
+    endings.push(shown(chat));
+    chat.destroy();
+    expect(endings).toEqual(["URL", "l", "me.md", "ror", "OR", "OR again"]);
+  });
+
+  test("an attachment alone invalidates completions from before the reply", async () => {
+    const chat = await mountGhost(
+      { source: ({ messages }) => (messages.length ? " photo" : " file"), debounceMs: 1 },
+      {
+        ...conversation("A photo."),
+        attachments: [{ label: "View", capture: () => "data:image/png;base64,AAAA" }],
+      },
+    );
+    type(chat, "show the");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe(" file");
+    chat.shadowRoot.querySelector<HTMLInputElement>(".attach input")!.checked = true;
+    await chat.send("");
+    type(chat, "show the");
+    await until(() => shown(chat));
+    const next = shown(chat);
+    chat.destroy();
+    expect(next).toBe(" photo");
+  });
+
+  test("finishes words from the last reply and remembers only sent prompts under the chat's key", async () => {
+    const storage = memoryStorage();
+    const options = {
+      storage,
+      storageKey: "desk",
+      ...conversation("Try run_agent in chat.ts."),
+      getContext: () => "private context",
+    };
+    const chat = await mountGhost({ source: "words" }, options);
+    expect(chat.settings.ghostText).toBe(true);
+    await chat.send("check contexter and größe in café");
+    type(chat, "try r");
+    expect(shown(chat)).toBeNull();
+    type(chat, "try ru");
+    expect(shown(chat)).toBe("n_agent");
+    type(chat, "open ch");
+    expect(shown(chat)).toBe("at.ts");
+    type(chat, "open chat.");
+    expect(shown(chat)).toBe("ts");
+    key(chat, "Tab");
+    expect(inputOf(chat).value).toBe("open chat.ts");
+    chat.destroy();
+    expect(storage.data.get("desk:words")).toBe('["check contexter and größe in café"]');
+
+    const again = await mountGhost({ source: "words" }, { storage, storageKey: "desk" });
+    type(again, "Con");
+    key(again, "Tab");
+    expect(inputOf(again).value).toBe("Contexter");
+    type(again, "Grö");
+    expect(shown(again)).toBe("ße");
+    type(again, "ca");
+    expect(shown(again)).toBe("fé");
+    type(again, "try ru");
+    expect(shown(again)).toBeNull();
+    again.destroy();
+  });
+
+  test("the longest matching context wins; without storage the words last only on this page", async () => {
+    const options = { ...conversation("Done."), storage: null };
+    const chat = await mountGhost({ source: "words" }, options);
+    await chat.send("please add carbon then add canvas then add canvas. castle castle castle");
+    type(chat, "please add ca");
+    expect(shown(chat)).toBe("rbon");
+    type(chat, "now add ca");
+    expect(shown(chat)).toBe("nvas");
+    type(chat, "a ca");
+    expect(shown(chat)).toBe("stle");
+    chat.destroy();
+    const fresh = await mountGhost({ source: "words" }, options);
+    type(fresh, "please add ca");
+    expect(shown(fresh)).toBeNull();
+    fresh.destroy();
+  });
+
+  test("a sure word appears immediately, grows on agreement and stays put on disagreement", async () => {
+    const { source, calls } = recorder({ "edit the cha": "t.ts now", "open the ch": "at.tsx instead" });
+    const chat = await mountGhost({ source }, conversation("Okay."));
+    await chat.send("edit the chat.ts and open the chat.ts");
+    type(chat, "edit the ch");
+    expect(shown(chat)).toBeNull(); // once is not enough
+    await chat.send("edit the chat.ts and open the chat.ts");
+    const events: unknown[] = [];
+    for (const name of ["acp-ghost-suggestion", "acp-ghost-accepted"])
+      chat.element.addEventListener(name, (e) => events.push((e as CustomEvent).detail));
+    jest.useFakeTimers();
+    type(chat, "edit the ch");
+    expect(shown(chat)).toBe("at.ts");
+    type(chat, "edit the cha");
+    expect(shown(chat)).toBe("t.ts");
+    expect(calls).toHaveLength(0);
+    jest.advanceTimersByTime(350);
+    await flush();
+    expect(shown(chat)).toBe("t.ts now");
+    key(chat, "ArrowRight", { ctrlKey: true });
+    expect(shown(chat)).toBe(" now");
+    type(chat, "open the ch");
+    expect(shown(chat)).toBe("at.ts");
+    jest.advanceTimersByTime(350);
+    await flush();
+    expect(shown(chat)).toBe("at.ts");
+    type(chat, "open the x");
+    type(chat, "open the ch");
+    key(chat, "Tab");
+    expect(inputOf(chat).value).toBe("open the chat.ts");
+    expect(events).toEqual([
+      { text: "at.ts", source: "words" },
+      { text: "t.ts now", source: "custom" },
+      { text: "t.ts", source: "custom", partial: true },
+      { text: "at.ts", source: "words" },
+      { text: "at.ts", source: "words", partial: false },
+    ]);
+    type(chat, "check the ch");
+    expect(shown(chat)).toBe("at.ts");
+    key(chat, "Escape");
+    jest.advanceTimersByTime(500);
+    expect(shown(chat)).toBeNull();
+    expect(calls.map((c) => c.text)).toEqual(["edit the cha", "open the ch"]);
+    chat.destroy();
+  });
+});
+
+describe("ghost text: judge", () => {
+  function decision(answer: () => DecisionAnswer | Promise<DecisionAnswer>) {
+    const calls: DecisionRequest[] = [];
+    const signals: (AbortSignal | undefined)[] = [];
+    const judge: DecisionProvider = {
+      async decide(request, options) {
+        calls.push(request);
+        signals.push(options?.signal);
+        return { model: "test", answers: { next: await answer() } as never };
+      },
+    };
+    return { judge, calls, signals };
+  }
+
+  test("one choice among whole words, with a gap and the end of the reply; the writer can win several words", async () => {
+    const { judge, calls } = decision(() => ({ type: "choice", choice: "chart", probabilities: { chart: 0.8 } }));
+    const chat = await mountGhost(
+      { source: () => "art in red", judge, debounceMs: 1 },
+      conversation("start " + "x".repeat(1500) + " Try chat.ts and chart."),
+    );
+    await chat.send("change the chassis");
+    const events: unknown[] = [];
+    chat.element.addEventListener("acp-ghost-accepted", (e) => events.push((e as CustomEvent).detail));
+    type(chat, "change the ch");
+    expect(shown(chat)).toBeNull();
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("art in red");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.questions).toEqual({
+      next: {
+        type: "choice",
+        instructions: expect.any(String),
+        criteria: { chart: null, chassis: null, "chat.ts": null, change: null },
+      },
+    });
+    expect(JSON.stringify(calls[0]!.state)).toContain("change the ___");
+    expect(JSON.stringify(calls[0]!.state)).toContain("Try chat.ts");
+    expect(JSON.stringify(calls[0]!.state)).not.toContain("start ");
+    key(chat, "Tab");
+    expect(events).toEqual([{ text: "art in red", source: "custom", partial: false }]);
+    chat.destroy();
+  });
+
+  test("the judge can keep a finished word, and a lone history match needs enough evidence", async () => {
+    const { judge, calls } = decision(() => ({ type: "choice", choice: "file", confidence: 0.9 }));
+    const writer = recorder({ "read the file": " and explain it" }, "");
+    const chat = await mountGhost(
+      { judge, source: writer.source, debounceMs: 1 },
+      wordHistory("read the files", "open notes"),
+    );
+    type(chat, "read the file");
+    await until(() => shown(chat));
+    const continuation = shown(chat);
+    type(chat, "open no");
+    await until(() => writer.calls.length === 2);
+    await flush();
+    const lone = shown(chat);
+    chat.destroy();
+    expect([continuation, lone, calls.length]).toEqual([" and explain it", null, 1]);
+  });
+
+  test("typing through a local preview still asks the source and judge at minChars", async () => {
+    const { judge, calls } = decision(() => ({ type: "choice", choice: "planetary", confidence: 0.9 }));
+    const writer = recorder({ plane: "tary orbit" });
+    const chat = await mountGhost({ judge, source: writer.source, minChars: 5 }, wordHistory("planet", "planet"));
+    jest.useFakeTimers();
+    type(chat, "pl");
+    const preview = shown(chat);
+    jest.advanceTimersByTime(350);
+    expect(writer.calls).toHaveLength(0);
+    type(chat, "plane");
+    jest.advanceTimersByTime(350);
+    jest.useRealTimers();
+    await until(() => shown(chat));
+    const result = shown(chat);
+    chat.destroy();
+    expect([preview, calls.length, result]).toEqual(["anet", 1, "tary orbit"]);
+  });
+
+  test("Enter cancels an unseen request before its answer can go to the judge", async () => {
+    const { judge, calls } = decision(() => ({ type: "refusal" }));
+    const writer = recorder({ "make it gr": "een" });
+    const chat = await mountGhost({ judge, source: writer.source }, wordHistory("make it grey"));
+    jest.useFakeTimers();
+    type(chat, "make it gr");
+    jest.advanceTimersByTime(350);
+    key(chat, "Enter");
+    await flush();
+    const aborted = writer.calls[0]!.signal.aborted;
+    chat.destroy();
+    expect([aborted, calls.length]).toEqual([true, 0]);
+  });
+
+  test("without OpenRouter a BYOK judge leaves words instant", async () => {
+    const chat = await mountGhost(
+      { judge: "byok" },
+      { ...wordHistory("fix messages and methods"), defaultSettings: { ghostText: true } },
+    );
+    type(chat, "fix me");
+    const immediate = shown(chat);
+    chat.destroy();
+    expect(immediate).toBe("ssages");
+  });
+
+  test("without a writer, waits for the judge, abstains at the limit and cancels stale choices", async () => {
+    let finish!: (answer: DecisionAnswer) => void;
+    const { judge, calls, signals } = decision(() => new Promise<DecisionAnswer>((resolve) => (finish = resolve)));
+    const chat = await mountGhost({ judge, debounceMs: 1 }, conversation("Reply with coral or cobalt."));
+    await chat.send("choose copper");
+    type(chat, "choose co");
+    expect(shown(chat)).toBeNull();
+    await until(() => calls.length === 1);
+    finish({ type: "choice", choice: "copper", probabilities: { copper: 0.5 }, confidence: 1 });
+    await flush();
+    expect(shown(chat)).toBeNull();
+    type(chat, "also co");
+    await until(() => calls.length === 2);
+    type(chat, "new co");
+    expect(signals[1]?.aborted).toBe(true);
+    finish({ type: "choice", choice: "copper", confidence: 1 });
+    await flush();
+    expect(shown(chat)).toBeNull();
+    await until(() => calls.length === 3);
+    finish({ type: "choice", choice: "cobalt", confidence: 0.8 });
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("balt");
+    type(chat, "new cob");
+    expect(shown(chat)).toBe("alt");
+    key(chat, "Tab");
+    expect(inputOf(chat).value).toBe("new cobalt");
+    type(chat, "more co");
+    await until(() => calls.length === 4);
+    key(chat, "Escape");
+    expect(signals[3]?.aborted).toBe(true);
+    finish({ type: "choice", choice: "copper", confidence: 1 });
+    await flush();
+    expect(shown(chat)).toBeNull();
+    chat.destroy();
+  });
+
+  test("a high limit can hide even a sure word; refusal and failure fall back to ordinary suggestions", async () => {
+    let attempt = 0;
+    const { judge, calls } = decision(() => {
+      if (++attempt === 1) return { type: "choice", choice: "planet", confidence: 0.8 };
+      if (attempt === 2) return { type: "refusal" };
+      throw new Error("offline");
+    });
+    const chat = await mountGhost(
+      {
+        source: ({ text }) => (text.endsWith("br") ? "own again" : "anet again"),
+        judge,
+        judgeThreshold: 0.9,
+        debounceMs: 1,
+      },
+      conversation("plasma bread"),
+    );
+    await chat.send("draw a planar view and draw a planar view");
+    type(chat, "draw a pl");
+    expect(shown(chat)).toBeNull();
+    await until(() => calls.length === 1);
+    await flush();
+    expect(shown(chat)).toBeNull();
+    type(chat, "draw a pla");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("nar");
+    type(chat, "draw a pl");
+    expect(shown(chat)).toBeNull(); // cached abstention
+    const debug = console.debug;
+    console.debug = () => {};
+    try {
+      type(chat, "try br");
+      await until(() => shown(chat));
+      expect(shown(chat)).toBe("own again");
+    } finally {
+      console.debug = debug;
+    }
+    expect(calls).toHaveLength(3);
+    chat.destroy();
+  });
+
+  test("the paid judge starts off and uses only the chat's OpenRouter connection", async () => {
+    const requests: { url: string; init: RequestInit }[] = [];
+    const chat = await mountGhost(
+      { judge: "byok", debounceMs: 1 },
+      {
+        ...wordHistory("fix messages and methods"),
+        defaultSettings: { apiKey: "test-key" },
+        fetch: async (url, init) => {
+          if (!String(url).endsWith("/decisions")) return new NativeResponse('{"data":[]}');
+          requests.push({ url: String(url), init: init! });
+          return new NativeResponse(
+            JSON.stringify({ answers: { next: { type: "choice", choice: "methods", confidence: 0.9 } } }),
+          );
+        },
+      },
+    );
+    expect(chat.settings.ghostText).toBe(false);
+    expect(chat.shadowRoot.querySelector(".ghost-hint")?.textContent).toContain("paid");
+    chat.updateSettings({ ghostText: true, provider: "openai" });
+    type(chat, "fix me");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("ssages");
+    expect(requests).toHaveLength(0);
+    chat.updateSettings({ provider: "openrouter" });
+    type(chat, "fix me");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe("thods");
+    expect(requests).toHaveLength(1);
+    const { url, init } = requests[0]!;
+    expect(url).toBe("https://openrouter.ai/api/v1/decisions");
+    expect(JSON.parse(String(init.body)).model).toBe("google/gemini-decision-2");
+    expect((init.headers as Record<string, string>).authorization).toBe("Bearer test-key");
+    chat.destroy();
+  });
+});
+
 describe("ghost text: sources", () => {
   test("byok: a small request through the user's provider with a cheap model", async () => {
     const requests: { url: string; body: Record<string, unknown>; init: RequestInit }[] = [];
@@ -569,10 +942,11 @@ describe("ghost text: sources", () => {
     expect(cleanSuggestion("hello", null)).toBe("");
     const prompt = ghostPrompt("make it", [
       { role: "user", text: "hi" },
-      { role: "assistant", text: "x".repeat(2000) },
+      { role: "assistant", text: "x".repeat(2000) + "the end" },
     ]);
     expect(prompt).toContain("User: hi");
-    expect(prompt).toContain("…");
+    expect(prompt).toContain("Assistant: …");
+    expect(prompt).toContain("the end");
     expect(prompt.length).toBeLessThan(800);
     expect(prompt.endsWith("<typed>make it</typed>")).toBe(true);
   });
