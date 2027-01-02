@@ -542,6 +542,7 @@ chat.open();
 | `resources`, `chat.addResource(resource)` | resources (MCP resources) for the `@` picker: `{ uri, name, title?, description?, mimeType?, read() }` |
 | `getContext` | page context for each message: a string (added as text, shown in the message) or `{ uri, name?, mimeType?, text \| blob }` (sent as a resource) |
 | `attachments` | composer toggles that attach an image (a data URL) to the next message; left out, with a notice, for an agent that doesn't advertise images |
+| `fileAttachments` | let the user attach images (PNG, JPEG, WebP, GIF), PDFs, and text/code files in the composer via clipboard paste, drag-and-drop, and an Attach button (default `true`) |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
 | `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }` (bundled apps need `load`); off by default |
 | `ghost` | ghost-text autocomplete in the composer: `{ source: "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |

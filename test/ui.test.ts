@@ -1,7 +1,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import type { AcpTransport, FetchLike, JsonRpcMessage, RequestPermissionRequest } from "../src/index.js";
+import type { AcpTransport, ContentBlock, FetchLike, JsonRpcMessage, RequestPermissionRequest } from "../src/index.js";
 import type { AcpChat, AcpChatOptions } from "../src/ui/index.js";
 
 // happy-dom replaces fetch, Response, WebSocket, …: keep Bun's for the mocked network.
@@ -3196,5 +3196,233 @@ describe("subagents", () => {
     chat.newSession();
     expect(root.querySelector(".msg-list")!.children).toHaveLength(0);
     chat.destroy();
+  });
+});
+
+describe("composer file attachments (paste, drag-and-drop, file picker)", () => {
+  function agentCapturing(promptCaps: { image?: object; embeddedContext?: object }, failPrompt = false) {
+    const prompts: ContentBlock[][] = [];
+    const createTransport = () => {
+      const [client, side] = createMemoryTransportPair();
+      const send = (m: object) => void side.send({ jsonrpc: "2.0", ...m } as JsonRpcMessage);
+      side.onMessage((raw) => {
+        const msg = raw as { id?: number; method?: string; params?: { prompt?: ContentBlock[] } };
+        const { id, method } = msg;
+        if (method === "initialize") {
+          send({
+            id,
+            result: {
+              protocolVersion: 2,
+              info: { name: "a", version: "1" },
+              capabilities: { session: { prompt: promptCaps } },
+            },
+          });
+        } else if (method === "session/new") {
+          send({ id, result: { sessionId: "s" } });
+        } else if (method === "session/prompt") {
+          prompts.push(msg.params?.prompt ?? []);
+          if (failPrompt) {
+            send({ id, error: { code: -32603, message: "boom" } });
+          } else {
+            send({ id, result: { messageId: `u${prompts.length}` } });
+            send({
+              method: "session/update",
+              params: {
+                sessionId: "s",
+                update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+              },
+            });
+          }
+        }
+      });
+      return client;
+    };
+    return { prompts, createTransport };
+  }
+
+  function makePasteEvent(files: File[], plainText = ""): Event {
+    const ev = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "clipboardData", {
+      value: {
+        items: files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
+        files,
+        getData: (t: string) => (t === "text/plain" ? plainText : ""),
+      },
+    });
+    return ev;
+  }
+
+  function makeDropEvent(type: "dragover" | "dragleave" | "drop", files: File[]): Event {
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "dataTransfer", {
+      value: {
+        types: files.length > 0 ? ["Files"] : [],
+        files,
+        items: files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
+        dropEffect: "none",
+      },
+    });
+    return ev;
+  }
+
+  test("pastes images as previewable/removable thumbnail chips and sends them even without text", async () => {
+    const { prompts, createTransport } = agentCapturing({ image: {}, embeddedContext: {} });
+    const chat = mountAcpChat(host(), {
+      createTransport,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+    });
+    const root = chat.shadowRoot;
+    const input = composerInput(chat);
+    const png1 = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+    const png2 = new File([new Uint8Array([1, 2, 3, 4])], "second.png", { type: "image/png" });
+
+    const paste1 = makePasteEvent([png1, png2]);
+    input.dispatchEvent(paste1);
+    expect(paste1.defaultPrevented).toBe(true);
+    await until(() => root.querySelectorAll(".img-chips .img-chip").length === 2);
+
+    // Preview opens lightbox; remove drops the second image
+    root.querySelector<HTMLButtonElement>(".img-chip .img-thumb")!.click();
+    expect(root.querySelector<HTMLDialogElement>("dialog.lightbox")!.open).toBe(true);
+    root.querySelector<HTMLDialogElement>("dialog.lightbox")!.close();
+    root.querySelector<HTMLButtonElement>('button[aria-label="Remove second.png"]')!.click();
+    expect(root.querySelectorAll(".img-chips .img-chip")).toHaveLength(1);
+
+    // Submit with empty text still sends the pasted image
+    root.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+    await until(() => prompts.length === 1);
+    expect(prompts[0]).toEqual([{ type: "image", mimeType: "image/png", data: btoa("\x89PNG") }]);
+    expect(root.querySelector<HTMLElement>(".img-chips")!.hidden).toBe(true);
+    chat.destroy();
+  });
+
+  test("mixed text + image paste preserves default text paste and attaches the image", async () => {
+    const { createTransport } = agentCapturing({ image: {} });
+    const chat = mountAcpChat(host(), {
+      createTransport,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+    });
+    const paste = makePasteEvent([new File([new Uint8Array([1, 2])], "pic.webp", { type: "image/webp" })], "hello");
+    composerInput(chat).dispatchEvent(paste);
+    expect(paste.defaultPrevented).toBe(false);
+    await until(() => chat.shadowRoot.querySelectorAll(".img-chips .img-chip").length === 1);
+    chat.destroy();
+  });
+
+  test("drag-and-drop attaches PDFs and text/code files and respects embeddedContext fallback", async () => {
+    const { prompts, createTransport } = agentCapturing({ image: {}, embeddedContext: {} });
+    const chat = mountAcpChat(host(), {
+      createTransport,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+    });
+    const root = chat.shadowRoot;
+    const composer = root.querySelector<HTMLFormElement>("form.composer")!;
+    const pdf = new File([new Uint8Array([37, 80, 68, 70])], "invoice.pdf", { type: "application/pdf" });
+    const ts = new File(["export const x = 1;\n"], "code.ts", { type: "" });
+
+    const over = makeDropEvent("dragover", [pdf, ts]);
+    composer.dispatchEvent(over);
+    expect(over.defaultPrevented).toBe(true);
+    expect(composer.classList.contains("drag-over")).toBe(true);
+
+    const drop = makeDropEvent("drop", [pdf, ts]);
+    composer.dispatchEvent(drop);
+    expect(drop.defaultPrevented).toBe(true);
+    expect(composer.classList.contains("drag-over")).toBe(false);
+    await until(() => root.querySelectorAll(".res-chips .file-chip").length === 2);
+
+    composerInput(chat).value = "Inspect these";
+    composer.requestSubmit();
+    await until(() => prompts.length === 1);
+    expect(prompts[0]!.map((b) => b.type)).toEqual(["text", "resource", "resource"]);
+    const pdfBlock = prompts[0]![1] as Extract<ContentBlock, { type: "resource" }>;
+    expect("blob" in pdfBlock.resource && pdfBlock.resource.mimeType).toBe("application/pdf");
+    expect(pdfBlock.resource.uri).toEndWith("/invoice.pdf");
+    const tsBlock = prompts[0]![2] as Extract<ContentBlock, { type: "resource" }>;
+    expect("text" in tsBlock.resource && tsBlock.resource.text).toBe("export const x = 1;\n");
+    chat.destroy();
+
+    // Without embeddedContext: text file falls back to inline text, PDF is omitted with a notice
+    const plain = agentCapturing({});
+    const chat2 = mountAcpChat(host(), {
+      createTransport: plain.createTransport,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+    });
+    const fallbacks: unknown[] = [];
+    chat2.element.addEventListener("acp-context-fallback", (e) => {
+      const { name, sentAs } = (e as CustomEvent).detail;
+      fallbacks.push([name, sentAs]);
+    });
+    const composer2 = chat2.shadowRoot.querySelector<HTMLFormElement>("form.composer")!;
+    composer2.dispatchEvent(makeDropEvent("drop", [pdf, ts]));
+    await until(() => chat2.shadowRoot.querySelectorAll(".res-chips .file-chip").length === 2);
+    composer2.requestSubmit();
+    await until(() => plain.prompts.length === 1);
+    expect(fallbacks).toEqual([
+      ["invoice.pdf", "omitted"],
+      ["code.ts", "text"],
+    ]);
+    chat2.destroy();
+  });
+
+  test("Attach button triggers file input, rejects unsupported/binary files, escapes names, and restores on failure", async () => {
+    const { createTransport } = agentCapturing({ image: {}, embeddedContext: {} }, true);
+    const chat = mountAcpChat(host(), {
+      createTransport,
+      modes: ["http"],
+      defaultSettings: { httpUrl: "https://agent.example/" },
+      storage: null,
+    });
+    const root = chat.shadowRoot;
+    const attachBtn = root.querySelector<HTMLButtonElement>(".attach-btn")!;
+    const fileInput = root.querySelector<HTMLInputElement>('input[type="file"]')!;
+    let clicked = false;
+    fileInput.click = () => {
+      clicked = true;
+    };
+    attachBtn.click();
+    expect(clicked).toBe(true);
+
+    // Pick an unsupported zip, a binary .txt (NUL byte), and a valid image + text file with HTML in its name
+    const evilName = '<img src=x onerror="boom">.txt';
+    const zip = new File([new Uint8Array([80, 75, 3, 4])], "archive.zip", { type: "application/zip" });
+    const fakeTxt = new File([new Uint8Array([65, 0, 66])], "binary.txt", { type: "text/plain" });
+    const goodTxt = new File(["hello"], evilName, { type: "text/plain" });
+    const goodImg = new File([new Uint8Array([1, 2, 3])], "pic.png", { type: "image/png" });
+    Object.defineProperty(fileInput, "files", { configurable: true, value: [zip, fakeTxt, goodTxt, goodImg] });
+    fileInput.dispatchEvent(new Event("change"));
+
+    await until(() => root.querySelectorAll(".img-chips .img-chip").length === 1);
+    expect(root.querySelectorAll(".res-chips .file-chip")).toHaveLength(1);
+    // Untrusted filename is rendered as text, never parsed as HTML
+    expect(root.querySelector(".res-chips .file-chip .res-name")!.textContent).toBe(evilName);
+    expect(root.querySelector(".res-chips .file-chip img")).toBeNull();
+    // Unsupported and binary files produced notices
+    const noticeText = Array.from(root.querySelectorAll(".notice"), (el) => el.textContent).join("\n");
+    expect(noticeText).toContain("archive.zip");
+    expect(noticeText).toContain("binary.txt");
+
+    // Failed send restores pasted image and file chips back into the composer
+    root.querySelector<HTMLFormElement>("form.composer")!.requestSubmit();
+    await until(() => root.querySelector(".error")?.textContent?.includes("boom"));
+    expect(root.querySelectorAll(".img-chips .img-chip")).toHaveLength(1);
+    expect(root.querySelectorAll(".res-chips .file-chip")).toHaveLength(1);
+    chat.destroy();
+
+    // fileAttachments: false hides the button and ignores paste/drop
+    const disabled = mountAcpChat(host(), { storage: null, fileAttachments: false });
+    expect(disabled.shadowRoot.querySelector<HTMLButtonElement>(".attach-btn")!.hidden).toBe(true);
+    composerInput(disabled).dispatchEvent(makePasteEvent([goodImg]));
+    await Bun.sleep(10);
+    expect(disabled.shadowRoot.querySelectorAll(".img-chips .img-chip")).toHaveLength(0);
+    disabled.destroy();
   });
 });

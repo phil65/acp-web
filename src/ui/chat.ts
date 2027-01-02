@@ -126,6 +126,11 @@ export interface AcpChatOptions {
     string | ChatContextResource | null | undefined | Promise<string | ChatContextResource | null | undefined>;
   /** Composer toggles that attach an image to the next message. */
   attachments?: ChatAttachment[];
+  /**
+   * Allow attaching images, PDFs, and text/code files in the composer via clipboard paste,
+   * drag-and-drop, and an Attach button. Default `true`.
+   */
+  fileAttachments?: boolean;
 
   /** Connection modes offered in the settings. Default `["byok", "bridge", "http"]`. */
   modes?: AcpChatMode[];
@@ -332,14 +337,155 @@ function dataUrlImage(url: string): { data: string; mimeType: string } | null {
   return m ? { mimeType: m[1]!, data: m[2]! } : null;
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+const RASTER_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const TEXT_FILE_MIMES = new Set([
+  "application/json",
+  "application/ld+json",
+  "application/xml",
+  "application/yaml",
+  "application/x-yaml",
+  "application/toml",
+  "application/javascript",
+  "application/typescript",
+  "application/x-sh",
+  "application/sql",
+  "image/svg+xml",
+]);
+const TEXT_FILE_EXTS = new Set([
+  "txt",
+  "md",
+  "markdown",
+  "json",
+  "jsonc",
+  "jsonl",
+  "csv",
+  "tsv",
+  "xml",
+  "svg",
+  "yaml",
+  "yml",
+  "toml",
+  "ini",
+  "cfg",
+  "conf",
+  "log",
+  "html",
+  "htm",
+  "css",
+  "scss",
+  "js",
+  "mjs",
+  "cjs",
+  "jsx",
+  "ts",
+  "mts",
+  "cts",
+  "tsx",
+  "py",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "c",
+  "h",
+  "cpp",
+  "hpp",
+  "cs",
+  "rb",
+  "php",
+  "swift",
+  "sh",
+  "bash",
+  "zsh",
+  "sql",
+  "graphql",
+  "diff",
+  "patch",
+  "dockerfile",
+]);
+const TEXT_FILE_NAMES = new Set(["makefile", "dockerfile", "license", "readme"]);
+const FILE_ACCEPT =
+  "image/png,image/jpeg,image/webp,image/gif,application/pdf,text/*,.md,.json,.yaml,.yml,.toml,.csv,.xml,.svg,.ts,.tsx,.js,.jsx,.py,.rs,.go,.sql,.sh";
+const MAX_COMPOSER_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_COMPOSER_PDF_BYTES = 20 * 1024 * 1024;
+const MAX_COMPOSER_TEXT_BYTES = 2 * 1024 * 1024;
+
+interface ComposerImage {
+  id: number;
+  name: string;
+  dataUrl: string;
+}
+
+interface ComposerFile {
+  id: number;
+  name: string;
+  uri: string;
+  mimeType: string;
+  contents: EmbeddedResourceContents;
+}
+
+function fileExt(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+function classifyFile(file: File): { kind: "image" | "pdf" | "text"; mimeType: string } | null {
+  const rawMime = (file.type || "").split(";")[0]!.trim().toLowerCase();
+  const mime = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  if (RASTER_IMAGE_MIMES.has(mime)) return { kind: "image", mimeType: mime };
+  if (mime === "application/pdf") return { kind: "pdf", mimeType: "application/pdf" };
+  if (mime.startsWith("text/") || TEXT_FILE_MIMES.has(mime)) return { kind: "text", mimeType: mime };
+  if (!mime || mime === "application/octet-stream") {
+    const ext = fileExt(file.name);
+    if (ext === "pdf") return { kind: "pdf", mimeType: "application/pdf" };
+    if (ext === "png") return { kind: "image", mimeType: "image/png" };
+    if (ext === "jpg" || ext === "jpeg") return { kind: "image", mimeType: "image/jpeg" };
+    if (ext === "webp") return { kind: "image", mimeType: "image/webp" };
+    if (ext === "gif") return { kind: "image", mimeType: "image/gif" };
+    if (TEXT_FILE_EXTS.has(ext) || TEXT_FILE_NAMES.has(file.name.toLowerCase())) {
+      const fallback = ext === "json" ? "application/json" : ext === "svg" ? "image/svg+xml" : "text/plain";
+      return { kind: "text", mimeType: fallback };
+    }
+  }
+  return null;
+}
+
+function filesFromTransfer(transfer: DataTransfer | null | undefined): File[] {
+  if (!transfer) return [];
+  const out: File[] = [];
+  if (transfer.items && transfer.items.length > 0) {
+    for (const item of Array.from(transfer.items)) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file) out.push(file);
+    }
+  }
+  if (out.length === 0 && transfer.files && transfer.files.length > 0) {
+    out.push(...Array.from(transfer.files));
+  }
+  return out;
+}
+
+function transferHasFiles(transfer: DataTransfer | null | undefined): boolean {
+  if (!transfer) return false;
+  if (transfer.types && Array.from(transfer.types).includes("Files")) return true;
+  if (transfer.files && transfer.files.length > 0) return true;
+  if (transfer.items && Array.from(transfer.items).some((i) => i.kind === "file")) return true;
+  return false;
+}
+
 function contextContents(ctx: ChatContextResource): EmbeddedResourceContents {
   const mimeType = ctx.mimeType ?? ("text" in ctx ? "text/plain" : "application/octet-stream");
   if ("text" in ctx) return { uri: ctx.uri, mimeType, text: String(ctx.text) };
   const blob = ctx.blob;
   if (typeof blob === "string") return { uri: ctx.uri, mimeType, blob };
-  let bin = "";
-  for (let i = 0; i < blob.length; i += 0x8000) bin += String.fromCharCode(...blob.subarray(i, i + 0x8000));
-  return { uri: ctx.uri, mimeType, blob: btoa(bin) };
+  return { uri: ctx.uri, mimeType, blob: bytesToBase64(blob) };
 }
 
 /** A resource on its way into a message. */
@@ -594,6 +740,12 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   let pageServed = false;
   /** Resources attached to the next message. */
   const attached: PageResource[] = [];
+  /** Images pasted, dropped, or picked in the composer for the next message. */
+  const composerImages: ComposerImage[] = [];
+  /** PDFs and text/code files pasted, dropped, or picked in the composer for the next message. */
+  const composerFiles: ComposerFile[] = [];
+  let composerAttachmentSeq = 0;
+  const allowFileAttachments = options.fileAttachments !== false;
   let menu: MenuState | null = null;
   /** The input value the user closed the menu at (Esc): it stays closed until the input changes. */
   let menuDismissed: string | null = null;
@@ -827,6 +979,25 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   const argsCancelBtn = h("button", { type: "button", text: "Cancel" });
   const attachedEl = h("div", { class: "res-chips", part: "attached-resources", "aria-label": "Attached resources" });
   attachedEl.hidden = true;
+  const imagesEl = h("div", { class: "img-chips", part: "attached-images", "aria-label": "Attached images" });
+  imagesEl.hidden = true;
+  const fileInput = h("input", {
+    type: "file",
+    multiple: true,
+    accept: FILE_ACCEPT,
+    hidden: true,
+    tabIndex: -1,
+    "aria-hidden": "true",
+  });
+  const attachFileBtn = h("button", {
+    type: "button",
+    class: "attach-btn",
+    part: "attach-button",
+    title: "Attach image, PDF, or text file (or paste / drop)",
+    "aria-label": "Attach files",
+    text: "Attach",
+    hidden: !allowFileAttachments,
+  });
   const attachBoxes = (options.attachments ?? []).map((a) => {
     const box = h("input", { type: "checkbox" });
     return {
@@ -849,15 +1020,18 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     { class: "composer", part: "composer" },
     menuEl,
     argsEl,
+    imagesEl,
     attachedEl,
     voiceEl,
     input,
+    fileInput,
     h(
       "div",
       { class: "composer-row" },
       h(
         "div",
         { class: "composer-extras" },
+        attachFileBtn,
         ...attachBoxes.map((a) => a.el),
         h("slot", { name: "composer" }),
         usageEl,
@@ -2313,12 +2487,24 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   async function sendContent(content: ContentBlock[]): Promise<boolean> {
     if (destroyed) return true;
     const picked = attached.splice(0);
+    const pickedFiles = composerFiles.splice(0);
+    const pickedImages = composerImages.splice(0);
     renderAttached();
     const boxes = attachBoxes.filter(({ box }) => box.checked);
-    if (content.length === 0 && picked.length === 0 && boxes.length === 0) return true;
-    if (!(await undelivered(content, picked, boxes))) return true;
+    if (
+      content.length === 0 &&
+      picked.length === 0 &&
+      pickedFiles.length === 0 &&
+      pickedImages.length === 0 &&
+      boxes.length === 0
+    ) {
+      return true;
+    }
+    if (!(await undelivered(content, picked, pickedFiles, pickedImages, boxes))) return true;
     for (const { box } of boxes) box.checked = true;
     for (const r of picked) if (!attached.some((a) => a.uri === r.uri)) attached.push(r);
+    composerFiles.unshift(...pickedFiles);
+    composerImages.unshift(...pickedImages);
     renderAttached();
     return false;
   }
@@ -2327,6 +2513,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   async function undelivered(
     content: ContentBlock[],
     picked: readonly PageResource[],
+    pickedFiles: readonly ComposerFile[],
+    pickedImages: readonly ComposerImage[],
     boxes: typeof attachBoxes,
   ): Promise<boolean> {
     const current = conversation;
@@ -2336,6 +2524,11 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     }
     const images: string[] = [];
     const imageNames: string[] = [];
+    for (const img of pickedImages) {
+      if (!dataUrlImage(img.dataUrl)) continue;
+      images.push(img.dataUrl);
+      imageNames.push(img.name);
+    }
     for (const { attachment, box } of boxes) {
       box.checked = false;
       try {
@@ -2366,6 +2559,9 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
         source: "context",
         contents: contextContents(context),
       });
+    }
+    for (const f of pickedFiles) {
+      outgoing.push({ uri: f.uri, name: f.name, source: "resource", contents: f.contents });
     }
     for (const r of picked) {
       try {
@@ -2614,7 +2810,127 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     renderAttached();
   }
 
+  function removeComposerImage(id: number): void {
+    const i = composerImages.findIndex((img) => img.id === id);
+    if (i < 0) return;
+    composerImages.splice(i, 1);
+    renderAttached();
+  }
+
+  function removeComposerFile(id: number): void {
+    const i = composerFiles.findIndex((f) => f.id === id);
+    if (i < 0) return;
+    composerFiles.splice(i, 1);
+    renderAttached();
+  }
+
+  function noteAttachmentIssue(message: string): void {
+    if (!resourceNotices.includes(message)) resourceNotices.push(message);
+    render();
+    list.toEnd();
+  }
+
+  async function addComposerFiles(files: readonly File[]): Promise<void> {
+    if (!allowFileAttachments || destroyed || files.length === 0) return;
+    for (const file of files) {
+      if (destroyed) return;
+      const label = file.name || "pasted file";
+      const kind = classifyFile(file);
+      if (!kind) {
+        noteAttachmentIssue(
+          `“${label}” cannot be attached: only PNG, JPEG, WebP, GIF, PDF, and text/code files are supported.`,
+        );
+        continue;
+      }
+      if (file.size === 0) {
+        noteAttachmentIssue(`“${label}” is empty, so it was not attached.`);
+        continue;
+      }
+      const limit =
+        kind.kind === "image"
+          ? MAX_COMPOSER_IMAGE_BYTES
+          : kind.kind === "pdf"
+            ? MAX_COMPOSER_PDF_BYTES
+            : MAX_COMPOSER_TEXT_BYTES;
+      if (file.size > limit) {
+        noteAttachmentIssue(`“${label}” is too large to attach (max ${Math.round(limit / (1024 * 1024))} MB).`);
+        continue;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } catch (err) {
+        if (destroyed) return;
+        noteAttachmentIssue(`“${label}” could not be read: ${errorText(err)}`);
+        continue;
+      }
+      if (destroyed) return;
+      const id = ++composerAttachmentSeq;
+      if (kind.kind === "image") {
+        const name = file.name || `image-${id}.${kind.mimeType.split("/")[1] ?? "png"}`;
+        composerImages.push({ id, name, dataUrl: `data:${kind.mimeType};base64,${bytesToBase64(bytes)}` });
+      } else if (kind.kind === "pdf") {
+        const name = file.name || `document-${id}.pdf`;
+        const uri = `attachment:///${id}/${encodeURIComponent(name)}`;
+        composerFiles.push({
+          id,
+          name,
+          uri,
+          mimeType: kind.mimeType,
+          contents: { uri, mimeType: kind.mimeType, blob: bytesToBase64(bytes) },
+        });
+      } else {
+        if (bytes.includes(0)) {
+          noteAttachmentIssue(`“${label}” appears to be binary, so it was not attached as text.`);
+          continue;
+        }
+        const name = file.name || `file-${id}.txt`;
+        const uri = `attachment:///${id}/${encodeURIComponent(name)}`;
+        const text = new TextDecoder("utf-8").decode(bytes);
+        composerFiles.push({
+          id,
+          name,
+          uri,
+          mimeType: kind.mimeType,
+          contents: { uri, mimeType: kind.mimeType, text },
+        });
+      }
+      renderAttached();
+    }
+  }
+
   function renderAttached(): void {
+    imagesEl.replaceChildren(
+      ...composerImages.map((img) =>
+        h(
+          "span",
+          { class: "img-chip", part: "image-chip", title: img.name },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "img-thumb",
+              title: `Preview ${img.name}`,
+              "aria-label": `Preview ${img.name}`,
+              onclick: () => openLightbox(img.dataUrl, img.name),
+            },
+            h("img", { src: img.dataUrl, alt: img.name }),
+          ),
+          h("button", {
+            type: "button",
+            class: "img-remove",
+            title: "Remove",
+            "aria-label": `Remove ${img.name}`,
+            text: "✕",
+            onclick: () => {
+              removeComposerImage(img.id);
+              input.focus();
+            },
+          }),
+        ),
+      ),
+    );
+    imagesEl.hidden = composerImages.length === 0;
     attachedEl.replaceChildren(
       ...attached.map((r) =>
         h(
@@ -2634,8 +2950,26 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
           }),
         ),
       ),
+      ...composerFiles.map((f) =>
+        h(
+          "span",
+          { class: "res-chip file-chip", part: "file-chip", title: `${f.name} (${f.mimeType})` },
+          h("span", { class: "res-name", text: f.name }),
+          h("button", {
+            type: "button",
+            class: "res-remove",
+            title: "Remove",
+            "aria-label": `Remove ${f.name}`,
+            text: "✕",
+            onclick: () => {
+              removeComposerFile(f.id);
+              input.focus();
+            },
+          }),
+        ),
+      ),
     );
-    attachedEl.hidden = attached.length === 0;
+    attachedEl.hidden = attached.length === 0 && composerFiles.length === 0;
   }
 
   /** A typed `/name rest` naming a page prompt. */
@@ -2826,6 +3160,37 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
   });
   input.addEventListener("click", updateMenu);
   input.addEventListener("blur", closeMenu);
+  if (allowFileAttachments) {
+    input.addEventListener("paste", (e) => {
+      const files = filesFromTransfer(e.clipboardData);
+      if (files.length === 0) return;
+      const plain = e.clipboardData?.getData?.("text/plain") ?? "";
+      if (!plain) e.preventDefault();
+      void addComposerFiles(files);
+    });
+    composer.addEventListener("dragover", (e) => {
+      if (!transferHasFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      composer.classList.add("drag-over");
+    });
+    composer.addEventListener("dragleave", (e) => {
+      if (!composer.contains(e.relatedTarget as Node | null)) composer.classList.remove("drag-over");
+    });
+    composer.addEventListener("drop", (e) => {
+      composer.classList.remove("drag-over");
+      const files = filesFromTransfer(e.dataTransfer);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void addComposerFiles(files);
+    });
+    attachFileBtn.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      const files = Array.from(fileInput.files ?? []);
+      fileInput.value = "";
+      if (files.length > 0) void addComposerFiles(files);
+    });
+  }
   input.addEventListener("keydown", (e) => {
     if (e.isComposing) return;
     if (menu) {
@@ -3023,6 +3388,8 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
       if (destroyed) return;
       endConversation();
       destroyed = true;
+      composerImages.length = 0;
+      composerFiles.length = 0;
       offHighlight?.();
       list.disconnect();
       for (const remove of shownLogs) remove();
