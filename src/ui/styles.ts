@@ -320,6 +320,10 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .composer { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 12px; border-top: 1px solid var(--_border); }
+.composer.drag-over {
+  background: color-mix(in srgb, var(--_accent) 7%, var(--_bg));
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--_accent) 55%, transparent);
+}
 
 /* The composer's "/" (prompts, commands) and "@" (resources) menu, above the input. */
 .menu {
@@ -354,8 +358,29 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 .prompt-args .row { display: flex; gap: 6px; justify-content: flex-end; }
 .prompt-args input[aria-invalid] { border-color: var(--_danger); }
 
-/* Resources attached to the next message, and the ones a sent message carries. */
+/* Images attached to the next message (pasted, dropped, or picked). */
+.img-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.img-chips[hidden] { display: none; }
+.img-chip {
+  position: relative; display: inline-flex; width: 52px; height: 52px;
+  border-radius: 8px; overflow: hidden; border: 1px solid var(--_border); background: var(--_field);
+}
+.img-thumb {
+  border: none; background: none; padding: 0; width: 100%; height: 100%;
+  display: block; cursor: zoom-in;
+}
+.img-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.img-remove {
+  position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--_border); border-radius: 999px; font-size: 10px; line-height: 1;
+  background: color-mix(in srgb, var(--_bg) 88%, transparent); color: var(--_text);
+}
+.img-remove:hover:not(:disabled) { color: var(--_danger); border-color: var(--_danger); }
+
+/* Resources and files attached to the next message, and the ones a sent message carries. */
 .res-chips, .res-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.res-chips[hidden] { display: none; }
 .res-chip {
   display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
   font-size: 0.85em; padding: 1px 4px 1px 9px; border-radius: 999px;
@@ -365,9 +390,12 @@ details.thought pre { white-space: pre-wrap; margin: 6px 0 0; font: 0.92em/1.5 v
 }
 .res-list .res-chip { padding-right: 9px; }
 .res-chip::before { content: "@"; color: var(--_accent); font-family: var(--_mono); }
+.res-chip.file-chip::before { content: ""; }
 .res-name { overflow: hidden; text-overflow: ellipsis; }
 .res-remove { border: none; background: none; padding: 0 4px; font-size: 0.9em; line-height: 1.3; color: var(--_muted); border-radius: 999px; }
 .res-remove:hover:not(:disabled) { color: var(--_danger); }
+.attach-btn { padding: 3px 9px; font-size: 0.9em; }
+.attach-btn[hidden] { display: none; }
 .composer textarea {
   width: 100%; resize: none; min-height: 44px; max-height: 200px; padding: 8px 10px;
   border-radius: var(--_radius); border: 1px solid var(--_border); background: var(--_field); color: var(--_text);
