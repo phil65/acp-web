@@ -140,3 +140,15 @@ place is known there. ±7 points are chance.
 With only the last 100 prompts known: 35 % by frequency, 43 % picked, 47 % among both; with the last 20: 26, 34 and
 47 %. Jev and Liquid pick no better than the frequency does, but they too know when they are sure. With nothing of the word typed all of
 it is poor (7 to 9 %, 20 % where sure).
+
+**Is a decision model needed to know when it is sure?** Not much of one (`free`). Two letters typed, all known:
+
+|                                                                          | shown | right | letters |
+| ------------------------------------------------------------------------ | ----- | ----- | ------- |
+| the word, where it is at least half of what followed the words before it | 25 %  | 65 %  | 0.54    |
+| the word, where the writer says the same one (then all the writer wrote) | 24 %  | 81 %  | 0.67    |
+| either of the two                                                        | 39 %  | 70 %  | 0.99    |
+| for comparison: Gemini Decision picks among both, surer than 0.5         | 52 %  | 61 %  | 1.45    |
+
+With the last 100 prompts known: 16 % and 57 %, 20 % and 76 %, 30 % and 64 %. After three letters the writer alone is
+better than the word (44 % to 35 %).

@@ -1,5 +1,5 @@
 /**
- * Ghost text from real prompts: `bun trials/blocks/ghost.ts past|words|writes|both` (OPENROUTER_API_KEY). Reads
+ * Ghost text from real prompts: `bun trials/blocks/ghost.ts past|words|writes|both|free` (OPENROUTER_API_KEY). Reads
  * out/history/prompts.json, `{ before, prompt }[]` by time: the assistant's reply, and what the user sent then.
  */
 import { readFileSync } from "node:fs";
@@ -140,6 +140,8 @@ interface Place {
   typed: string;
   rest: string;
   options: string[];
+  /** How much of what was said after these words the first option is. */
+  share: number;
 }
 /** Places in the prompts, `letters` into a word, with the words that statistics of the past and the reply offer. */
 function cut(letters: number): Place[] {
@@ -179,7 +181,13 @@ function cut(letters: number): Place[] {
     const options = [
       ...new Set([...known.slice(0, 8), ...(letters ? reply.slice(0, 6) : []), ...known, ...often("").filter(fits)]),
     ];
-    return [{ before, typed, rest: prompt.slice(word.index + letters), options: options.slice(0, 16) }];
+    // By the longest run of words before it that is known; one seen once or twice is no proof, so two more that differ
+    const key = [said.slice(-2).join(" "), said.at(-1)!, ""].find((one) =>
+      [...(after.get(one) ?? [])].some(([word]) => fits(word)),
+    );
+    const counts = [...(after.get(key ?? "") ?? [])].filter(([word]) => fits(word)).map(([, count]) => count);
+    const share = counts.length ? Math.max(...counts) / (counts.reduce((sum, one) => sum + one, 0) + 2) : 0;
+    return [{ before, typed, rest: prompt.slice(word.index + letters), options: options.slice(0, 16), share }];
   });
 }
 
@@ -337,4 +345,47 @@ async function both() {
   );
 }
 
-await { past, words, writes, both }[process.argv[2] as "past"]();
+/** No decision model: the statistics' own certainty, and whether the writer says the same word. */
+async function free() {
+  for (const letters of [1, 2, 3]) {
+    const all = cut(letters);
+    const rest = all.map((one) => one.rest);
+    const word = ({ options }: Place) => (options[0] ?? "").slice(letters);
+    console.log(`\n${letters} letters typed`);
+    report(
+      "most frequent, p: its share",
+      all.map((one) => ({ text: word(one), p: one.share })),
+      rest,
+    );
+    const conn = {
+      api: "openai",
+      baseUrl: "https://openrouter.ai/api/v1",
+      apiKey,
+      model: "google/gemini-2.5-flash-lite",
+    } as const;
+    const wrote = await each(all, 20, async ({ before, typed }) => {
+      const messages: GhostMessage[] = [{ role: "assistant", text: end(before, 590) }];
+      const ctx = { text: typed, messages, signal: AbortSignal.timeout(15_000) };
+      return cleanSuggestion(typed, await requestByokSuggestion(conn, ctx).catch(() => ""));
+    });
+    const first = (text: string) => /^[\p{L}\p{N}_'-]+/u.exec(text)?.[0].toLowerCase() ?? "";
+    const same = all.map((one, at) => word(one) !== "" && first(wrote[at]!) === word(one));
+    report(
+      "both say the same word (then the writer's whole text)",
+      all.map((_, at) => ({ text: same[at] ? wrote[at]! : "", p: 1 })),
+      rest,
+    );
+    report(
+      "the word, and the writer's text where it goes on from it",
+      all.map((one, at) => ({ text: same[at] ? wrote[at]! : word(one), p: same[at] ? 1 : one.share })),
+      rest,
+    );
+    report(
+      "the writer's text, else the word",
+      all.map((one, at) => ({ text: wrote[at] || word(one), p: 1 })),
+      rest,
+    );
+  }
+}
+
+await { past, words, writes, both, free }[process.argv[2] as "past"]();
