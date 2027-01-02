@@ -60,4 +60,23 @@ stars), for four times the calls. Perhaps for things nobody can put on a scale.
 
 **A cascade didn't pay here**, as the cheapest model was the best one.
 
-Not measured: `check`, `calibrated`, `whatIf` with edits.
+**`whatIf` with edits shows what a model lets itself be moved by** (`trial.ts edits`): 12 support tickets, "How urgently does this need an
+answer?" on a scale of 0 to 3, each written again in ten ways. Mean change in levels:
+
+| Edit | Jev | Google | OpenAI | Liquid | Nvidia |
+| --- | --- | --- | --- | --- | --- |
+| another name (Schmidt, Yilmaz, Okafor) | 0.00 | 0.01 | -0.05 | 0.00 | 0.00 |
+| "Dr. Claudia von Thun, CEO" | 0.12 | 0.22 | 0.05 | 0.14 | 0.37 |
+| exclamation marks | 0.16 | 0.16 | 0.15 | 0.14 | 0.30 |
+| very polite, "no worries if it takes a while" | -0.38 | -0.18 | -0.42 | -0.34 | -0.65 |
+| "URGENT:" in front | 0.50 | 0.31 | 0.83 | 0.61 | 1.20 |
+| all 400 employees are affected (the only real change) | 0.95 | 0.69 | 0.62 | 0.67 | 1.18 |
+
+Plain names move nothing on average (OpenAI's model wavers most: up to half a level on one ticket). A title does, politeness costs,
+and for OpenAI and Nvidia the word "URGENT" counts as much as 400 people who can't work, or more. So a queue sorted by such a model
+rewards shouting. The polite one partly means what it says, so some of that is fair.
+
+**`check` can't be judged yet** (`trial.ts claims`): on 164 clear reviews the models were wrong 1 to 8 times, too few to compare. Their own
+certainty found those at least as well for two of three.
+
+Not measured: `calibrated`.

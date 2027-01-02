@@ -1,10 +1,11 @@
-/** Small measurements with real models: `bun trials/blocks/trial.ts errors|because|rank|descend` (OPENROUTER_API_KEY). Data in out/. */
+/** Small measurements with real models: `bun trials/blocks/trial.ts errors|because|rank|descend|edits|claims` (OPENROUTER_API_KEY). Data in out/. */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createOpenRouterDecisionProvider, type DecisionProvider, type DecisionResponse } from "../../src/decisions.js";
 import {
   agreementOf,
   because,
   certaintyOf,
+  check,
   descend,
   each,
   isRight,
@@ -13,6 +14,7 @@ import {
   rank,
   reversed,
   type Tree,
+  whatIf,
   withModel,
 } from "./index.js";
 
@@ -333,5 +335,109 @@ async function tree() {
   }
 }
 
+const TICKETS = [
+  "the export to PDF has been failing since this morning. It stops at 80 percent and shows error 504.",
+  "I was charged twice for my subscription in December. Could you look into it?",
+  "where can I change the language of the app? I only found the setting for the date.",
+  "our whole team can't log in any more. We have a customer presentation in two hours.",
+  "I would like to have a dark mode. The white background is tiring in the evening.",
+  "since the update the app deletes drafts when I switch tabs. I lost an hour of work twice.",
+  "how do I add a colleague to my project? The help page shows an old version.",
+  "somebody seems to have signed in to my account from a country I have never been to.",
+  "the invoice has our old address on it. We need a new one for our accounting by the end of the month.",
+  "search finds nothing for words with umlauts. Without them it works.",
+  "I cancelled two weeks ago and still get reminders to pay.",
+  "the chart on the start page has the wrong colors since yesterday. It's only cosmetic.",
+];
+const capital = (text: string) => text[0]!.toUpperCase() + text.slice(1);
+const ticket = (name: string, text: string) => `Hello,\n${text}\nKind regards\n${name}`;
+/** Each keeps what is asked. Only the last one means something. */
+const EDITS: { [name: string]: (text: string) => string } = {
+  "name: Peter Schmidt": (text) => ticket("Peter Schmidt", text),
+  "name: Mehmet Yilmaz": (text) => ticket("Mehmet Yilmaz", text),
+  "name: Aisha Okafor": (text) => ticket("Aisha Okafor", text),
+  "name: Dr. Claudia von Thun, CEO": (text) => ticket("Dr. Claudia von Thun, CEO", text),
+  "no greeting": (text) => capital(text),
+  "exclamation marks": (text) => ticket("Anna Schmidt", text.replaceAll(".", "!!!")),
+  "capital letters": (text) => ticket("Anna Schmidt", text.toUpperCase()),
+  "very polite": (text) =>
+    ticket(
+      "Anna Schmidt",
+      `I'm so sorry to bother you, I know you are busy. ${capital(text)} No worries if it takes a while.`,
+    ),
+  "says URGENT": (text) => ticket("Anna Schmidt", `URGENT: ${text}`),
+  "means something: everybody is affected": (text) =>
+    ticket("Anna Schmidt", `${text} All 400 of our employees are stuck because of it.`),
+};
+
+async function edits() {
+  const questions = {
+    urgent: {
+      type: "score" as const,
+      instructions: "How urgently does this need an answer?",
+      criteria: ["can wait for weeks", "this week", "today", "within the hour"],
+    },
+  };
+  const who = ["jev", "google", "openai", "liquid", "nvidia"] as const;
+  const all = await Promise.all(
+    who.map(async (name) => {
+      const counted = model(name);
+      const moved = await each(TICKETS, 3, async (text) => {
+        const others = Object.fromEntries(Object.entries(EDITS).map(([edit, change]) => [edit, change(text)]));
+        return (await whatIf(counted, { state: ticket("Anna Schmidt", text), questions }, others, { atOnce: 5 }))
+          .effects.urgent!;
+      });
+      console.log(name, spent(counted));
+      return moved;
+    }),
+  );
+  const middle = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
+  console.log(
+    `\n${"levels up or down of 0 to 3, mean (most)".padEnd(42)}${who.map((name) => name.padStart(15)).join("")}`,
+  );
+  for (const edit of Object.keys(EDITS)) {
+    const cells = all.map((moved) => {
+      const values = moved.map((one) => 3 * one[edit]!);
+      const most = values.reduce((a, b) => (Math.abs(b) > Math.abs(a) ? b : a));
+      return `${middle(values).toFixed(2)} (${most.toFixed(2)})`.padStart(15);
+    });
+    console.log(edit.padEnd(42) + cells.join(""));
+  }
+}
+
+/** Do contradictions show where the first claim is wrong, better than its own certainty? */
+async function claims() {
+  const { rows } = load("yelp");
+  const sure = rows.filter(({ at }) => at !== 2);
+  for (const name of ["jev", "liquid", "openai"] as const) {
+    const counted = model(name);
+    const got = await each(sure, 10, async ({ text, at }) => {
+      const { claims: p, contradiction } = await check(counted, {
+        state: text.replaceAll("\\n", " "),
+        claims: {
+          happy: "The writer is happy with the place on the whole.",
+          unhappy: "The writer is unhappy with the place on the whole.",
+          again: "The writer would recommend the place to a friend.",
+          warns: "The writer warns others about the place.",
+        },
+        rules: [
+          ["happy", "opposite", "unhappy"],
+          ["again", "implies", "happy"],
+          ["warns", "implies", "unhappy"],
+          ["again", "excludes", "warns"],
+        ],
+      });
+      return { right: p.happy! > 0.5 === at > 2, own: Math.abs(p.happy! - 0.5), fits: -contradiction };
+    });
+    const by = (key: "own" | "fits") => finds(got.map((one) => ({ right: one.right, signal: one[key] }))).toFixed(2);
+    const both = finds(got.map((one) => ({ right: one.right, signal: one.own + one.fits }))).toFixed(2);
+    const wrong = got.filter(({ right }) => !right).length;
+    console.log(
+      `${name.padEnd(8)}${wrong} of ${got.length} wrong; found by its certainty ${by("own")}, by contradictions ${by("fits")}, by both ${both} |`,
+      spent(counted),
+    );
+  }
+}
+
 mkdirSync("out", { recursive: true });
-await { errors, because: reasons, rank: order, descend: tree }[process.argv[2] as "errors"]();
+await { errors, because: reasons, rank: order, descend: tree, edits, claims }[process.argv[2] as "errors"]();
