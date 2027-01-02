@@ -742,8 +742,9 @@ mountAcpChat(el, { ghost: { judge, judgeThreshold: 0.5 } }); // just words, or a
 - With `judge`, the composer waits for a `DecisionProvider` (local models too) to choose among
   the words and the source's first word. It gets those words, the end of the last reply and the
   draft with a gap. Above `judgeThreshold` (default 0.5) you see the chosen word, or the whole
-  suggestion if the source wins. One candidate needs no request. On failure or refusal the usual
-  suggestions apply. `judge: "byok"` uses Gemini Decision with the chat's OpenRouter key.
+  suggestion if the source wins. A lone local word needs to clear the same threshold on its own.
+  `judge: "byok"` uses Gemini Decision with the chat's OpenRouter key. Without that connection,
+  or if a judge fails or refuses, the usual suggestions apply.
 - `"byok"` sends the last turns (the end of long replies) and the unfinished message to the user's
   BYOK provider, in BYOK mode only (24 tokens, one line). It is a paid
   request like the messages, and the setting says so. The model is `ghost.model`, else the preset's
@@ -755,8 +756,9 @@ mountAcpChat(el, { ghost: { judge, judgeThreshold: 0.5 } }); // just words, or a
   words. A function `({ text, cursor, messages, signal }) => string | null` covers anything
   else, rules without a model included (`null`: nothing now, not cached).
 - A request goes out after `debounceMs` (350 ms) without typing, with the caret at the end of at least
-  `minChars` characters (3 with a writer, 2 for words alone). A `/` command name, an `@` mention,
-  a running turn and IME composition pause suggestions. Each keystroke aborts the request in flight.
+  `minChars` characters (3 with a writer, 2 for words alone). Local words can appear before that.
+  A `/` command name, an `@` mention, a running turn and IME composition pause suggestions.
+  Each keystroke aborts the request in flight.
   Suggestions are cached by text, so backspacing shows one again, and typing what it says keeps the rest.
 - Tab accepts it, Ctrl+→ (Cmd+→) its next word; Esc, other typing, moving the caret and leaving the
   input dismiss it. Without a suggestion, Tab does what it did, and an open menu wins. Accepted text

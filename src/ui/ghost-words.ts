@@ -10,13 +10,36 @@ export function wordEnd(text: string): string {
 }
 
 type Entry = { word: string; count: number };
-type Counts = Map<string, Entry>;
+type Counts = Map<string, Map<string, number>>;
 
 function note(counts: Counts, word: string) {
   const key = word.toLowerCase();
-  const entry = counts.get(key);
-  if (entry) entry.count++;
-  else counts.set(key, { word, count: 1 });
+  let forms = counts.get(key);
+  if (!forms) counts.set(key, (forms = new Map()));
+  forms.set(word, (forms.get(word) ?? 0) + 1);
+}
+
+/** Count all spellings together, but complete with the most common one that fits the user's case. */
+function matching(counts: Counts | undefined, prefix: string): Entry[] {
+  const start = prefix.toLowerCase();
+  const caps = prefix === prefix.toUpperCase();
+  const matches: Entry[] = [];
+  for (const [key, forms] of counts ?? []) {
+    if (key.length <= start.length || !key.startsWith(start)) continue;
+    let count = 0;
+    let best = 0;
+    const suffix = key.slice(start.length);
+    let word = prefix + (caps ? suffix.toUpperCase() : suffix);
+    for (const [form, n] of forms) {
+      count += n;
+      if (n > best && form.startsWith(prefix)) {
+        word = form;
+        best = n;
+      }
+    }
+    matches.push({ word, count });
+  }
+  return matches.sort((a, b) => b.count - a.count);
 }
 
 /** What followed each pair of words, each single word, and what was said at all. */
@@ -78,15 +101,6 @@ export function ghostWords(storage?: SettingsStorage | null, key = "") {
       const before = words(text);
       const prefix = (before.pop() ?? "") + (text.match(/[.'’-]$/)?.[0] ?? "");
       if (!text.endsWith(prefix) || !/\p{L}.*\p{L}/u.test(prefix)) return;
-      const start = prefix.toLowerCase();
-      const fits = (counts?: Counts) => {
-        const matches = [];
-        for (const [key, entry] of counts ?? []) {
-          if (key.length > start.length && key.startsWith(start)) matches.push(entry);
-        }
-        return matches.sort((a, b) => b.count - a.count);
-      };
-
       after ??= index(prompts);
       if (previous !== lastReply) {
         reply.clear();
@@ -94,19 +108,19 @@ export function ghostWords(storage?: SettingsStorage | null, key = "") {
         previous = lastReply;
       }
       const said = ["^", ...before.slice(-2)].map((s) => s.toLowerCase());
-      const pair = said.length > 1 ? fits(after.get(said.slice(-2).join(" "))) : [];
-      const single = fits(after.get(said.at(-1)!));
-      const all = fits(after.get(""));
+      const pair = said.length > 1 ? matching(after.get(said.slice(-2).join(" ")), prefix) : [];
+      const single = matching(after.get(said.at(-1)!), prefix);
+      const all = matching(after.get(""), prefix);
       const known = pair.length ? pair : single.length ? single : all;
       // Two unseen alternatives: a word seen just once is never a sure thing.
       const total = 2 + known.reduce((sum, entry) => sum + entry.count, 0);
-      const nearby = fits(reply);
+      const nearby = matching(reply, prefix);
       // A name in the reply beats a weak match with no preceding words in common.
       let best = known[0];
       let share = (best?.count ?? 0) / total;
       if (known === all && share < 0.5 && nearby[0]) {
         best = nearby[0];
-        share = (after.get("")?.get(best.word.toLowerCase())?.count ?? 0) / total;
+        share = (all.find((entry) => entry.word.toLowerCase() === best.word.toLowerCase())?.count ?? 0) / total;
       }
       const suffix = best?.word.slice(prefix.length) ?? "";
       return { prefix, suffix, share, reply: lastReply, pair, single, nearby, all };

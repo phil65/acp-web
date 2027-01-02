@@ -362,7 +362,48 @@ function conversation(reply: string): AcpChatOptions {
   };
 }
 
+function wordHistory(...prompts: string[]) {
+  return { storage: memoryStorage({ "acp-web:chat:v1:words": JSON.stringify(prompts) }) };
+}
+
 describe("ghost text: words", () => {
+  test("spelling follows the typed prefix and the most common matching form", async () => {
+    const chat = await mountGhost(
+      { source: () => "or again" },
+      wordHistory("ERROR", "ERROR", "error", "README.md", "README.md", "getUrl", "getURL", "getURL"),
+    );
+    jest.useFakeTimers();
+    const endings = ["get", "getUr", "read", "er", "ERR"].map((start) => {
+      type(chat, start);
+      return shown(chat);
+    });
+    jest.advanceTimersByTime(350);
+    await flush();
+    endings.push(shown(chat));
+    chat.destroy();
+    expect(endings).toEqual(["URL", "l", "me.md", "ror", "OR", "OR again"]);
+  });
+
+  test("an attachment alone invalidates completions from before the reply", async () => {
+    const chat = await mountGhost(
+      { source: ({ messages }) => (messages.length ? " photo" : " file"), debounceMs: 1 },
+      {
+        ...conversation("A photo."),
+        attachments: [{ label: "View", capture: () => "data:image/png;base64,AAAA" }],
+      },
+    );
+    type(chat, "show the");
+    await until(() => shown(chat));
+    expect(shown(chat)).toBe(" file");
+    chat.shadowRoot.querySelector<HTMLInputElement>(".attach input")!.checked = true;
+    await chat.send("");
+    type(chat, "show the");
+    await until(() => shown(chat));
+    const next = shown(chat);
+    chat.destroy();
+    expect(next).toBe(" photo");
+  });
+
   test("finishes words from the last reply and remembers only sent prompts under the chat's key", async () => {
     const storage = memoryStorage();
     const options = {
@@ -507,6 +548,67 @@ describe("ghost text: judge", () => {
     chat.destroy();
   });
 
+  test("the judge can keep a finished word, and a lone history match needs enough evidence", async () => {
+    const { judge, calls } = decision(() => ({ type: "choice", choice: "file", confidence: 0.9 }));
+    const writer = recorder({ "read the file": " and explain it" }, "");
+    const chat = await mountGhost(
+      { judge, source: writer.source, debounceMs: 1 },
+      wordHistory("read the files", "open notes"),
+    );
+    type(chat, "read the file");
+    await until(() => shown(chat));
+    const continuation = shown(chat);
+    type(chat, "open no");
+    await until(() => writer.calls.length === 2);
+    await flush();
+    const lone = shown(chat);
+    chat.destroy();
+    expect([continuation, lone, calls.length]).toEqual([" and explain it", null, 1]);
+  });
+
+  test("typing through a local preview still asks the source and judge at minChars", async () => {
+    const { judge, calls } = decision(() => ({ type: "choice", choice: "planetary", confidence: 0.9 }));
+    const writer = recorder({ plane: "tary orbit" });
+    const chat = await mountGhost({ judge, source: writer.source, minChars: 5 }, wordHistory("planet", "planet"));
+    jest.useFakeTimers();
+    type(chat, "pl");
+    const preview = shown(chat);
+    jest.advanceTimersByTime(350);
+    expect(writer.calls).toHaveLength(0);
+    type(chat, "plane");
+    jest.advanceTimersByTime(350);
+    jest.useRealTimers();
+    await until(() => shown(chat));
+    const result = shown(chat);
+    chat.destroy();
+    expect([preview, calls.length, result]).toEqual(["anet", 1, "tary orbit"]);
+  });
+
+  test("Enter cancels an unseen request before its answer can go to the judge", async () => {
+    const { judge, calls } = decision(() => ({ type: "refusal" }));
+    const writer = recorder({ "make it gr": "een" });
+    const chat = await mountGhost({ judge, source: writer.source }, wordHistory("make it grey"));
+    jest.useFakeTimers();
+    type(chat, "make it gr");
+    jest.advanceTimersByTime(350);
+    key(chat, "Enter");
+    await flush();
+    const aborted = writer.calls[0]!.signal.aborted;
+    chat.destroy();
+    expect([aborted, calls.length]).toEqual([true, 0]);
+  });
+
+  test("without OpenRouter a BYOK judge leaves words instant", async () => {
+    const chat = await mountGhost(
+      { judge: "byok" },
+      { ...wordHistory("fix messages and methods"), defaultSettings: { ghostText: true } },
+    );
+    type(chat, "fix me");
+    const immediate = shown(chat);
+    chat.destroy();
+    expect(immediate).toBe("ssages");
+  });
+
   test("without a writer, waits for the judge, abstains at the limit and cancels stale choices", async () => {
     let finish!: (answer: DecisionAnswer) => void;
     const { judge, calls, signals } = decision(() => new Promise<DecisionAnswer>((resolve) => (finish = resolve)));
@@ -588,7 +690,7 @@ describe("ghost text: judge", () => {
     const chat = await mountGhost(
       { judge: "byok", debounceMs: 1 },
       {
-        storage: memoryStorage({ "acp-web:chat:v1:words": '["fix messages and methods"]' }),
+        ...wordHistory("fix messages and methods"),
         defaultSettings: { apiKey: "test-key" },
         fetch: async (url, init) => {
           if (!String(url).endsWith("/decisions")) return new NativeResponse('{"data":[]}');

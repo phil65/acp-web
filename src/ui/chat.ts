@@ -2457,7 +2457,7 @@ export function mountAcpChat(host: HTMLElement, options: AcpChatOptions = {}): A
     render();
     list.toEnd();
     const sent = await sending;
-    if (sent && content.length === 1 && content[0]?.type === "text") ghost?.learn(content[0].text);
+    if (sent) ghost?.learn(content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined);
     return !sent && gen === generation && s.getSnapshot().error !== null;
   }
 
