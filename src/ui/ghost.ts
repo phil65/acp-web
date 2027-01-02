@@ -1,15 +1,18 @@
 /**
  * `acp-web/ui/ghost` — ghost-text autocomplete for the chat's composer: grey text continuing what
- * the user types, from a cheap BYOK request, the browser's built-in model, or your own function.
+ * the user types, from earlier words, a BYOK request, the browser or your own function.
  * Tab accepts it, Ctrl/Cmd+→ the next word; nothing is ever sent by itself.
  *
  * The chat imports this module only when its `ghost` option is set; nothing of it is in the
- * default bundle. Failures (network, rate limits, no built-in model) mean no suggestion and a
- * `console.debug`, never an error in the chat.
+ * default bundle. If a model is unavailable, local words still work.
  */
 
+import type { DecisionProvider } from "../decisions.js";
 import { isOpenAiUrl } from "../models.js";
 import type { FetchLike } from "../protocol.js";
+import { isOpenRouterUrl } from "../quota.js";
+import { ghostWords, wordEnd, type WordGuess } from "./ghost-words.js";
+import type { SettingsStorage } from "./settings.js";
 
 /** A turn of the conversation, as context for a suggestion. */
 export interface GhostMessage {
@@ -39,14 +42,19 @@ export type GhostSource = (ctx: GhostContext) => Promise<string | null | undefin
 /** The chat's `ghost` option. */
 export interface GhostOptions {
   /**
+   * `"words"` (default): only finish words from earlier prompts and the last reply, on this device.
    * `"byok"`: a small extra request through the BYOK provider of the chat's settings (BYOK
    * connection only; a paid request). `"builtin"`: the browser's built-in model (Chrome's Prompt
    * API, Gemini Nano), on the device, when it is there and downloaded. Or your own function.
    */
-  source: "byok" | "builtin" | GhostSource;
+  source?: "words" | "byok" | "builtin" | GhostSource;
+  /** Choose a word after the pause. "byok" asks Gemini Decision with the chat's OpenRouter key. */
+  judge?: DecisionProvider | "byok";
+  /** Show the judge's choice only above this probability. Default 0.5. */
+  judgeThreshold?: number;
   /** Pause in typing before a suggestion is asked for, in ms. Default 350. */
   debounceMs?: number;
-  /** Characters typed before suggestions start. Default 3. */
+  /** Characters before a request. Default 3 with a writer, 2 without. Local words start at two letters. */
   minChars?: number;
   /** Most tokens of a suggestion (`"byok"`). Default 24. */
   maxTokens?: number;
@@ -96,7 +104,12 @@ export function ghostPrompt(text: string, messages: readonly GhostMessage[]): st
     .slice(-MAX_CONTEXT_MESSAGES)
     .map((m) => {
       const t = m.text.trim();
-      const short = t.length > MAX_CONTEXT_CHARS ? `${t.slice(0, MAX_CONTEXT_CHARS)}…` : t;
+      const short =
+        t.length <= MAX_CONTEXT_CHARS
+          ? t
+          : m.role === "assistant"
+            ? `…${t.slice(-MAX_CONTEXT_CHARS)}`
+            : `${t.slice(0, MAX_CONTEXT_CHARS)}…`;
       return `${m.role === "user" ? "User" : "Assistant"}: ${short}`;
     });
   const head = turns.length ? `Conversation so far:\n${turns.join("\n")}\n\n` : "";
@@ -354,6 +367,11 @@ function addStyles(node: Node): void {
 }
 
 const TOGGLE_HINTS: Record<string, string> = {
+  judge:
+    "Tab accepts a completion. A decision provider sees candidate words, the unfinished message and the end of the last reply.",
+  paidJudge:
+    "Tab accepts a completion. Choosing a word makes a paid request to OpenRouter with candidate words, the unfinished message and the end of the last reply.",
+  words: "Tab finishes a word from earlier messages. The last 200 prompts are kept with your settings on this device.",
   byok: "Grey text continues what you type; Tab accepts it. Each suggestion is a small extra request to your BYOK provider, paid like your messages (BYOK mode only), so it starts off.",
   builtin:
     "Grey text continues what you type; Tab accepts it. Uses the browser's built-in model on this device (Chrome, once it is downloaded); nothing leaves the device.",
@@ -405,7 +423,7 @@ export interface GhostText {
   readonly suggestion: string | null;
   /** The chat's keydown handler calls this first (after its menu); `true`: handled. */
   handleKey(e: KeyboardEvent): boolean;
-  /** Hides the suggestion when the input no longer matches it (after a programmatic change). */
+  /** Hide the suggestion and stop pending work after a programmatic change of text. */
   sync(): void;
   /** Hides the suggestion and stops a pending request. */
   dismiss(): void;
@@ -451,17 +469,55 @@ const MIRROR_STYLES = [
  * IME composition hide it; Tab accepts it, Ctrl/Cmd+→ its next word.
  */
 export function createGhostText(params: GhostTextParams): GhostText {
+  return controller(params);
+}
+
+function lastReply(messages: GhostMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === "assistant") return messages[i]!.text;
+  }
+  return "";
+}
+
+interface Suggestion {
+  text: string;
+  source: string;
+  judged?: boolean;
+}
+
+function availableJudge(judge: GhostOptions["judge"], hooks?: GhostChatHooks) {
+  if (judge !== "byok") return judge;
+  const conn = hooks?.byok();
+  return conn?.api === "openai" && conn.apiKey && conn.apiKey !== "no-key" && isOpenRouterUrl(conn.baseUrl)
+    ? conn
+    : undefined;
+}
+
+/** Keep the spelling already on screen when the writer continues the same word. */
+function continuation(local: Suggestion | undefined, next: string, end: string, source: string): Suggestion {
+  if (!local) return { text: next, source };
+  if (end.toLowerCase() !== local.text.toLowerCase() || end === next) return local;
+  return { text: local.text + next.slice(end.length), source };
+}
+
+function controller(
+  params: Omit<GhostTextParams, "source"> & { source: GhostSource | "words" },
+  hooks?: GhostChatHooks,
+  options?: GhostOptions,
+) {
   const { input, source, sourceName } = params;
   const debounceMs = params.debounceMs ?? 350;
-  const minChars = params.minChars ?? 3;
-  const cache = new Map<string, string>();
+  const words = hooks && ghostWords(hooks.storage, `${hooks.storageKey}:words`);
+  const requestMin = params.minChars ?? (source === "words" ? 2 : 3);
+  const cache = new Map<string, Suggestion>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inflight: AbortController | null = null;
   let composing = false;
+  let draft = input.value;
   /** What is shown now. */
-  let shown: { text: string; suggestion: string } | null = null;
+  let shown: { text: string; suggestion: Suggestion } | null = null;
   /** The last suggestion, kept while the user types it through. */
-  let last: { text: string; suggestion: string } | null = null;
+  let last: { text: string; suggestion: Suggestion } | null = null;
 
   const mirror = document.createElement("div");
   mirror.className = "ghost-mirror";
@@ -479,7 +535,7 @@ export function createGhostText(params: GhostTextParams): GhostText {
   const focused = () => (input.getRootNode() as Document | ShadowRoot).activeElement === input;
   const caretAtEnd = () => input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
 
-  function remember(text: string, suggestion: string): void {
+  function remember(text: string, suggestion: Suggestion): void {
     cache.delete(text);
     cache.set(text, suggestion);
     if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
@@ -500,13 +556,14 @@ export function createGhostText(params: GhostTextParams): GhostText {
     mirror.scrollTop = input.scrollTop;
   }
 
-  function show(text: string, suggestion: string): void {
+  function show(text: string, suggestion: Suggestion, announce = false): void {
     shown = { text, suggestion };
     last = shown;
     typed.textContent = text;
-    ghost.textContent = suggestion;
+    ghost.textContent = suggestion.text;
     mirror.hidden = false;
     place();
+    if (announce) params.emit("acp-ghost-suggestion", { text: suggestion.text, source: suggestion.source });
   }
 
   function hide(): void {
@@ -532,37 +589,60 @@ export function createGhostText(params: GhostTextParams): GhostText {
     last = null;
   }
 
-  function eligible(text: string): boolean {
-    return (
-      !composing &&
-      focused() &&
-      caretAtEnd() &&
-      text.trim().length >= minChars &&
-      !inMenuToken(text) &&
-      params.enabled()
-    );
+  function reset(): void {
+    dismiss();
+    cache.clear();
   }
 
-  async function fire(text: string): Promise<void> {
+  function eligible(text: string): boolean {
+    return !composing && focused() && caretAtEnd() && !inMenuToken(text) && params.enabled();
+  }
+
+  async function fire(
+    text: string,
+    local?: Suggestion,
+    guess?: WordGuess,
+    judge?: DecisionProvider | GhostByokConnection,
+  ): Promise<void> {
     timer = null;
     if (input.value !== text || !eligible(text)) return;
     const ac = new AbortController();
     inflight = ac;
+    const { signal } = ac;
     let raw: string | null | undefined;
-    try {
-      raw = await source({ text, cursor: text.length, messages: params.messages(), signal: ac.signal });
-    } catch (err) {
-      if (!ac.signal.aborted) console.debug("acp-web ghost: no suggestion", err);
-      return;
-    } finally {
-      if (inflight === ac) inflight = null;
+    if (source !== "words") {
+      try {
+        raw = await source({ text, cursor: text.length, messages: params.messages(), signal });
+      } catch (err) {
+        if (!signal.aborted) console.debug("acp-web ghost: no suggestion", err);
+      }
     }
-    if (ac.signal.aborted || raw === null || raw === undefined) return;
-    const suggestion = cleanSuggestion(text, raw);
-    remember(text, suggestion);
-    if (!suggestion || input.value !== text || !eligible(text)) return;
-    show(text, suggestion);
-    params.emit("acp-ghost-suggestion", { text: suggestion, source: sourceName });
+    if (signal.aborted || input.value !== text) return;
+    const next = cleanSuggestion(text, raw);
+    const end = wordEnd(next);
+    let picked: Suggestion | undefined;
+    if (judge && guess) {
+      try {
+        const { judgeWord } = await import("./ghost-judge.js");
+        const writer = { word: next ? guess.prefix + end : "", text: next, source: sourceName };
+        picked = await judgeWord(judge, guess, text, writer, signal, options?.judgeThreshold);
+      } catch (err) {
+        if (!signal.aborted) console.debug("acp-web ghost: judge unavailable", err);
+      }
+    }
+    if (inflight === ac) inflight = null;
+    if (signal.aborted || input.value !== text || !eligible(text)) return;
+    const suggestion = picked ?? continuation(local, next, end, sourceName);
+    if (picked || raw != null) remember(text, suggestion);
+    if (suggestion.text && suggestion.text !== shown?.suggestion.text) show(text, suggestion, true);
+  }
+
+  function typedThrough(text: string): Suggestion | undefined {
+    if (!last || text.length <= last.text.length || !text.startsWith(last.text)) return;
+    const added = text.slice(last.text.length);
+    if (!last.suggestion.text.startsWith(added)) return;
+    const rest = last.suggestion.text.slice(added.length);
+    if (rest.trim()) return { ...last.suggestion, text: rest };
   }
 
   /** After each change of the text: hide, cancel, then type through, the cache, or a new request. */
@@ -570,27 +650,31 @@ export function createGhostText(params: GhostTextParams): GhostText {
     stop();
     hide();
     const text = input.value;
+    draft = text;
     if (!eligible(text)) return;
-    // Typed what the suggestion said: the rest stays.
-    if (
-      last &&
-      text.length > last.text.length &&
-      text.startsWith(last.text) &&
-      (last.text + last.suggestion).startsWith(text)
-    ) {
-      const rest = (last.text + last.suggestion).slice(text.length);
-      if (rest.trim()) {
-        remember(text, rest);
-        show(text, rest);
-        return;
-      }
-    }
-    const cached = cache.get(text);
-    if (cached !== undefined) {
-      if (cached) show(text, cached);
+    // A local preview can still be extended or judged as the user types on.
+    const rest = typedThrough(text);
+    if (rest && (rest.judged || rest.source !== "words")) {
+      remember(text, rest);
+      show(text, rest);
       return;
     }
-    timer = setTimeout(() => void fire(text), debounceMs);
+    const cached = cache.get(text);
+    if (cached) {
+      if (cached.text) show(text, cached);
+      return;
+    }
+    const request = text.trim().length >= requestMin;
+    const judge = request ? availableJudge(options?.judge, hooks) : undefined;
+    const guess = rest && !judge ? undefined : words?.suggest(text, lastReply(params.messages()));
+    let local = rest;
+    if (!local && guess?.suffix && (source === "words" || guess.share >= 0.5)) {
+      local = { text: guess.suffix, source: "words" };
+    }
+    if (local && !judge) show(text, local, !rest);
+    if (request && (source !== "words" || (judge && local))) {
+      timer = setTimeout(() => void fire(text, local, guess, judge), debounceMs);
+    }
   }
 
   function insert(part: string): void {
@@ -612,14 +696,14 @@ export function createGhostText(params: GhostTextParams): GhostText {
 
   function accept(wordOnly: boolean): void {
     if (!shown) return;
-    const { suggestion } = shown;
+    const { text: suggestion, source } = shown.suggestion;
     const part = wordOnly ? (/^\s*\S+/.exec(suggestion)?.[0] ?? suggestion) : suggestion;
     insert(part);
-    params.emit("acp-ghost-accepted", { text: part, source: sourceName, partial: part.length < suggestion.length });
+    params.emit("acp-ghost-accepted", { text: part, source, partial: part.length < suggestion.length });
   }
 
   const onCaret = () => {
-    if (shown && !caretAtEnd()) dismiss();
+    if (!caretAtEnd()) dismiss();
   };
   const onCompositionStart = () => {
     composing = true;
@@ -647,12 +731,20 @@ export function createGhostText(params: GhostTextParams): GhostText {
 
   return {
     get suggestion() {
-      return shown?.suggestion ?? null;
+      return shown?.suggestion.text ?? null;
     },
-    handleKey(e) {
+    reset,
+    learn(prompt?: string) {
+      reset();
+      if (prompt && hooks?.setting.get()) words?.learn(prompt);
+    },
+    handleKey(e: KeyboardEvent) {
       if (e.isComposing || composing) return false;
       if (shown && input.value !== shown.text) hide();
-      if (!shown) return false;
+      if (!shown) {
+        if (e.key === "Escape" || NAV_KEYS.has(e.key)) dismiss();
+        return false;
+      }
       const plain = !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
       if (e.key === "Tab" && plain) {
         e.preventDefault();
@@ -674,7 +766,7 @@ export function createGhostText(params: GhostTextParams): GhostText {
       return false;
     },
     sync() {
-      if (shown && input.value !== shown.text) {
+      if (input.value !== draft) {
         stop();
         hide();
       }
@@ -700,6 +792,8 @@ export function createGhostText(params: GhostTextParams): GhostText {
 
 /** What the chat hands `attachGhostText` (its state, read when needed). */
 export interface GhostChatHooks {
+  storage?: SettingsStorage | null;
+  storageKey?: string;
   input: HTMLTextAreaElement;
   /** Where the "Suggest completions" setting goes (`null`: no setting). */
   settingsSlot: HTMLElement | null;
@@ -714,13 +808,17 @@ export interface GhostChatHooks {
 }
 
 export interface GhostChatText extends GhostText {
+  /** Forget cached suggestions when the conversation changes. */
+  reset(): void;
+  /** Clear the cache after a send and learn the plain prompt, if any. */
+  learn(prompt?: string): void;
   /** Shows the setting's current value (after `updateSettings`). */
   syncSetting(): void;
 }
 
 /** Ghost text for the chat (`ghost` option): the source, the controller and the setting. */
 export function attachGhostText(options: GhostOptions, hooks: GhostChatHooks): GhostChatText {
-  const sourceName = typeof options.source === "function" ? "custom" : options.source;
+  const sourceName = typeof options.source === "function" ? "custom" : (options.source ?? "words");
   const source =
     options.source === "byok"
       ? byokGhostSource(() => {
@@ -733,21 +831,26 @@ export function attachGhostText(options: GhostOptions, hooks: GhostChatHooks): G
         }, options.maxTokens)
       : options.source === "builtin"
         ? builtinGhostSource()
-        : options.source;
-  const text = createGhostText({
-    input: hooks.input,
-    source,
-    sourceName,
-    debounceMs: options.debounceMs,
-    minChars: options.minChars,
-    enabled: () => hooks.setting.get() && hooks.idle(),
-    messages: hooks.messages,
-    emit: hooks.emit,
-  });
+        : (options.source ?? "words");
+  const text = controller(
+    {
+      input: hooks.input,
+      source,
+      sourceName,
+      debounceMs: options.debounceMs,
+      minChars: options.minChars,
+      enabled: () => hooks.setting.get() && hooks.idle(),
+      messages: hooks.messages,
+      emit: hooks.emit,
+    },
+    hooks,
+    options,
+  );
   const toggle = hooks.settingsSlot
     ? ghostSettingsToggle(hooks.settingsSlot, {
         checked: hooks.setting.get(),
-        sourceName,
+        sourceName:
+          options.judge === "byok" ? "paidJudge" : options.judge && sourceName !== "byok" ? "judge" : sourceName,
         onChange: (on) => {
           hooks.setting.set(on);
           if (!on) text.dismiss();

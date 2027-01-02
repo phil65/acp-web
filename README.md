@@ -545,7 +545,7 @@ chat.open();
 | `fileAttachments` | let the user attach images (PNG, JPEG, WebP, GIF), PDFs, and text/code files in the composer via clipboard paste, drag-and-drop, and an Attach button (default `true`) |
 | `toolRenderers` | your own content in a tool call's card, by tool name (`"*"` for all) |
 | `highlight` | code highlighting with `@pierre/highlights` (optional peer dependency): `true` or `{ langs, themes, load }` (bundled apps need `load`); off by default |
-| `ghost` | ghost-text autocomplete in the composer: `{ source: "byok" \| "builtin" \| fn, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
+| `ghost` | ghost-text autocomplete in the composer: `{ source?: "words" \| "byok" \| "builtin" \| fn, judge?, judgeThreshold?, debounceMs?, minChars?, maxTokens?, model? }`; off by default (see *Ghost text* below) |
 | `renderMarkdown`, `highlightCode` | replace the Markdown renderer, or your own code highlighting (returns escaped HTML) |
 | `renderDiff` | replace the view of a tool call's `diff` content |
 | `modes`, `providers`, `defaultSettings`, `storage`, `storageKey` | which connections and BYOK providers are offered, and where settings are kept |
@@ -720,42 +720,52 @@ log.subscribe(() => console.log(log.entries.at(-1)));
 ```
 
 **Ghost text.** With the `ghost` option the composer suggests how the message goes on, in grey
-after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 5 KB gzip)
+after the caret, Copilot-style. It is off by default and `acp-web/ui/ghost` (about 6 KB gzip)
 is loaded only when the option is set; the settings get a "Suggest completions" checkbox (kept with
-the other settings). It starts on for `"builtin"` and functions, and off for `"byok"`: those are
-paid requests, so the user turns them on (a page can pass `defaultSettings: { ghostText: true }`).
+the other settings). It starts on unless the source or judge is `"byok"`. The user turns on
+those paid requests (a page can pass `defaultSettings: { ghostText: true }`).
 
 ```ts
+import { createOpenRouterDecisionProvider } from "acp-web";
+
+mountAcpChat(el, { ghost: { source: "words" } }); // free, on this device
 mountAcpChat(el, { ghost: { source: "byok" } }); // or "builtin", or your own function
-mountAcpChat(el, {
-  ghost: {
-    source: async ({ text, messages, signal }) => (text.endsWith("Make the box") ? " red" : null),
-    debounceMs: 300, // default 350
-    minChars: 3, // default 3
-  },
-});
+
+// Gemini Decision picked words better than the default Jev in our trial.
+const judge = createOpenRouterDecisionProvider({ apiKey, model: "google/gemini-decision-2" });
+mountAcpChat(el, { ghost: { judge, judgeThreshold: 0.5 } }); // just words, or add a source
 ```
 
-- Sources: `"byok"` sends a small extra request (a short prompt: the last turns and the unfinished
-  message; `max_tokens` 24, one line) to the user's BYOK provider, in BYOK mode only. It is a paid
+- After two letters, `"words"` (the default source) finishes a word from earlier prompts and the
+  last reply, favouring what followed the same one or two words. With another source a confident
+  word appears at once and stays if the source disagrees. Agreement can extend it. The browser
+  keeps the last 200 sent prompts with the settings (`storage: null` for this page only).
+- With `judge`, the composer waits for a `DecisionProvider` (local models too) to choose among
+  the words and the source's first word. It gets those words, the end of the last reply and the
+  draft with a gap. Above `judgeThreshold` (default 0.5) you see the chosen word, or the whole
+  suggestion if the source wins. A lone local word needs to clear the same threshold on its own.
+  `judge: "byok"` uses Gemini Decision with the chat's OpenRouter key. Without that connection,
+  or if a judge fails or refuses, the usual suggestions apply.
+- `"byok"` sends the last turns (the end of long replies) and the unfinished message to the user's
+  BYOK provider, in BYOK mode only (24 tokens, one line). It is a paid
   request like the messages, and the setting says so. The model is `ghost.model`, else the preset's
   `ghostModel`, else a small fast default per provider (`google/gemini-2.5-flash-lite` on
   OpenRouter, `gpt-6-luna` on OpenAI, `claude-haiku-5-5` on Anthropic, `gemini-3.5-flash-lite` on Gemini), else the
   chat's own model (Ollama, custom URLs). `"builtin"` uses the browser's built-in model (Chrome's
   [Prompt API](https://developer.chrome.com/docs/ai/prompt-api), Gemini Nano) on the device, only
-  when it reports `available`: it never starts the model download itself, and other browsers get no
-  suggestions. A function `({ text, cursor, messages, signal }) => string | null` covers anything
+  when it reports `available`: it never starts the model download itself, and other browsers still get
+  words. A function `({ text, cursor, messages, signal }) => string | null` covers anything
   else, rules without a model included (`null`: nothing now, not cached).
-- A request goes out after `debounceMs` without typing, with the caret at the end of at least
-  `minChars` characters, outside a `/` command name or an `@` mention (the menus own those), not
-  while a turn runs and not during IME composition. Every keystroke aborts the request in flight.
+- A request goes out after `debounceMs` (350 ms) without typing, with the caret at the end of at least
+  `minChars` characters (3 with a writer, 2 for words alone). Local words can appear before that.
+  A `/` command name, an `@` mention, a running turn and IME composition pause suggestions.
+  Each keystroke aborts the request in flight.
   Suggestions are cached by text, so backspacing shows one again, and typing what it says keeps the rest.
 - Tab accepts it, Ctrl+→ (Cmd+→) its next word; Esc, other typing, moving the caret and leaving the
   input dismiss it. Without a suggestion, Tab does what it did, and an open menu wins. Accepted text
   is only inserted, never sent.
 - A suggestion is set as text, never HTML. Network errors, rate limits (a 429 pauses `"byok"`
-  for 30 s) and a missing built-in model mean no suggestion and a `console.debug`, never an error
-  in the chat.
+  for 30 s) and a missing built-in model leave local words available. Failures go to `console.debug`.
 
 **Layout and theming.** The chat fills its element, so the page decides where it goes: a sidebar,
 a drawer (`closable`), or a section of the page. It renders in a shadow root, so page CSS doesn't
