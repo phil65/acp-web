@@ -90,6 +90,10 @@ certainty found those at least as well for two of three.
 - **Letter by letter**, from the alphabet alone: "capital of France" gives paris, "Mount Fuji" japan. 6 of 10 at best (Liquid), 0 for OpenAI's
   ("eeeeeeeeeeeeeeee"). They know the answer but not where they are in the word.
 
+- **As in a text field** (`ahead`): 220 places in reviews, 20 words offered that the statistics find fitting. With two letters of the word
+  typed, the most frequent fitting one is right in 35 %, Google's model in 59 %, Jev in 50 %, Liquid in 42 %. Shown only when it is surer than 0.6,
+  Google's is right in 80 % of 116. With nothing typed yet 15 % at best: then the right word is rarely among those offered (24 %).
+
 It writes only as well as whoever offers the words. So it is a way to keep to what may be said (sentences of one's own, terms of a
 glossary, commands), not a cheap language model: it makes some 6 words a second, and each of them is a request of its own.
 
